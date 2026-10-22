@@ -37,6 +37,7 @@ use ipnet::IpNet;
 
 use crate::detector::Detector;
 use crate::detectors::netkey::{source_key, DEFAULT_IPV6_PREFIX};
+use crate::http_path::normalize_path;
 use crate::models::{Action, DetectionSignal, EventType, NormalizedEvent};
 
 /// Sweep idle state every this many matching events.
@@ -333,7 +334,9 @@ impl Detector for WebshellProbeDetector {
             EventType::HttpRequest | EventType::Http4xx | EventType::Http5xx => {}
             _ => return None,
         }
-        let php = classify_php_path(event.metadata.get("path")?)?;
+        // Classify the normalised path: `//shell.php`, `/%73hell.php` and
+        // `/x/../shell.php` are the same file to the web server.
+        let php = classify_php_path(&normalize_path(event.metadata.get("path")?))?;
         if self.is_legit(&php.norm) {
             return None;
         }
@@ -795,5 +798,30 @@ mod tests {
             }
         }
         assert_eq!(fired.expect("aggregated").source_ip.to_string(), "2001:db8:aa:bb::/64");
+    }
+
+    #[test]
+    fn rewritten_paths_are_classified_normalised() {
+        let d = WebshellProbeDetector::new();
+        // `//xmlrpc.php` is still the legit WordPress endpoint (brute force
+        // on it is http_login_bruteforce's job), not a webshell probe.
+        for (i, p) in ["//xmlrpc.php", "//wp-login.php", "/./index.php"]
+            .iter()
+            .enumerate()
+        {
+            let ts = base() + chrono::Duration::seconds(i as i64);
+            assert!(
+                d.process(&req("100.64.4.4", p, 404, "-", "a.pl", ts))
+                    .is_none(),
+                "{p}"
+            );
+        }
+        assert_eq!(d.tracked_ips(), 0);
+        // The same probe in two spellings is one distinct path.
+        let ts = base() + chrono::Duration::seconds(10);
+        d.process(&req("100.64.4.5", "//alfa.php", 404, "-", "a.pl", ts));
+        d.process(&req("100.64.4.5", "/%61lfa.php", 404, "-", "a.pl", ts));
+        d.process(&req("100.64.4.5", "/alfa.php", 404, "-", "a.pl", ts));
+        assert_eq!(d.tracked_paths(), 1);
     }
 }

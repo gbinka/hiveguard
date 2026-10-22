@@ -4,6 +4,7 @@ use std::time::Duration;
 use ipnet::IpNet;
 
 use crate::detector::Detector;
+use crate::http_path::normalize_path;
 use crate::models::{Action, DetectionSignal, EventType, NormalizedEvent};
 
 /// Honeypot path detector — fake endpoints that trigger immediate high-severity bans.
@@ -82,9 +83,11 @@ impl Detector for HoneypotDetector {
         }
 
         let path = event.metadata.get("path")?;
+        // Raw target or normalised path (`//.git/config`, `/%2egit/config`).
+        let normalized = normalize_path(path);
 
         for honeypot in &self.paths {
-            if path.starts_with(honeypot.as_str()) {
+            if path.starts_with(honeypot.as_str()) || normalized.starts_with(honeypot.as_str()) {
                 let evidence = format!("{}:honeypot:{}", event.source_ip, path);
                 return Some(DetectionSignal {
                     source_ip: Self::ip_to_net(event.source_ip),
@@ -352,5 +355,21 @@ mod tests {
         let e2 = make_http_event("10.0.0.1", "/backup.sql");
         assert!(d.process(&e1).is_some());
         assert!(d.process(&e2).is_some());
+    }
+
+    #[test]
+    fn honeypot_matches_rewritten_paths() {
+        let d = HoneypotDetector::new();
+        for p in [
+            "//.git/config",
+            "/%2egit/config",
+            "/./.aws/credentials",
+            "/x/../.git/config",
+        ] {
+            let s = d
+                .process(&make_http_event("100.64.3.3", p))
+                .unwrap_or_else(|| panic!("{p}"));
+            assert!(s.reason.contains("Honeypot path accessed"));
+        }
     }
 }

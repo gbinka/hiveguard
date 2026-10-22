@@ -41,6 +41,7 @@ use chrono::{DateTime, Utc};
 use crate::detector::Detector;
 use crate::detectors::http_flood::default_ignore_extensions;
 use crate::detectors::netkey::{source_key, DEFAULT_IPV6_PREFIX};
+use crate::http_path::normalize_path;
 use crate::models::{DetectionSignal, EventType, NormalizedEvent};
 
 /// Tunables of [`DistributedCrawlDetector`].
@@ -138,13 +139,20 @@ impl DistributedCrawlDetector {
     }
 
     fn is_static(&self, path: &str) -> bool {
-        let path = path.split(['?', '#']).next().unwrap_or(path);
-        let lower = path.to_ascii_lowercase();
+        let lower = normalize_path(path).to_ascii_lowercase();
         self.cfg.static_extensions.iter().any(|ext| lower.ends_with(ext.as_str()))
     }
 
+    /// Prefix of the raw target or of the normalised path
+    /// (`//cgi-bin/koha/opac-search.pl` counts like the canonical form).
     fn matches_prefix(&self, path: &str) -> bool {
-        self.cfg.path_prefixes.iter().any(|p| path.starts_with(p.as_str()))
+        let hit = |p: &str| {
+            self.cfg
+                .path_prefixes
+                .iter()
+                .any(|x| p.starts_with(x.as_str()))
+        };
+        hit(path) || hit(&normalize_path(path))
     }
 
     fn chrono(d: Duration) -> chrono::Duration {
@@ -477,5 +485,15 @@ mod tests {
         let t2 = t + chrono::Duration::seconds(603);
         d.record(&req("100.64.0.1", "/s?q=1", t2));
         assert_eq!(d.evaluate(t2).fresh_ips, 1);
+    }
+
+    #[test]
+    fn rewritten_search_paths_count_as_fresh() {
+        let d = detector(2, 1, 60);
+        let t = base();
+        d.record(&req("100.64.9.1", "//cgi-bin/koha/opac-search.pl?q=a", t));
+        d.record(&req("100.64.9.2", "/cgi-bin//koha/./opac-search.pl?q=b", t));
+        d.record(&req("100.64.9.3", "/%63atalogsearch/result/?q=c", t));
+        assert_eq!(d.evaluate(t).fresh_ips, 3);
     }
 }

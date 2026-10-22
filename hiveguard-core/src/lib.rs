@@ -8,6 +8,7 @@ pub mod detector;
 pub mod detectors;
 pub mod errors;
 pub mod hlc;       // Used by crdt + persistence — required even standalone.
+pub mod http_path; // Request-target normalisation for the HTTP detectors.
 pub mod models;
 pub mod persistence;
 // Stage 3 of INT: `scoring` module migrated to the `scoring-default` plugin
