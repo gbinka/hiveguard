@@ -12,7 +12,17 @@ plugins:
       threshold: 50
       window_secs: 60
       ban_duration_secs: 3600
+      ignore_statuses: [499]   # default; [] counts every 4xx
 ```
+
+`ignore_statuses` (default `[499]`): status codes that are never counted.
+nginx logs 499 when the **client** closed the connection — a phone scrolling
+an image gallery aborts dozens of downloads within a second, which banned
+real visitors (2026-10-21: an iPhone with 102 × 499 in one second, an
+academic network close behind). 444 (nginx dropped the connection on
+purpose) is still counted. Events without `status_code` are counted as
+before. The key needs a binary from 2026-10-22 or later (older binaries
+reject it).
 
 Signal weight: severity 120 × confidence 0.85 = 102, i.e. **one signal bans**
 under the default `scoring.default` threshold (100). Before 2026-10 the
