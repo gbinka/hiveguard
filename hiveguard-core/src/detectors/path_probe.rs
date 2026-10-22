@@ -117,6 +117,16 @@ pub fn default_exact_paths() -> Vec<String> {
 
 pub use crate::http_path::percent_decode;
 
+/// Default ban for a `query_patterns` hit (6 h). A single SQLi/XSS/LFI
+/// token in a query string is weaker evidence than a request for a probe
+/// path: search-engine crawlers follow URLs an attacker planted elsewhere
+/// (`/catalogsearch/result/?q=…updatexml(…)`), and SQL injection is often
+/// sent through residential proxies / mobile CGNAT whose addresses are
+/// shared with real users. The ban is still immediate (sqlmap is stopped at
+/// its first payload); repeat offenders are lengthened by the scoring
+/// engine's recidive policy.
+pub const DEFAULT_QUERY_BAN_SECS: u64 = 21_600;
+
 /// Detects HTTP requests to suspicious/probed paths.
 ///
 /// A single hit produces an immediate detection signal. Match kinds:
@@ -139,12 +149,16 @@ pub struct PathProbeDetector {
     /// Flag a `..` that escapes the document root.
     detect_traversal: bool,
     ban_duration: Duration,
+    /// Ban for a `query_patterns` match (path, segment, exact and traversal
+    /// matches use `ban_duration`).
+    query_ban_duration: Duration,
     /// IPv6 ban prefix (128 = per address, the default here).
     ipv6_prefix: u8,
 }
 
 impl PathProbeDetector {
-    /// All defaults: prefix, segment, query and exact lists, traversal on.
+    /// All defaults: prefix, segment, query and exact lists, traversal on;
+    /// 72 h bans, 6 h for a query pattern.
     pub fn new() -> Self {
         Self::with_config(default_probe_paths(), Duration::from_secs(259200)) // 72h
             .with_extended_matching(
@@ -153,11 +167,13 @@ impl PathProbeDetector {
                 default_exact_paths(),
             )
             .with_traversal_detection(true)
+            .with_query_ban_duration(Duration::from_secs(DEFAULT_QUERY_BAN_SECS))
     }
 
     /// Create with custom prefix paths and ban duration (prefix matching
     /// only; add the other kinds with [`Self::with_extended_matching`] and
-    /// [`Self::with_traversal_detection`]).
+    /// [`Self::with_traversal_detection`]). Query-pattern matches use the
+    /// same ban until [`Self::with_query_ban_duration`] sets their own.
     pub fn with_config(paths: Vec<String>, ban_duration: Duration) -> Self {
         Self {
             paths,
@@ -167,6 +183,7 @@ impl PathProbeDetector {
             exact_paths: Vec::new(),
             detect_traversal: false,
             ban_duration,
+            query_ban_duration: ban_duration,
             ipv6_prefix: 128,
         }
     }
@@ -210,6 +227,12 @@ impl PathProbeDetector {
     /// [`Self::new`] and the plugin default.
     pub fn with_traversal_detection(mut self, on: bool) -> Self {
         self.detect_traversal = on;
+        self
+    }
+
+    /// Ban for a `query_patterns` match (see [`DEFAULT_QUERY_BAN_SECS`]).
+    pub fn with_query_ban_duration(mut self, d: Duration) -> Self {
+        self.query_ban_duration = d;
         self
     }
 
@@ -377,6 +400,11 @@ impl Detector for PathProbeDetector {
             format!("Path probe: {kind} '{}' matched in request from {}", matched, ip)
         };
         let evidence_hash = Self::compute_evidence_hash(&ip, &matched);
+        let ban = if kind == "query pattern" {
+            self.query_ban_duration
+        } else {
+            self.ban_duration
+        };
 
         Some(DetectionSignal {
             source_ip: subject,
@@ -384,7 +412,7 @@ impl Detector for PathProbeDetector {
             confidence: 0.95,
             reason,
             evidence_hash,
-            suggested_action: Action::Ban(self.ban_duration),
+            suggested_action: Action::Ban(ban),
             detector_name: self.name().to_string(),
             timestamp: event.timestamp,
         })
@@ -927,6 +955,58 @@ mod tests {
             ))
             .expect("second request must signal");
         assert!(f32::from(s.severity) * s.confidence >= 100.0);
+        // Immediate but short: a query-pattern hit bans for 6 h, not 72 h.
+        assert_eq!(
+            s.suggested_action,
+            Action::Ban(Duration::from_secs(DEFAULT_QUERY_BAN_SECS))
+        );
+    }
+
+    #[test]
+    fn query_pattern_ban_is_shorter_than_path_ban() {
+        let det = PathProbeDetector::new();
+        let ban = |p: &str| {
+            det.process(&make_http_event("100.64.7.8", p, EventType::HttpRequest))
+                .unwrap_or_else(|| panic!("{p} must signal"))
+                .suggested_action
+        };
+        let short = Action::Ban(Duration::from_secs(21_600));
+        let long = Action::Ban(Duration::from_secs(259_200));
+        // A crawler following a URL planted by an attacker: one hit, 6 h.
+        assert_eq!(
+            ban("/catalogsearch/result/?q=1%27%20AND%20UPDATEXML(1%2CCONCAT(0x7e%2CVERSION())%2C1)--"),
+            short
+        );
+        assert_eq!(ban("/search?q=%3Cscript%3Ealert(1)%3C/script%3E"), short);
+        assert_eq!(
+            ban("/index.php?lang=../../usr/local/lib/php/pearcmd"),
+            short
+        );
+        // Probe paths, segments, exact paths and traversal keep 72 h.
+        for p in [
+            "/wp-login.php",
+            "/kontakt/.git/config",
+            "/mcp",
+            "/icons/../../etc/hosts",
+        ] {
+            assert_eq!(ban(p), long, "{p}");
+        }
+        // A path pattern wins over a query pattern in the same request.
+        assert_eq!(ban("/.env?id=1%20AND%20SLEEP(5)"), long);
+
+        // with_config keeps one duration for everything unless overridden.
+        let det = PathProbeDetector::with_config(vec!["/x".into()], Duration::from_secs(7200))
+            .with_extended_matching(vec![], vec!["jndi:".into()], vec![]);
+        let e = make_http_event("100.64.7.9", "/?q=${jndi:x}", EventType::HttpRequest);
+        assert_eq!(
+            det.process(&e).unwrap().suggested_action,
+            Action::Ban(Duration::from_secs(7200))
+        );
+        let det = det.with_query_ban_duration(Duration::from_secs(600));
+        assert_eq!(
+            det.process(&e).unwrap().suggested_action,
+            Action::Ban(Duration::from_secs(600))
+        );
     }
 
     #[test]

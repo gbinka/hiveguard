@@ -13,8 +13,20 @@ plugins:
       ban_duration_secs: 259200
 ```
 
-A single hit bans (severity 200 × confidence 0.95). Matching runs on the raw
-request target **and** on the normalised path (`hiveguard_core::http_path`):
+A single hit bans (severity 200 × confidence 0.95): `ban_duration_secs`
+(default 72 h) for a path, segment, exact-path or traversal match,
+`query_ban_duration_secs` (default 6 h, capped at `ban_duration_secs`) for a
+`query_patterns` match. The shorter query ban is deliberate: a lone SQLi/XSS
+token is weaker evidence than a request for `/.env` — search-engine crawlers
+follow URLs an attacker planted elsewhere
+(`/catalogsearch/result/?q=…updatexml(…)`), and SQL injection often arrives
+through residential proxies / mobile CGNAT addresses shared with real users.
+sqlmap is still banned at its first payload; an address that comes back
+after the ban is lengthened by `scoring.default`'s recidive policy (6 h →
+24 h → 4 d → 16 d → 30 d with the defaults; if its previous ban was longer,
+e.g. 72 h, the next one is 4 × that).
+
+Matching runs on the raw request target **and** on the normalised path (`hiveguard_core::http_path`):
 query/fragment cut, one percent-decode, `//` merged, `/./` dropped, `..`
 resolved without climbing above the root. So `//xmlrpc.php`, `/%78mlrpc.php`,
 `/./xmlrpc.php` and `/..%2f.claude%2f.credentials.json` match like their
@@ -93,6 +105,7 @@ Why the defaults are safe (no false positives expected):
       exact_paths: ["/mcp", "/api/mcp", "/v1/models"]
       ipv6_prefix: 128
       ban_duration_secs: 259200
+      query_ban_duration_secs: 21600   # query_patterns hits (default 6 h)
 ```
 
 Extending the defaults (needs a binary from 2026-10-22 or later; older

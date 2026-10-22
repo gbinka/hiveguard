@@ -394,6 +394,7 @@ plugins:
     config:
       paths: ["/wp-login.php", "/xmlrpc.php", "/.env", "/phpmyadmin"]   # prefix match
       ban_duration_secs: 259200
+      query_ban_duration_secs: 21600  # SQLi/XSS/LFI token in a query: shorter (crawlers, CGNAT)
       # Omitted lists use the built-in defaults (see plugin README); [] disables:
       # segment_paths: ["/.git", "/.svn", "/.env", "/.aws", "/.DS_Store", "/vendor/phpunit"]
       # query_patterns: ["pearcmd", "peclcmd", "allow_url_include", "/etc/passwd", "jndi:"]

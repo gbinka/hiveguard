@@ -5,6 +5,7 @@ use hiveguard_core::Detector;
 use hiveguard_core::detectors::netkey::validate_ipv6_prefix;
 use hiveguard_core::detectors::path_probe::{
     default_exact_paths, default_probe_paths, default_query_patterns, default_segment_paths,
+    DEFAULT_QUERY_BAN_SECS,
 };
 use hiveguard_core::detectors::PathProbeDetector;
 use hiveguard_core::models::EventType;
@@ -18,6 +19,9 @@ pub const PLUGIN_VERSION: &str = "0.1.0";
 struct Config {
     paths: Option<Vec<String>>,
     ban_duration_secs: Option<u64>,
+    /// Ban for a `query_patterns` match (default 6 h, never longer than
+    /// `ban_duration_secs` unless set explicitly).
+    query_ban_duration_secs: Option<u64>,
     /// Segment patterns anywhere in the path (default list; `[]` = off).
     segment_paths: Option<Vec<String>>,
     /// Query substrings after ≤ 2 percent-decodes (default list; `[]` = off).
@@ -87,8 +91,12 @@ impl PathProbePlugin {
             cfg.paths.unwrap_or_else(default_probe_paths),
             cfg.extra_paths,
         );
-        let ban_duration = Duration::from_secs(cfg.ban_duration_secs.unwrap_or(259_200));
-        PathProbeDetector::with_config(paths, ban_duration)
+        let ban_secs = cfg.ban_duration_secs.unwrap_or(259_200);
+        let query_ban_secs = cfg
+            .query_ban_duration_secs
+            .unwrap_or(DEFAULT_QUERY_BAN_SECS.min(ban_secs));
+        PathProbeDetector::with_config(paths, Duration::from_secs(ban_secs))
+            .with_query_ban_duration(Duration::from_secs(query_ban_secs))
             .with_extended_matching(
                 extend(
                     cfg.segment_paths.unwrap_or_else(default_segment_paths),
@@ -144,6 +152,7 @@ mod tests {
     use std::collections::HashMap;
     use std::sync::Arc;
 
+    use hiveguard_core::models::Action;
     use hiveguard_plugin_api::context::parking_lot_compat::RegistryHandle;
     use hiveguard_plugin_api::secrets::SecretResolver;
     use hiveguard_plugin_api::validate_against_schema;
@@ -368,6 +377,53 @@ mod tests {
             }),
         )
         .unwrap();
+        validate_against_schema(
+            schema,
+            &serde_json::json!({ "ban_duration_secs": 259200, "query_ban_duration_secs": 21600 }),
+        )
+        .unwrap();
+    }
+
+    #[tokio::test]
+    async fn query_pattern_bans_are_short_by_default() {
+        let action = |p: &PathProbePlugin, path: &str| {
+            p.detector
+                .process(&path_probe_event("100.64.0.9", path))
+                .unwrap_or_else(|| panic!("{path} must signal"))
+                .suggested_action
+        };
+        let sqli = "/catalogsearch/result/?q=x%27%20AND%20UPDATEXML(1%2CCONCAT(0x7e)%2C1)--";
+        let mut p = PathProbePlugin {
+            manifest: PathProbePlugin::manifest_fn(),
+            detector: PathProbeDetector::new(),
+        };
+        // Defaults: 72 h for paths, 6 h for query patterns.
+        p.init(serde_json::json!({})).await.unwrap();
+        assert_eq!(
+            action(&p, "/.env"),
+            Action::Ban(Duration::from_secs(259_200))
+        );
+        assert_eq!(action(&p, sqli), Action::Ban(Duration::from_secs(21_600)));
+        // A production config with only ban_duration_secs: query bans 6 h.
+        p.init(serde_json::json!({ "ban_duration_secs": 259200 }))
+            .await
+            .unwrap();
+        assert_eq!(action(&p, sqli), Action::Ban(Duration::from_secs(21_600)));
+        // A shorter ban_duration_secs caps the default query ban.
+        p.init(serde_json::json!({ "ban_duration_secs": 3600 }))
+            .await
+            .unwrap();
+        assert_eq!(action(&p, sqli), Action::Ban(Duration::from_secs(3600)));
+        // Explicit key wins (here: the pre-2026-10-22 behaviour).
+        let cfg = serde_json::json!({ "query_ban_duration_secs": 259200 });
+        validate_against_schema(include_str!("../schema.json"), &cfg).unwrap();
+        p.init(cfg).await.unwrap();
+        assert_eq!(action(&p, sqli), Action::Ban(Duration::from_secs(259_200)));
+        assert!(validate_against_schema(
+            include_str!("../schema.json"),
+            &serde_json::json!({ "query_ban_duration_secs": 0 })
+        )
+        .is_err());
     }
 
     #[tokio::test]
