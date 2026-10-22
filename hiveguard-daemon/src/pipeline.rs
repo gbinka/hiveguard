@@ -1551,4 +1551,55 @@ mod tests {
         assert_eq!(bans.len(), 6);
         assert!(bans.iter().all(|b| b.subject.prefix_len() == 32));
     }
+
+    /// Production 2026-10: Basic-Auth credential stuffing from VPN ranges,
+    /// 64 GETs answered 401 per address, then the next address of the same
+    /// /24. Each address is banned on its 10th 401; the 4th banned address
+    /// escalates to the /24 (http_auth_failure counts for escalation).
+    #[tokio::test]
+    async fn basic_auth_stuffing_bans_hosts_then_the_slash24() {
+        use hiveguard_core::detectors::HttpAuthFailureDetector;
+        let dir = tempfile::TempDir::new().unwrap();
+        let state = Arc::new(Mutex::new(
+            StateManager::new(dir.path(), WalSyncMode::None).unwrap(),
+        ));
+        let enforcer: Arc<Mutex<Box<dyn Enforcer>>> =
+            Arc::new(Mutex::new(Box::new(ObserveOnlyEnforcer::new())));
+        let (tx, rx) = mpsc::channel(512);
+        let mut pipeline = Pipeline::new(
+            rx,
+            vec![Box::new(HttpAuthFailureDetector::default())],
+            default_scoring().await,
+            state.clone(),
+            enforcer,
+        );
+        for host in [10u8, 20, 30, 40] {
+            let ip: IpAddr = format!("100.64.62.{host}").parse().unwrap();
+            for _ in 0..12 {
+                let mut ev = ua_event(ip, "Mozilla/5.0 Firefox/139.0");
+                ev.event_type = EventType::Http4xx;
+                ev.metadata.insert("status_code".into(), "401".into());
+                tx.send(ev).await.unwrap();
+            }
+        }
+        drop(tx);
+        pipeline.run().await;
+
+        let st = state.lock().await;
+        let bans = st.ban_store().get_all_bans();
+        assert_eq!(
+            bans.iter().filter(|b| b.subject.prefix_len() == 32).count(),
+            4
+        );
+        let subnet = st
+            .ban_store()
+            .is_banned(&"100.64.62.99".parse().unwrap())
+            .expect("/24 banned");
+        assert_eq!(subnet.subject.to_string(), "100.64.62.0/24");
+        assert!(
+            subnet.reason.contains("http_auth_failure"),
+            "{}",
+            subnet.reason
+        );
+    }
 }

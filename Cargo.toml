@@ -38,6 +38,7 @@ members = [
     "plugins/detector-campaign",
     "plugins/detector-webshell-probe",
     "plugins/detector-distributed-crawl",
+    "plugins/detector-http-auth-failure",
     "plugins/scoring-default",
     # Phase A1 — log source plugins.
     "plugins/source-file",

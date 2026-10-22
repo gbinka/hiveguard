@@ -111,6 +111,7 @@ detectors-builtin = [
     "detector-campaign",
     "detector-webshell-probe",
     "detector-distributed-crawl",
+    "detector-http-auth-failure",
 ]
 detector-ssh-bruteforce       = ["dep:hiveguard-plugin-detector-ssh-bruteforce"]
 detector-path-probe           = ["dep:hiveguard-plugin-detector-path-probe"]
@@ -128,6 +129,7 @@ detector-campaign             = ["dep:hiveguard-plugin-detector-campaign"]
 detector-webshell-probe       = ["dep:hiveguard-plugin-detector-webshell-probe"]
 detector-distributed-crawl    = ["dep:hiveguard-plugin-detector-distributed-crawl"]
 detector-sigma                = ["dep:hiveguard-plugin-detector-sigma"]
+detector-http-auth-failure    = ["dep:hiveguard-plugin-detector-http-auth-failure"]
 
 # --- Scoring engine ------------------------------------------------------
 scoring-default = ["dep:hiveguard-plugin-scoring-default"]
@@ -210,6 +212,7 @@ hiveguard-plugin-detector-campaign              = { path = "../plugins/detector-
 hiveguard-plugin-detector-webshell-probe        = { path = "../plugins/detector-webshell-probe", optional = true }
 hiveguard-plugin-detector-distributed-crawl     = { path = "../plugins/detector-distributed-crawl", optional = true }
 hiveguard-plugin-detector-sigma                 = { path = "../plugins/detector-sigma", optional = true }
+hiveguard-plugin-detector-http-auth-failure     = { path = "../plugins/detector-http-auth-failure", optional = true }
 
 hiveguard-plugin-scoring-default = { path = "../plugins/scoring-default", optional = true }
 
