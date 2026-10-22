@@ -1,16 +1,76 @@
+//! Default scoring engine: weighted sliding-window accumulator, plus two
+//! ban-policy layers applied to the decisions it produces:
+//!
+//! * **Repeat offenders** (`recidive_*`): a subject that is banned again
+//!   within `recidive_window_secs` after its previous ban ended gets
+//!   `max(base, previous) × recidive_multiplier`, capped at
+//!   `recidive_max_ban_secs` (24 h → 4 d → 16 d → 30 d with the defaults).
+//! * **Subnet escalation** (`subnet_escalation_*`): when
+//!   `subnet_escalation_min_hosts` distinct hosts of one IPv4 /24 (IPv6 /48,
+//!   hosts counted per /64) are banned within `subnet_escalation_window_secs`,
+//!   a follow-up decision bans the whole subnet for
+//!   `subnet_escalation_ban_secs` (source `subnet_escalation`). The pipeline
+//!   drains it via `take_followup_decisions`, checks it against the whitelist
+//!   and issues it next to the host ban.
+//!
+//! Both only count decisions with at least one signal from a detector in
+//! `escalation_detectors` (attack detectors by default; volume/heuristic
+//! detectors such as `http_4xx_flood`, `http_flood` and `bot_policy` are
+//! left out because they hit crawlers and CGNAT pools).
+//!
+//! The history behind both layers lives in process memory only: it is not
+//! part of the ban store, WAL or snapshot (their postcard layout is
+//! unchanged) and it is lost on restart — the first offence after a restart
+//! is treated as a first offence. Entries are swept once their window has
+//! passed and the maps are capped.
+
+use std::collections::{BTreeSet, HashSet, VecDeque};
 use std::net::IpAddr;
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::Mutex;
 use std::time::Duration;
 
 use chrono::{DateTime, Utc};
+use dashmap::mapref::entry::Entry;
 use dashmap::DashMap;
 use ipnet::IpNet;
 use serde::{Deserialize, Serialize};
 
+use hiveguard_core::detectors::netkey::{
+    subnet_of, validate_ipv6_prefix, validate_v4_subnet_prefix,
+};
 use hiveguard_core::models::{Action, BanSource, DetectionSignal};
 use hiveguard_plugin_api::prelude::*;
 
 pub const PLUGIN_ID: &str = "scoring.default";
 pub const PLUGIN_VERSION: &str = "0.1.0";
+
+/// `BanSource::LocalDetector` name of subnet-escalation bans.
+pub const SUBNET_ESCALATION_DETECTOR: &str = "subnet_escalation";
+
+/// Detectors whose bans count as offences (recidivism) and towards subnet
+/// escalation unless `escalation_detectors` is set.
+pub const DEFAULT_ESCALATION_DETECTORS: &[&str] = &[
+    "path_probe",
+    "scanner_fingerprint",
+    "webshell_probe",
+    "campaign",
+    "http_login_bruteforce",
+    "http_auth_failure",
+    "ssh_bruteforce",
+    "smtp_bruteforce",
+    "port_scan",
+    "port_scan_slow",
+    "honeypot",
+];
+
+/// Upper bounds of the in-memory offence / subnet maps.
+const HISTORY_MAX: usize = 200_000;
+const SUBNETS_MAX: usize = 100_000;
+/// Housekeeping cadence, in decisions.
+const SWEEP_EVERY: u64 = 1024;
+/// IPv6 hosts are counted per /64 for subnet escalation (one subscriber).
+const V6_HOST_PREFIX: u8 = 64;
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 struct Config {
@@ -20,11 +80,57 @@ struct Config {
     ban_severity_threshold: u32,
     #[serde(default = "default_ban_duration")]
     default_ban_duration_secs: u64,
+    /// Repeat offence: banned again within this long after the previous ban
+    /// ended (0 = off).
+    #[serde(default = "default_recidive_window")]
+    recidive_window_secs: u64,
+    /// Duration multiplier per repeat offence (<= 1 = off).
+    #[serde(default = "default_recidive_multiplier")]
+    recidive_multiplier: u32,
+    /// Ceiling of an escalated ban (never shortens a detector's own ban).
+    #[serde(default = "default_recidive_max_ban")]
+    recidive_max_ban_secs: u64,
+    /// Subnet escalation prefixes (0 = off for that family).
+    #[serde(default = "default_esc_v4_prefix")]
+    subnet_escalation_v4_prefix: u8,
+    #[serde(default = "default_esc_v6_prefix")]
+    subnet_escalation_v6_prefix: u8,
+    /// Distinct banned hosts in one subnet that trigger the subnet ban
+    /// (0 = off).
+    #[serde(default = "default_esc_min_hosts")]
+    subnet_escalation_min_hosts: u32,
+    #[serde(default = "default_esc_window")]
+    subnet_escalation_window_secs: u64,
+    #[serde(default = "default_esc_ban")]
+    subnet_escalation_ban_secs: u64,
+    /// Detectors whose bans count for recidivism and subnet escalation.
+    #[serde(default = "default_escalation_detectors")]
+    escalation_detectors: Vec<String>,
 }
 
 fn default_window() -> u64 { 1800 }
 fn default_threshold() -> u32 { 100 }
 fn default_ban_duration() -> u64 { 86_400 }
+fn default_recidive_window() -> u64 { 604_800 }
+fn default_recidive_multiplier() -> u32 { 4 }
+fn default_recidive_max_ban() -> u64 { 2_592_000 }
+fn default_esc_v4_prefix() -> u8 { 24 }
+fn default_esc_v6_prefix() -> u8 { 48 }
+fn default_esc_min_hosts() -> u32 { 4 }
+fn default_esc_window() -> u64 { 3600 }
+fn default_esc_ban() -> u64 { 21_600 }
+fn default_escalation_detectors() -> Vec<String> {
+    DEFAULT_ESCALATION_DETECTORS
+        .iter()
+        .map(|s| s.to_string())
+        .collect()
+}
+
+impl Default for Config {
+    fn default() -> Self {
+        serde_json::from_value(serde_json::json!({})).expect("all fields have defaults")
+    }
+}
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 struct SnapshotSignal {
@@ -37,10 +143,45 @@ struct SnapshotState {
     by_ip: Vec<(IpAddr, Vec<SnapshotSignal>)>,
 }
 
+/// Last ban of a subject, for repeat-offence escalation.
+#[derive(Debug, Clone, Copy)]
+struct Offence {
+    /// When the last ban of this subject ends (as decided here).
+    until: DateTime<Utc>,
+    last_duration: Duration,
+    /// Repeat offences so far (0 = first ban).
+    level: u32,
+}
+
+/// A banned host inside a subnet window.
+struct SubnetHit {
+    at: DateTime<Utc>,
+    host: IpNet,
+    detector: String,
+}
+
 pub struct DefaultScoringPlugin {
     manifest: PluginManifest,
     config: Config,
     signals: DashMap<IpAddr, Vec<DetectionSignal>>,
+    offences: DashMap<IpNet, Offence>,
+    subnets: DashMap<IpNet, VecDeque<SubnetHit>>,
+    followups: Mutex<Vec<BanDecision>>,
+    decisions: AtomicU64,
+}
+
+fn chrono_dur(d: Duration) -> chrono::Duration {
+    chrono::Duration::from_std(d).unwrap_or(chrono::Duration::days(3650))
+}
+
+fn fmt_secs(secs: u64) -> String {
+    if secs >= 86_400 && secs.is_multiple_of(86_400) {
+        format!("{}d", secs / 86_400)
+    } else if secs >= 3600 && secs.is_multiple_of(3600) {
+        format!("{}h", secs / 3600)
+    } else {
+        format!("{secs}s")
+    }
 }
 
 impl DefaultScoringPlugin {
@@ -60,19 +201,46 @@ impl DefaultScoringPlugin {
         cfg: serde_json::Value,
     ) -> BoxFuture<'static, PluginResult<Box<dyn ScoringEnginePlugin>>> {
         Box::pin(async move {
-            let mut plugin = DefaultScoringPlugin {
-                manifest: Self::manifest_fn(),
-                config: Config {
-                    accumulation_window_secs: default_window(),
-                    ban_severity_threshold: default_threshold(),
-                    default_ban_duration_secs: default_ban_duration(),
-                },
-                signals: DashMap::new(),
-            };
+            let mut plugin = DefaultScoringPlugin::with_config(Config::default());
             <DefaultScoringPlugin as Plugin>::init(&mut plugin, cfg).await?;
             let _ = ctx;
             Ok(Box::new(plugin) as Box<dyn ScoringEnginePlugin>)
         })
+    }
+
+    fn with_config(config: Config) -> Self {
+        DefaultScoringPlugin {
+            manifest: Self::manifest_fn(),
+            config,
+            signals: DashMap::new(),
+            offences: DashMap::new(),
+            subnets: DashMap::new(),
+            followups: Mutex::new(Vec::new()),
+            decisions: AtomicU64::new(0),
+        }
+    }
+
+    fn parse_config(cfg: serde_json::Value) -> PluginResult<Config> {
+        let config: Config = serde_json::from_value(cfg)
+            .map_err(|e| PluginError::ConfigValidation(e.to_string()))?;
+        let v4 = config.subnet_escalation_v4_prefix;
+        validate_v4_subnet_prefix("subnet_escalation_v4_prefix", v4)
+            .map_err(PluginError::ConfigValidation)?;
+        if v4 == 32 {
+            return Err(PluginError::ConfigValidation(
+                "subnet_escalation_v4_prefix must be 0 (off) or 16..=31".into(),
+            ));
+        }
+        let v6 = config.subnet_escalation_v6_prefix;
+        validate_ipv6_prefix("subnet_escalation_v6_prefix", v6)
+            .map_err(PluginError::ConfigValidation)?;
+        if v6 >= V6_HOST_PREFIX {
+            return Err(PluginError::ConfigValidation(format!(
+                "subnet_escalation_v6_prefix must be 0 (off) or 48..={}",
+                V6_HOST_PREFIX - 1
+            )));
+        }
+        Ok(config)
     }
 
     fn prune_signals(&self, ip: IpAddr, now: DateTime<Utc>) {
@@ -87,31 +255,9 @@ impl DefaultScoringPlugin {
             }
         }
     }
-}
 
-#[async_trait]
-impl Plugin for DefaultScoringPlugin {
-    fn manifest(&self) -> &PluginManifest {
-        &self.manifest
-    }
-
-    async fn init(&mut self, cfg: serde_json::Value) -> PluginResult<()> {
-        self.config = serde_json::from_value(cfg)
-            .map_err(|e| PluginError::ConfigValidation(e.to_string()))?;
-        self.signals.clear();
-        Ok(())
-    }
-}
-
-#[async_trait]
-impl ScoringEnginePlugin for DefaultScoringPlugin {
-    fn record(&self, signal: DetectionSignal) {
-        let ip = signal.source_ip.addr();
-        self.signals.entry(ip).or_default().push(signal);
-    }
-
-    fn evaluate(&self, ip: IpAddr) -> Option<BanDecision> {
-        let now = Utc::now();
+    /// `evaluate` with an explicit clock (tests replay multi-day sequences).
+    fn evaluate_at(&self, ip: IpAddr, now: DateTime<Utc>) -> Option<BanDecision> {
         self.prune_signals(ip, now);
 
         let mut bucket = self.signals.get_mut(&ip)?;
@@ -152,6 +298,13 @@ impl ScoringEnginePlugin for DefaultScoringPlugin {
             .min_by_key(|net| net.prefix_len())
             .unwrap_or_else(|| ip_to_net(ip));
 
+        // Only attack detectors count as offences (see module docs).
+        let escalating_detector = bucket
+            .iter()
+            .filter(|s| self.config.escalation_detectors.contains(&s.detector_name))
+            .max_by_key(|s| s.severity)
+            .map(|s| s.detector_name.clone());
+
         let reason = format!(
             "Accumulated severity {} (threshold {}) for {}",
             total_severity, self.config.ban_severity_threshold, subject
@@ -159,8 +312,9 @@ impl ScoringEnginePlugin for DefaultScoringPlugin {
 
         let source = BanSource::LocalDetector(best_signal.detector_name.clone());
         bucket.clear();
+        drop(bucket);
 
-        Some(BanDecision {
+        let mut decision = BanDecision {
             subject,
             duration: ban_duration,
             reason,
@@ -168,7 +322,220 @@ impl ScoringEnginePlugin for DefaultScoringPlugin {
             evidence_hash: best_signal.evidence_hash,
             source,
             timestamp: now,
-        })
+        };
+
+        if let Some(detector) = escalating_detector {
+            self.apply_recidive(&mut decision, now);
+            if let Some(subnet_decision) = self.escalate_subnet(&decision, detector, now) {
+                self.followups
+                    .lock()
+                    .unwrap_or_else(|e| e.into_inner())
+                    .push(subnet_decision);
+            }
+        }
+        self.maybe_sweep(now);
+
+        Some(decision)
+    }
+
+    fn recidive_enabled(&self) -> bool {
+        self.config.recidive_window_secs > 0 && self.config.recidive_multiplier > 1
+    }
+
+    /// Lengthen `decision` when its subject was banned before and came back
+    /// within the recidive window after that ban ended; record the ban.
+    fn apply_recidive(&self, decision: &mut BanDecision, now: DateTime<Utc>) {
+        if !self.recidive_enabled() {
+            return;
+        }
+        let base = decision.duration;
+        let window = chrono::Duration::seconds(self.config.recidive_window_secs as i64);
+        let mut entry = match self.offences.entry(decision.subject) {
+            Entry::Vacant(v) => {
+                v.insert(Offence {
+                    until: now + chrono_dur(base),
+                    last_duration: base,
+                    level: 0,
+                });
+                return;
+            }
+            Entry::Occupied(o) => o,
+        };
+        let prev = *entry.get();
+        if prev.until > now {
+            // Still within the previous ban (late log lines, a re-signal
+            // that only extends it): not a new offence.
+            let until = now + chrono_dur(base);
+            if until > prev.until {
+                entry.get_mut().until = until;
+            }
+            return;
+        }
+        let level = if now - prev.until <= window {
+            let level = prev.level + 1;
+            let factor = self.config.recidive_multiplier as u64;
+            let escalated = base
+                .as_secs()
+                .max(prev.last_duration.as_secs())
+                .saturating_mul(factor)
+                .min(self.config.recidive_max_ban_secs)
+                .max(base.as_secs());
+            decision.duration = Duration::from_secs(escalated);
+            decision.reason.push_str(&format!(
+                "; repeat offence #{} within {} of the previous ban: {} -> {}",
+                level + 1,
+                fmt_secs(self.config.recidive_window_secs),
+                fmt_secs(base.as_secs()),
+                fmt_secs(escalated),
+            ));
+            level
+        } else {
+            0
+        };
+        *entry.get_mut() = Offence {
+            until: now + chrono_dur(decision.duration),
+            last_duration: decision.duration,
+            level,
+        };
+    }
+
+    /// Record a host ban in its subnet window; returns the subnet decision
+    /// when enough distinct hosts of the subnet were banned.
+    fn escalate_subnet(
+        &self,
+        decision: &BanDecision,
+        detector: String,
+        now: DateTime<Utc>,
+    ) -> Option<BanDecision> {
+        let min_hosts = self.config.subnet_escalation_min_hosts as usize;
+        if min_hosts == 0 {
+            return None;
+        }
+        let host = decision.subject;
+        let subnet = subnet_of(
+            host.addr(),
+            self.config.subnet_escalation_v4_prefix,
+            self.config.subnet_escalation_v6_prefix,
+        )?;
+        if host.prefix_len() <= subnet.prefix_len() {
+            return None; // already a subnet (or wider) ban
+        }
+        // Rotation inside one IPv6 /64 is one subscriber, not many hosts.
+        let host = match host {
+            IpNet::V6(_) if host.prefix_len() > V6_HOST_PREFIX => {
+                subnet_of(host.addr(), 0, V6_HOST_PREFIX)?
+            }
+            _ => host,
+        };
+        let cutoff =
+            now - chrono::Duration::seconds(self.config.subnet_escalation_window_secs as i64);
+        let cap = min_hosts * 4 + 16;
+        let mut window = self.subnets.entry(subnet).or_default();
+        window.push_back(SubnetHit {
+            at: now,
+            host,
+            detector,
+        });
+        while window.front().is_some_and(|h| h.at < cutoff) || window.len() > cap {
+            window.pop_front();
+        }
+        let hosts: HashSet<IpNet> = window.iter().map(|h| h.host).collect();
+        if hosts.len() < min_hosts {
+            return None;
+        }
+        let detectors: BTreeSet<&str> = window.iter().map(|h| h.detector.as_str()).collect();
+        let reason = format!(
+            "Subnet escalation: {} hosts of {} banned within {} ({})",
+            hosts.len(),
+            subnet,
+            fmt_secs(self.config.subnet_escalation_window_secs),
+            detectors.into_iter().collect::<Vec<_>>().join(", "),
+        );
+        drop(window);
+        self.subnets.remove(&subnet);
+
+        let mut evidence_hash = decision.evidence_hash;
+        let net_bytes: Vec<u8> = match subnet.addr() {
+            IpAddr::V4(a) => a.octets().to_vec(),
+            IpAddr::V6(a) => a.octets().to_vec(),
+        };
+        for (i, b) in net_bytes
+            .iter()
+            .chain(std::iter::once(&subnet.prefix_len()))
+            .enumerate()
+        {
+            evidence_hash[i % 32] ^= b.rotate_left(i as u32 % 8);
+        }
+        let mut subnet_decision = BanDecision {
+            subject: subnet,
+            duration: Duration::from_secs(self.config.subnet_escalation_ban_secs),
+            reason,
+            severity: decision.severity,
+            evidence_hash,
+            source: BanSource::LocalDetector(SUBNET_ESCALATION_DETECTOR.to_string()),
+            timestamp: now,
+        };
+        self.apply_recidive(&mut subnet_decision, now);
+        Some(subnet_decision)
+    }
+
+    /// Bound the in-memory maps: drop offences whose recidive window has
+    /// passed, subnet windows that went quiet and stale signal buckets.
+    fn maybe_sweep(&self, now: DateTime<Utc>) {
+        let n = self.decisions.fetch_add(1, Ordering::Relaxed);
+        let over = self.offences.len() > HISTORY_MAX || self.subnets.len() > SUBNETS_MAX;
+        if !over && n % SWEEP_EVERY != SWEEP_EVERY - 1 {
+            return;
+        }
+        let recidive_window = chrono::Duration::seconds(self.config.recidive_window_secs as i64);
+        self.offences
+            .retain(|_, o| o.until + recidive_window >= now);
+        if self.offences.len() > HISTORY_MAX {
+            // Still too many: keep only subjects whose ban is active.
+            self.offences.retain(|_, o| o.until >= now);
+        }
+        let esc_cutoff =
+            now - chrono::Duration::seconds(self.config.subnet_escalation_window_secs as i64);
+        self.subnets
+            .retain(|_, w| w.back().is_some_and(|h| h.at >= esc_cutoff));
+        if self.subnets.len() > SUBNETS_MAX {
+            self.subnets.clear();
+        }
+        let signal_cutoff =
+            now - chrono::Duration::seconds(self.config.accumulation_window_secs as i64);
+        self.signals
+            .retain(|_, b| b.iter().any(|s| s.timestamp >= signal_cutoff));
+    }
+}
+
+#[async_trait]
+impl Plugin for DefaultScoringPlugin {
+    fn manifest(&self) -> &PluginManifest {
+        &self.manifest
+    }
+
+    async fn init(&mut self, cfg: serde_json::Value) -> PluginResult<()> {
+        self.config = Self::parse_config(cfg)?;
+        self.signals.clear();
+        self.offences.clear();
+        self.subnets.clear();
+        Ok(())
+    }
+}
+
+#[async_trait]
+impl ScoringEnginePlugin for DefaultScoringPlugin {
+    fn record(&self, signal: DetectionSignal) {
+        let ip = signal.source_ip.addr();
+        self.signals.entry(ip).or_default().push(signal);
+    }
+
+    fn evaluate(&self, ip: IpAddr) -> Option<BanDecision> {
+        self.evaluate_at(ip, Utc::now())
+    }
+
+    fn take_followup_decisions(&self) -> Vec<BanDecision> {
+        std::mem::take(&mut *self.followups.lock().unwrap_or_else(|e| e.into_inner()))
     }
 
     fn decay(&self) {
@@ -424,5 +791,383 @@ mod tests {
         // The old http_4xx_flood weighting (120 x 0.8 = 96) does not.
         plugin.record(signal_with("100.64.99.200", 120, 0.8));
         assert!(plugin.evaluate("100.64.99.200".parse().unwrap()).is_none());
+    }
+
+    // --- Repeat offenders and subnet escalation ---
+
+    fn engine(cfg: serde_json::Value) -> DefaultScoringPlugin {
+        DefaultScoringPlugin::with_config(
+            DefaultScoringPlugin::parse_config(cfg).expect("valid config"),
+        )
+    }
+
+    fn attack(subject: &str, detector: &str, ban_secs: u64, at: DateTime<Utc>) -> DetectionSignal {
+        let source_ip: IpNet = if subject.contains('/') {
+            subject.parse().unwrap()
+        } else {
+            ip_to_net(subject.parse().unwrap())
+        };
+        DetectionSignal {
+            source_ip,
+            severity: 200,
+            confidence: 0.9,
+            reason: "test".into(),
+            evidence_hash: [3u8; 32],
+            suggested_action: Action::Ban(Duration::from_secs(ban_secs)),
+            detector_name: detector.into(),
+            timestamp: at,
+        }
+    }
+
+    /// Record one signal and evaluate it at `at`; returns the decision.
+    fn ban(
+        e: &DefaultScoringPlugin,
+        subject: &str,
+        detector: &str,
+        ban_secs: u64,
+        at: DateTime<Utc>,
+    ) -> BanDecision {
+        let sig = attack(subject, detector, ban_secs, at);
+        let ip = sig.source_ip.addr();
+        e.record(sig);
+        e.evaluate_at(ip, at).expect("single attack signal bans")
+    }
+
+    const DAY: i64 = 86_400;
+
+    /// Production 2026-10: wp-login bots came back right after their 24 h
+    /// ban ended. Each return multiplies the ban by 4 up to the 30 d ceiling.
+    #[test]
+    fn repeat_offender_after_24h_ban_is_escalated_x4_up_to_ceiling() {
+        let e = engine(serde_json::json!({}));
+        let t0 = Utc::now();
+        let ip = "100.64.40.7";
+        let d1 = ban(&e, ip, "http_login_bruteforce", 86_400, t0);
+        assert_eq!(
+            d1.duration,
+            Duration::from_secs(86_400),
+            "first offence: detector duration"
+        );
+
+        // Back 1 h after the ban ended (production: 25 h, 49 h, 79 h later).
+        let t1 = t0 + chrono::Duration::seconds(DAY + 3600);
+        let d2 = ban(&e, ip, "http_login_bruteforce", 86_400, t1);
+        assert_eq!(d2.duration, Duration::from_secs(4 * 86_400));
+        assert!(
+            d2.reason.contains("repeat offence #2") && d2.reason.contains("1d -> 4d"),
+            "{}",
+            d2.reason
+        );
+
+        let t2 = t1 + chrono::Duration::seconds(4 * DAY + 600);
+        let d3 = ban(&e, ip, "http_login_bruteforce", 86_400, t2);
+        assert_eq!(d3.duration, Duration::from_secs(16 * 86_400));
+
+        let t3 = t2 + chrono::Duration::seconds(16 * DAY + 600);
+        let d4 = ban(&e, ip, "path_probe", 259_200, t3);
+        assert_eq!(
+            d4.duration,
+            Duration::from_secs(2_592_000),
+            "capped at 30 d"
+        );
+        // The detector, source and subject are unchanged.
+        assert_eq!(d4.subject.to_string(), "100.64.40.7/32");
+        assert_eq!(d4.source, BanSource::LocalDetector("path_probe".into()));
+    }
+
+    #[test]
+    fn signals_during_an_active_ban_are_not_an_offence() {
+        let e = engine(serde_json::json!({}));
+        let t0 = Utc::now();
+        ban(&e, "100.64.40.8", "ssh_bruteforce", 86_400, t0);
+        // Late log lines 10 min later: same duration (the store extends it).
+        let late = ban(
+            &e,
+            "100.64.40.8",
+            "ssh_bruteforce",
+            86_400,
+            t0 + chrono::Duration::seconds(600),
+        );
+        assert_eq!(late.duration, Duration::from_secs(86_400));
+        // After the (extended) ban ends it is the 2nd offence, not the 3rd.
+        let back = ban(
+            &e,
+            "100.64.40.8",
+            "ssh_bruteforce",
+            86_400,
+            t0 + chrono::Duration::seconds(DAY + 1200),
+        );
+        assert_eq!(back.duration, Duration::from_secs(4 * 86_400));
+    }
+
+    #[test]
+    fn offence_outside_window_soft_detectors_and_disabled_config_are_not_escalated() {
+        let t0 = Utc::now();
+        let e = engine(serde_json::json!({}));
+        ban(&e, "100.64.41.1", "path_probe", 86_400, t0);
+        let later = t0 + chrono::Duration::seconds(DAY + 8 * DAY);
+        assert_eq!(
+            ban(&e, "100.64.41.1", "path_probe", 86_400, later).duration,
+            Duration::from_secs(86_400)
+        );
+
+        // http_4xx_flood (crawlers, CGNAT) never escalates by default.
+        ban(&e, "100.64.41.2", "http_4xx_flood", 3600, t0);
+        let back = ban(
+            &e,
+            "100.64.41.2",
+            "http_4xx_flood",
+            3600,
+            t0 + chrono::Duration::seconds(7200),
+        );
+        assert_eq!(back.duration, Duration::from_secs(3600));
+
+        let off = engine(serde_json::json!({ "recidive_window_secs": 0 }));
+        ban(&off, "100.64.41.3", "path_probe", 86_400, t0);
+        let back = ban(
+            &off,
+            "100.64.41.3",
+            "path_probe",
+            86_400,
+            t0 + chrono::Duration::seconds(DAY + 60),
+        );
+        assert_eq!(back.duration, Duration::from_secs(86_400));
+    }
+
+    /// Production 2026-10: a scanner campaign rotated through one /24 and
+    /// collected 54 host bans in 25 min (1305 requests). The 4th host ban in
+    /// an hour escalates to the /24 for 6 h; host bans are still issued.
+    #[test]
+    fn rotating_scanner_in_one_slash24_escalates_on_fourth_host() {
+        let e = engine(serde_json::json!({}));
+        let t0 = Utc::now();
+        for i in 1..=3u8 {
+            let d = ban(
+                &e,
+                &format!("100.64.42.{i}"),
+                "path_probe",
+                259_200,
+                t0 + chrono::Duration::seconds(i as i64 * 30),
+            );
+            assert_eq!(d.subject.prefix_len(), 32);
+            assert!(e.take_followup_decisions().is_empty(), "host {i}");
+        }
+        let d4 = ban(
+            &e,
+            "100.64.42.77",
+            "webshell_probe",
+            259_200,
+            t0 + chrono::Duration::seconds(150),
+        );
+        assert_eq!(
+            d4.subject.to_string(),
+            "100.64.42.77/32",
+            "host ban unchanged"
+        );
+        let follow = e.take_followup_decisions();
+        assert_eq!(follow.len(), 1);
+        let s = &follow[0];
+        assert_eq!(s.subject.to_string(), "100.64.42.0/24");
+        assert_eq!(s.duration, Duration::from_secs(21_600));
+        assert_eq!(
+            s.source,
+            BanSource::LocalDetector(SUBNET_ESCALATION_DETECTOR.into())
+        );
+        assert!(
+            s.reason.contains("4 hosts") && s.reason.contains("path_probe, webshell_probe"),
+            "{}",
+            s.reason
+        );
+        assert_ne!(s.evidence_hash, d4.evidence_hash);
+        assert!(e.take_followup_decisions().is_empty(), "drained");
+    }
+
+    #[test]
+    fn subnet_escalation_needs_distinct_hosts_in_window_and_attack_detectors() {
+        let e = engine(serde_json::json!({}));
+        let t0 = Utc::now();
+        // Three hosts, the same host banned twice: 3 distinct < 4.
+        for (i, h) in [1u8, 2, 3, 3].iter().enumerate() {
+            ban(
+                &e,
+                &format!("100.64.43.{h}"),
+                "scanner_fingerprint",
+                3600,
+                t0 + chrono::Duration::seconds(i as i64 * 7200),
+            );
+        }
+        assert!(e.take_followup_decisions().is_empty());
+        // Four hosts spread over 4 h: never 4 inside one hour.
+        for i in 0..4i64 {
+            ban(
+                &e,
+                &format!("100.64.44.{}", i + 1),
+                "path_probe",
+                3600,
+                t0 + chrono::Duration::seconds(i * 4000),
+            );
+        }
+        assert!(e.take_followup_decisions().is_empty());
+        // CGNAT: ten customers of one mobile /24 banned by soft detectors.
+        for i in 1..=10u8 {
+            ban(
+                &e,
+                &format!("100.64.45.{i}"),
+                "http_4xx_flood",
+                3600,
+                t0 + chrono::Duration::seconds(i as i64),
+            );
+            ban(
+                &e,
+                &format!("100.64.46.{i}"),
+                "bot_policy",
+                1800,
+                t0 + chrono::Duration::seconds(i as i64),
+            );
+        }
+        assert!(
+            e.take_followup_decisions().is_empty(),
+            "soft bans never escalate"
+        );
+    }
+
+    #[test]
+    fn subnet_escalation_is_configurable_and_repeats_escalate_the_subnet() {
+        let e = engine(serde_json::json!({
+            "subnet_escalation_min_hosts": 3,
+            "subnet_escalation_window_secs": 600,
+            "subnet_escalation_ban_secs": 3600,
+            "escalation_detectors": ["http_auth_failure"]
+        }));
+        let t0 = Utc::now();
+        for i in 1..=3u8 {
+            ban(
+                &e,
+                &format!("100.64.47.{i}"),
+                "http_auth_failure",
+                86_400,
+                t0,
+            );
+        }
+        let first = e.take_followup_decisions();
+        assert_eq!(first[0].duration, Duration::from_secs(3600));
+        // path_probe is not in the custom list.
+        for i in 1..=5u8 {
+            ban(&e, &format!("100.64.48.{i}"), "path_probe", 86_400, t0);
+        }
+        assert!(e.take_followup_decisions().is_empty());
+        // The subnet comes back after its 1 h ban: 4 h.
+        let t1 = t0 + chrono::Duration::seconds(3600 + 300);
+        for i in 11..=13u8 {
+            ban(
+                &e,
+                &format!("100.64.47.{i}"),
+                "http_auth_failure",
+                86_400,
+                t1,
+            );
+        }
+        let again = e.take_followup_decisions();
+        assert_eq!(again[0].subject.to_string(), "100.64.47.0/24");
+        assert_eq!(again[0].duration, Duration::from_secs(4 * 3600));
+
+        let off = engine(serde_json::json!({ "subnet_escalation_min_hosts": 0 }));
+        for i in 1..=8u8 {
+            ban(&off, &format!("100.64.49.{i}"), "path_probe", 3600, t0);
+        }
+        assert!(off.take_followup_decisions().is_empty());
+    }
+
+    #[test]
+    fn ipv6_escalates_per_slash48_counting_slash64s() {
+        let e = engine(serde_json::json!({}));
+        let t0 = Utc::now();
+        // Four addresses of one /64: one subscriber, no escalation.
+        for i in 1..=4u8 {
+            ban(&e, &format!("2001:db8:5:1::{i:x}"), "path_probe", 3600, t0);
+        }
+        assert!(e.take_followup_decisions().is_empty());
+        // Three more /64s of the same /48 (four in total).
+        for n in 2..=4u8 {
+            ban(&e, &format!("2001:db8:5:{n:x}::/64"), "port_scan", 3600, t0);
+        }
+        let f = e.take_followup_decisions();
+        assert_eq!(f.len(), 1);
+        assert_eq!(f[0].subject.to_string(), "2001:db8:5::/48");
+    }
+
+    #[test]
+    fn subnet_ban_decisions_do_not_count_as_hosts() {
+        let e = engine(serde_json::json!({ "escalation_detectors": ["http_login_bruteforce"] }));
+        let t0 = Utc::now();
+        for i in 0..6i64 {
+            // A /24 login subnet signal is already the subnet.
+            ban(
+                &e,
+                "100.64.50.0/24",
+                "http_login_bruteforce",
+                3600,
+                t0 + chrono::Duration::seconds(i),
+            );
+        }
+        assert!(e.take_followup_decisions().is_empty());
+    }
+
+    #[test]
+    fn escalation_config_validation() {
+        assert!(DefaultScoringPlugin::parse_config(serde_json::json!({})).is_ok());
+        for bad in [
+            serde_json::json!({ "subnet_escalation_v4_prefix": 8 }),
+            serde_json::json!({ "subnet_escalation_v4_prefix": 32 }),
+            serde_json::json!({ "subnet_escalation_v6_prefix": 64 }),
+            serde_json::json!({ "subnet_escalation_v6_prefix": 32 }),
+        ] {
+            assert!(
+                DefaultScoringPlugin::parse_config(bad.clone()).is_err(),
+                "{bad}"
+            );
+        }
+        let schema = include_str!("../schema.json");
+        let full = serde_json::json!({
+            "accumulation_window_secs": 1800, "ban_severity_threshold": 100, "default_ban_duration_secs": 86400,
+            "recidive_window_secs": 604800, "recidive_multiplier": 4, "recidive_max_ban_secs": 2592000,
+            "subnet_escalation_v4_prefix": 24, "subnet_escalation_v6_prefix": 48,
+            "subnet_escalation_min_hosts": 4, "subnet_escalation_window_secs": 3600,
+            "subnet_escalation_ban_secs": 21600, "escalation_detectors": ["path_probe"]
+        });
+        assert!(hiveguard_plugin_api::validate_against_schema(schema, &full).is_ok());
+        // The three keys of existing production configs still validate.
+        let legacy = serde_json::json!({
+            "accumulation_window_secs": 1800, "ban_severity_threshold": 100, "default_ban_duration_secs": 86400
+        });
+        assert!(hiveguard_plugin_api::validate_against_schema(schema, &legacy).is_ok());
+        assert!(hiveguard_plugin_api::validate_against_schema(
+            schema,
+            &serde_json::json!({ "subnet_escalation_window_secs": 5 })
+        )
+        .is_err());
+    }
+
+    #[test]
+    fn history_is_swept() {
+        // 250 hosts per /24 also escalate each /24 (5 subnet offences).
+        let e = engine(serde_json::json!({ "recidive_window_secs": 3600 }));
+        let t0 = Utc::now();
+        for i in 0..(SWEEP_EVERY as u32 - 1) {
+            let ip = format!("100.65.{}.{}", i / 250, i % 250 + 1);
+            ban(&e, &ip, "path_probe", 60, t0);
+        }
+        assert_eq!(e.offences.len(), SWEEP_EVERY as usize - 1 + 5);
+        // The 1024th decision, two hours later, sweeps the expired offences.
+        ban(
+            &e,
+            "100.66.0.1",
+            "path_probe",
+            60,
+            t0 + chrono::Duration::seconds(7200),
+        );
+        // Expired host offences are gone; the 5 subnet bans (6 h) are active.
+        assert_eq!(e.offences.len(), 1 + 5);
+        assert_eq!(e.subnets.len(), 1, "quiet subnet windows dropped");
     }
 }

@@ -5,6 +5,15 @@
   "properties": {
     "accumulation_window_secs": { "type": "integer", "minimum": 1, "maximum": 31536000 },
     "ban_severity_threshold": { "type": "integer", "minimum": 1, "maximum": 1000000 },
-    "default_ban_duration_secs": { "type": "integer", "minimum": 1, "maximum": 31536000 }
+    "default_ban_duration_secs": { "type": "integer", "minimum": 1, "maximum": 31536000 },
+    "recidive_window_secs": { "type": "integer", "minimum": 0, "maximum": 31536000, "description": "A subject banned again within this long after its previous ban ended is a repeat offender; 0 disables repeat-offence escalation. Default 604800 (7 days). In-memory only: forgotten on restart." },
+    "recidive_multiplier": { "type": "integer", "minimum": 1, "maximum": 100, "description": "Ban duration multiplier per repeat offence (max(base, previous) x multiplier); 1 disables. Default 4." },
+    "recidive_max_ban_secs": { "type": "integer", "minimum": 1, "maximum": 31536000, "description": "Ceiling of an escalated ban; never shortens a detector's own duration. Default 2592000 (30 days)." },
+    "subnet_escalation_v4_prefix": { "type": "integer", "minimum": 0, "maximum": 31, "description": "Ban the whole IPv4 subnet of this prefix once subnet_escalation_min_hosts of its hosts were banned; 0 = off. Allowed 0 or 16..31. Default 24." },
+    "subnet_escalation_v6_prefix": { "type": "integer", "minimum": 0, "maximum": 63, "description": "Same for IPv6, hosts counted per /64; 0 = off. Allowed 0 or 48..63. Default 48 (peers replicate at most a /48)." },
+    "subnet_escalation_min_hosts": { "type": "integer", "minimum": 0, "maximum": 65536, "description": "Distinct banned hosts of one subnet within subnet_escalation_window_secs that trigger the subnet ban; 0 disables subnet escalation. Default 4." },
+    "subnet_escalation_window_secs": { "type": "integer", "minimum": 60, "maximum": 604800, "description": "Window for subnet_escalation_min_hosts. Default 3600." },
+    "subnet_escalation_ban_secs": { "type": "integer", "minimum": 60, "maximum": 31536000, "description": "Duration of the subnet ban (repeat offences of the subnet are escalated too). Default 21600 (6 h)." },
+    "escalation_detectors": { "type": "array", "items": { "type": "string", "minLength": 1 }, "uniqueItems": true, "description": "Detector names (BanSource names, e.g. path_probe, port_scan_slow) whose bans count for repeat offences and subnet escalation. Replaces the default list of attack detectors; volume and heuristic detectors (http_4xx_flood, http_flood, bot_policy, timing, entropy) and CTI providers are left out by default. [] disables both features." }
   }
 }
