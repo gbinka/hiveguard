@@ -26,6 +26,17 @@ struct Config {
     exact_paths: Option<Vec<String>>,
     /// IPv6 ban prefix (default 128 = per address).
     ipv6_prefix: Option<u8>,
+    /// Appended to `paths` (or to the defaults when `paths` is unset).
+    #[serde(default)]
+    extra_paths: Vec<String>,
+    /// Appended to `segment_paths` (or to the defaults).
+    #[serde(default)]
+    extra_segment_paths: Vec<String>,
+    /// Appended to `query_patterns` (or to the defaults).
+    #[serde(default)]
+    extra_query_patterns: Vec<String>,
+    /// Flag `..` climbing above the root (default true).
+    detect_traversal: Option<bool>,
 }
 
 pub struct PathProbePlugin {
@@ -61,14 +72,35 @@ impl PathProbePlugin {
     }
 
     fn from_config(cfg: Config) -> PathProbeDetector {
-        let paths = cfg.paths.unwrap_or_else(default_probe_paths);
+        // A configured list replaces the defaults; `extra_*` always extends
+        // whatever list is in effect, so operators can add patterns without
+        // copying (and later missing updates of) the built-in lists.
+        let extend = |mut base: Vec<String>, extra: Vec<String>| {
+            for e in extra {
+                if !base.contains(&e) {
+                    base.push(e);
+                }
+            }
+            base
+        };
+        let paths = extend(
+            cfg.paths.unwrap_or_else(default_probe_paths),
+            cfg.extra_paths,
+        );
         let ban_duration = Duration::from_secs(cfg.ban_duration_secs.unwrap_or(259_200));
         PathProbeDetector::with_config(paths, ban_duration)
             .with_extended_matching(
-                cfg.segment_paths.unwrap_or_else(default_segment_paths),
-                cfg.query_patterns.unwrap_or_else(default_query_patterns),
+                extend(
+                    cfg.segment_paths.unwrap_or_else(default_segment_paths),
+                    cfg.extra_segment_paths,
+                ),
+                extend(
+                    cfg.query_patterns.unwrap_or_else(default_query_patterns),
+                    cfg.extra_query_patterns,
+                ),
                 cfg.exact_paths.unwrap_or_else(default_exact_paths),
             )
+            .with_traversal_detection(cfg.detect_traversal.unwrap_or(true))
             .with_ipv6_prefix(cfg.ipv6_prefix.unwrap_or(128))
     }
 }
@@ -114,6 +146,7 @@ mod tests {
 
     use hiveguard_plugin_api::context::parking_lot_compat::RegistryHandle;
     use hiveguard_plugin_api::secrets::SecretResolver;
+    use hiveguard_plugin_api::validate_against_schema;
 
     fn test_ctx() -> PluginContext {
         PluginContext::new(
@@ -240,6 +273,101 @@ mod tests {
         assert!(plugin.process(&path_probe_event("100.64.0.5", "/mcp")).is_none());
         let s = plugin.process(&path_probe_event("2001:db8:5::9", "/secret")).unwrap();
         assert_eq!(s.source_ip.to_string(), "2001:db8:5::/64");
+    }
+
+    #[tokio::test]
+    async fn extra_lists_extend_defaults_and_overrides() {
+        let cfg = serde_json::json!({
+            "extra_paths": ["/backup.zip"],
+            "extra_segment_paths": ["/.kube"],
+            "extra_query_patterns": ["file:///"],
+            "detect_traversal": true
+        });
+        validate_against_schema(include_str!("../schema.json"), &cfg).unwrap();
+        let plugin = PathProbePlugin::create(test_ctx(), cfg).await.unwrap();
+        for p in [
+            "/backup.zip",
+            "/wp-login.php",
+            "/x/.kube/config",
+            "/.claude/settings.json",
+            "/?u=file:///etc/hostname",
+            "/?q=1+union+all+select+null",
+        ] {
+            assert!(
+                plugin.process(&path_probe_event("100.64.0.5", p)).is_some(),
+                "{p}"
+            );
+        }
+        // Overridden lists are extended, not replaced, by extra_*.
+        let plugin = PathProbePlugin::create(
+            test_ctx(),
+            serde_json::json!({
+                "paths": ["/secret"],
+                "extra_paths": ["/other"],
+                "segment_paths": ["/.git"],
+                "extra_segment_paths": ["/.claude"],
+                "query_patterns": ["jndi:"],
+                "extra_query_patterns": ["pg_sleep("]
+            }),
+        )
+        .await
+        .unwrap();
+        for p in [
+            "/secret",
+            "/other",
+            "/.git/HEAD",
+            "/.claude/x",
+            "/?q=${jndi:x}",
+            "/?q=1;select+pg_sleep(5)",
+        ] {
+            assert!(
+                plugin.process(&path_probe_event("100.64.0.5", p)).is_some(),
+                "{p}"
+            );
+        }
+        for p in ["/wp-login.php", "/.env", "/?f=/etc/passwd"] {
+            assert!(
+                plugin.process(&path_probe_event("100.64.0.5", p)).is_none(),
+                "{p}"
+            );
+        }
+    }
+
+    #[tokio::test]
+    async fn traversal_detection_can_be_switched_off() {
+        let cfg = serde_json::json!({ "detect_traversal": false });
+        validate_against_schema(include_str!("../schema.json"), &cfg).unwrap();
+        let plugin = PathProbePlugin::create(test_ctx(), cfg).await.unwrap();
+        assert!(plugin
+            .process(&path_probe_event("100.64.0.5", "/icons/../../../srv/x"))
+            .is_none());
+        let plugin = PathProbePlugin::create(test_ctx(), serde_json::json!({}))
+            .await
+            .unwrap();
+        assert!(plugin
+            .process(&path_probe_event("100.64.0.5", "/icons/../../../srv/x"))
+            .is_some());
+    }
+
+    #[test]
+    fn schema_rejects_unknown_keys_and_accepts_old_configs() {
+        let schema = include_str!("../schema.json");
+        assert!(
+            validate_against_schema(schema, &serde_json::json!({ "extra_pathz": ["/x"] })).is_err()
+        );
+        // A pre-2026-10-22 production config must still load.
+        validate_against_schema(
+            schema,
+            &serde_json::json!({
+                "paths": ["/phpmyadmin", "/.env"],
+                "segment_paths": ["/.git", "/.env"],
+                "query_patterns": ["pearcmd", "..%2f"],
+                "exact_paths": [],
+                "ipv6_prefix": 64,
+                "ban_duration_secs": 259200
+            }),
+        )
+        .unwrap();
     }
 
     #[tokio::test]

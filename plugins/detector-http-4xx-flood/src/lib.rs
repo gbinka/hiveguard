@@ -2,6 +2,7 @@ use std::time::Duration;
 
 use chrono::Utc;
 use hiveguard_core::Detector;
+use hiveguard_core::detectors::http_4xx_flood::default_ignore_statuses;
 use hiveguard_core::detectors::Http4xxFloodDetector;
 use hiveguard_core::models::EventType;
 use hiveguard_plugin_api::prelude::*;
@@ -15,6 +16,8 @@ struct Config {
     threshold: Option<u32>,
     window_secs: Option<u64>,
     ban_duration_secs: Option<u64>,
+    /// Status codes that are not counted (default [499]; [] = count all).
+    ignore_statuses: Option<Vec<u16>>,
 }
 
 pub struct Http4xxFloodPlugin {
@@ -54,6 +57,7 @@ impl Http4xxFloodPlugin {
         let window = Duration::from_secs(cfg.window_secs.unwrap_or(60));
         let ban = Duration::from_secs(cfg.ban_duration_secs.unwrap_or(3_600));
         Http4xxFloodDetector::with_config(threshold, window, ban)
+            .with_ignore_statuses(cfg.ignore_statuses.unwrap_or_else(default_ignore_statuses))
     }
 }
 
@@ -159,5 +163,63 @@ mod tests {
             .await
             .unwrap();
         assert!(plugin.process(&unrelated_event()).is_none());
+    }
+
+    fn status_event(ip: &str, status: u16, ms: i64) -> NormalizedEvent {
+        let mut metadata = HashMap::new();
+        metadata.insert("path".to_string(), "/img/a.jpg".to_string());
+        metadata.insert("status_code".to_string(), status.to_string());
+        NormalizedEvent {
+            timestamp: Utc::now() + chrono::Duration::milliseconds(ms),
+            source_ip: ip.parse().unwrap(),
+            event_type: EventType::Http4xx,
+            source_name: "nginx".into(),
+            raw_line: String::new(),
+            metadata,
+        }
+    }
+
+    #[tokio::test]
+    async fn ignores_499_by_default_and_honours_ignore_statuses() {
+        let schema = include_str!("../schema.json");
+        let plugin = Http4xxFloodPlugin::create(test_ctx(), serde_json::json!({}))
+            .await
+            .unwrap();
+        assert!((0..200).all(|i| plugin
+            .process(&status_event("100.64.40.1", 499, i))
+            .is_none()));
+        assert!((0..50).any(|i| plugin
+            .process(&status_event("100.64.40.2", 444, i))
+            .is_some()));
+
+        for cfg in [
+            serde_json::json!({ "ignore_statuses": [] }),
+            serde_json::json!({ "ignore_statuses": [404, 499] }),
+        ] {
+            hiveguard_plugin_api::validate_against_schema(schema, &cfg).unwrap();
+        }
+        let plugin =
+            Http4xxFloodPlugin::create(test_ctx(), serde_json::json!({ "ignore_statuses": [] }))
+                .await
+                .unwrap();
+        assert!((0..50).any(|i| plugin
+            .process(&status_event("100.64.40.3", 499, i))
+            .is_some()));
+        // Old production configs still validate; typos and bad codes do not.
+        hiveguard_plugin_api::validate_against_schema(
+            schema,
+            &serde_json::json!({ "threshold": 50, "window_secs": 60, "ban_duration_secs": 3600 }),
+        )
+        .unwrap();
+        assert!(hiveguard_plugin_api::validate_against_schema(
+            schema,
+            &serde_json::json!({ "ignore_status": [499] })
+        )
+        .is_err());
+        assert!(hiveguard_plugin_api::validate_against_schema(
+            schema,
+            &serde_json::json!({ "ignore_statuses": [42] })
+        )
+        .is_err());
     }
 }

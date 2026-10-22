@@ -9,6 +9,14 @@ use ipnet::IpNet;
 use crate::detector::Detector;
 use crate::models::{Action, DetectionSignal, EventType, NormalizedEvent};
 
+/// Status codes never counted by default: nginx's 499 means the *client*
+/// closed the connection (a phone scrolling past a gallery aborts dozens of
+/// image downloads in a second) — it says nothing about the request being
+/// hostile. 444 (nginx dropped the connection) is still counted.
+pub fn default_ignore_statuses() -> Vec<u16> {
+    vec![499]
+}
+
 /// HTTP 4xx flood detector.
 ///
 /// Tracks 4xx error counts per IP in a sliding window.
@@ -17,6 +25,8 @@ pub struct Http4xxFloodDetector {
     threshold: u32,
     window: Duration,
     ban_duration: Duration,
+    /// Status codes that are not counted (`status_code` metadata).
+    ignore_statuses: Vec<u16>,
     /// Sliding window of 4xx timestamps per IP
     hits: DashMap<IpAddr, VecDeque<DateTime<Utc>>>,
 }
@@ -27,6 +37,7 @@ impl Http4xxFloodDetector {
             threshold: 50,
             window: Duration::from_secs(60),        // 1 min
             ban_duration: Duration::from_secs(3600), // 1h
+            ignore_statuses: default_ignore_statuses(),
             hits: DashMap::new(),
         }
     }
@@ -36,8 +47,25 @@ impl Http4xxFloodDetector {
             threshold,
             window,
             ban_duration,
+            ignore_statuses: default_ignore_statuses(),
             hits: DashMap::new(),
         }
+    }
+
+    /// Replace the list of status codes that are not counted
+    /// (default [`default_ignore_statuses`]; empty = count every 4xx).
+    pub fn with_ignore_statuses(mut self, statuses: Vec<u16>) -> Self {
+        self.ignore_statuses = statuses;
+        self
+    }
+
+    fn ignored_status(&self, event: &NormalizedEvent) -> bool {
+        !self.ignore_statuses.is_empty()
+            && event
+                .metadata
+                .get("status_code")
+                .and_then(|s| s.trim().parse::<u16>().ok())
+                .is_some_and(|code| self.ignore_statuses.contains(&code))
     }
 
     fn ip_to_net(ip: IpAddr) -> IpNet {
@@ -76,7 +104,7 @@ impl Detector for Http4xxFloodDetector {
     }
 
     fn process(&self, event: &NormalizedEvent) -> Option<DetectionSignal> {
-        if event.event_type != EventType::Http4xx {
+        if event.event_type != EventType::Http4xx || self.ignored_status(event) {
             return None;
         }
 
@@ -376,5 +404,88 @@ mod tests {
         let s = signal.unwrap();
         assert!(s.reason.contains("10.0.0.42"));
         assert!(s.reason.contains("HTTP 4xx flood"));
+    }
+
+    fn make_status_event(ip: &str, status: u16, ts: DateTime<Utc>) -> NormalizedEvent {
+        let mut e = make_4xx_event(ip, ts);
+        e.metadata
+            .insert("status_code".to_string(), status.to_string());
+        e
+    }
+
+    #[test]
+    fn client_closed_499_is_not_counted_by_default() {
+        // 2026-10-21: an iPhone scrolling a gallery aborted 102 image
+        // downloads within a second (102 × 499) and got banned.
+        let det = Http4xxFloodDetector::new();
+        let base = Utc::now();
+        for i in 0..150 {
+            let ev = make_status_event(
+                "100.64.30.1",
+                499,
+                base + chrono::Duration::milliseconds(i * 10),
+            );
+            assert!(det.process(&ev).is_none(), "499 #{i} must not count");
+        }
+        // 499s do not pre-fill the window either.
+        for i in 0..49 {
+            let ev = make_status_event(
+                "100.64.30.1",
+                404,
+                base + chrono::Duration::milliseconds(2000 + i),
+            );
+            assert!(det.process(&ev).is_none());
+        }
+    }
+
+    #[test]
+    fn nginx_444_and_other_4xx_still_count() {
+        let det = Http4xxFloodDetector::new();
+        let base = Utc::now();
+        let mut fired = false;
+        for i in 0..50 {
+            let status = if i % 2 == 0 { 444 } else { 400 };
+            let ev = make_status_event(
+                "100.64.30.2",
+                status,
+                base + chrono::Duration::milliseconds(i * 10),
+            );
+            fired |= det.process(&ev).is_some();
+        }
+        assert!(fired, "444/400 flood must still be detected");
+    }
+
+    #[test]
+    fn ignore_statuses_is_configurable() {
+        let base = Utc::now();
+        // Empty list = historic behaviour, 499 counted.
+        let det = Http4xxFloodDetector::new().with_ignore_statuses(Vec::new());
+        let fired = (0..50).any(|i| {
+            det.process(&make_status_event(
+                "100.64.30.3",
+                499,
+                base + chrono::Duration::milliseconds(i),
+            ))
+            .is_some()
+        });
+        assert!(fired);
+        // Custom list.
+        let det = Http4xxFloodDetector::new().with_ignore_statuses(vec![404, 499]);
+        assert!((0..100).all(|i| {
+            det.process(&make_status_event(
+                "100.64.30.4",
+                404,
+                base + chrono::Duration::milliseconds(i),
+            ))
+            .is_none()
+        }));
+        // Events without a status code are counted as before.
+        let det = Http4xxFloodDetector::new();
+        let fired = (0..50).any(|i| {
+            let mut e = make_4xx_event("100.64.30.5", base + chrono::Duration::milliseconds(i));
+            e.metadata.remove("status_code");
+            det.process(&e).is_some()
+        });
+        assert!(fired);
     }
 }

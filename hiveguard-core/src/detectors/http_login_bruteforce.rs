@@ -9,6 +9,7 @@ use ipnet::IpNet;
 
 use crate::detector::Detector;
 use crate::detectors::netkey::subnet_of;
+use crate::http_path::normalize_path;
 use crate::models::{Action, DetectionSignal, EventType, NormalizedEvent};
 
 /// Sweep idle per-IP / per-subnet state every this many counted POSTs.
@@ -186,14 +187,13 @@ impl HttpLoginBruteforceDetector {
         }
     }
 
-    /// Check if the request path matches any monitored login endpoint.
+    /// Check if the request path matches any monitored login endpoint:
+    /// prefix of the raw target or of the normalised path, so `//xmlrpc.php`,
+    /// `/%78mlrpc.php` and `/./xmlrpc.php` (all served as `/xmlrpc.php`)
+    /// count too.
     fn matches_login_path(&self, request_path: &str) -> bool {
-        for login_path in &self.paths {
-            if request_path.starts_with(login_path.as_str()) {
-                return true;
-            }
-        }
-        false
+        let hit = |p: &str| self.paths.iter().any(|l| p.starts_with(l.as_str()));
+        hit(request_path) || hit(&normalize_path(request_path))
     }
 }
 
@@ -540,5 +540,53 @@ mod tests {
             last = det.process(&ev);
         }
         assert_eq!(last.expect("v6 subnet").source_ip.to_string(), "2001:db8:7:7::/64");
+    }
+
+    #[test]
+    fn rewritten_login_paths_are_counted() {
+        // 2026-10-22: 29.5k `POST //xmlrpc.php` went unnoticed; nginx merges
+        // the slashes and WordPress serves the request.
+        for path in [
+            "//xmlrpc.php",
+            "/%78mlrpc.php",
+            "/./xmlrpc.php",
+            "///wp-login.php",
+            "/wp-content/../wp-login.php?redirect_to=%2Fwp-admin%2F",
+        ] {
+            let det = HttpLoginBruteforceDetector::new(); // 5 / 600 s
+            let now = Utc::now();
+            let mut last = None;
+            for i in 0..5 {
+                let ev = make_post_event("100.64.21.7", path, now + chrono::Duration::seconds(i));
+                last = det.process(&ev);
+            }
+            let s = last.unwrap_or_else(|| panic!("{path}: 5th POST must signal"));
+            // The reason keeps the raw path as evidence.
+            assert!(s.reason.contains(path), "{path}: {}", s.reason);
+        }
+    }
+
+    #[test]
+    fn normalisation_does_not_widen_the_login_paths() {
+        let det = HttpLoginBruteforceDetector::new();
+        let now = Utc::now();
+        for (i, path) in [
+            "/blog//xmlrpc-guide",
+            "/wp-loginx",
+            "/%2Fcontact",
+            "/x/xmlrpc.php",
+        ]
+        .iter()
+        .cycle()
+        .take(20)
+        .enumerate()
+        {
+            let ev = make_post_event(
+                "100.64.21.8",
+                path,
+                now + chrono::Duration::seconds(i as i64),
+            );
+            assert!(det.process(&ev).is_none(), "{path}");
+        }
     }
 }

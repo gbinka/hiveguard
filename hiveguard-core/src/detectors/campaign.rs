@@ -37,6 +37,7 @@ use chrono::{DateTime, Utc};
 use ipnet::IpNet;
 
 use crate::detector::Detector;
+use crate::http_path::normalize_path;
 use crate::models::{Action, DetectionSignal, EventType, NormalizedEvent};
 
 /// Sweep idle keys every this many matching events.
@@ -244,14 +245,23 @@ impl CampaignDetector {
         }
     }
 
-    /// The configured endpoint matched by `path` (query string ignored).
+    /// The configured endpoint matched by `path` (query string ignored):
+    /// prefix of the raw path or of the normalised one (`//xmlrpc.php`,
+    /// `/%78mlrpc.php` → `/xmlrpc.php`), so rewritten forms share the
+    /// campaign fingerprint of the canonical endpoint.
     fn matched_endpoint<'a>(&'a self, path: &str) -> Option<&'a str> {
-        let path = path.split(['?', '#']).next().unwrap_or(path);
-        self.cfg
-            .paths
-            .iter()
-            .find(|p| path.len() >= p.len() && path[..p.len()].eq_ignore_ascii_case(p))
-            .map(String::as_str)
+        let find = |path: &str| {
+            self.cfg
+                .paths
+                .iter()
+                .find(|p| {
+                    path.len() >= p.len()
+                        && path.as_bytes()[..p.len()].eq_ignore_ascii_case(p.as_bytes())
+                })
+                .map(String::as_str)
+        };
+        let raw = path.split(['?', '#']).next().unwrap_or(path);
+        find(raw).or_else(|| find(&normalize_path(path)))
     }
 
     fn ua_ignored(&self, ua: &str) -> bool {
@@ -815,5 +825,32 @@ mod tests {
         assert!(d.process_multi(&e2).is_empty());
         assert_eq!(d.process_multi(&e3).len(), 1);
         assert_eq!(d.tracked_keys(), 1);
+    }
+
+    #[test]
+    fn rewritten_paths_join_the_canonical_endpoint() {
+        // 2026-10-22: a GCP fleet used `POST //xmlrpc.php` to slip past the
+        // prefix match.
+        let d = CampaignDetector::with_config(CampaignConfig {
+            min_distinct_ips: 3,
+            min_requests: 3,
+            ..Default::default()
+        });
+        let mut out = Vec::new();
+        for (i, path) in ["//xmlrpc.php", "/%78mlrpc.php", "/./xmlrpc.php"]
+            .iter()
+            .enumerate()
+        {
+            let mut e = login(pool_ip(i as u32 + 1), base(), GOOSEE, 200, "a.pl");
+            e.metadata.insert("path".into(), (*path).into());
+            out = d.process_multi(&e);
+        }
+        assert_eq!(out.len(), 1, "third rewritten POST completes the campaign");
+        assert_eq!(d.tracked_keys(), 1);
+        // Multi-byte paths must not panic in the prefix comparison.
+        let d = CampaignDetector::new();
+        let mut e = login(pool_ip(9), base(), GOOSEE, 200, "a.pl");
+        e.metadata.insert("path".into(), "/żółć-gęślą-jaźń".into());
+        assert!(d.process_multi(&e).is_empty());
     }
 }

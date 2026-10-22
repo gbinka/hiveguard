@@ -379,6 +379,11 @@ plugins:
       # query_patterns: ["pearcmd", "peclcmd", "allow_url_include", "/etc/passwd", "jndi:"]
       # exact_paths: ["/mcp", "/api/mcp", "/v1/models"]   # [] if this host serves them
       # ipv6_prefix: 128
+      # extra_paths / extra_segment_paths / extra_query_patterns: appended to
+      # the list in effect (default or override) instead of replacing it:
+      # extra_segment_paths: ["/.kube", "/.config/gcloud"]
+      # extra_query_patterns: ["file:///"]
+      # detect_traversal: true          # '..' climbing above the root
   - id: detector.scanner_fingerprint
     config:
       ban_duration_secs: 259200

@@ -5,6 +5,12 @@
   "properties": {
     "threshold": { "type": "integer", "minimum": 1, "maximum": 1000000 },
     "window_secs": { "type": "integer", "minimum": 1, "maximum": 604800 },
-    "ban_duration_secs": { "type": "integer", "minimum": 1, "maximum": 31536000 }
+    "ban_duration_secs": { "type": "integer", "minimum": 1, "maximum": 31536000 },
+    "ignore_statuses": {
+      "type": "array",
+      "items": { "type": "integer", "minimum": 100, "maximum": 599 },
+      "uniqueItems": true,
+      "description": "Status codes that are not counted. Default [499] (nginx: client closed the connection, e.g. a phone aborting image downloads). 444 is counted. [] = count every 4xx."
+    }
   }
 }

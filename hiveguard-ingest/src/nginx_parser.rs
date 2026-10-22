@@ -6,7 +6,7 @@ use chrono::{DateTime, FixedOffset, Utc};
 use notify::{EventKind, RecursiveMode, Watcher};
 use regex::Regex;
 use tokio::sync::mpsc;
-use tracing::{info, trace, warn};
+use tracing::{info, warn};
 
 use hiveguard_core::errors::HiveGuardError;
 use hiveguard_core::models::{EventType, NormalizedEvent};
@@ -58,24 +58,6 @@ pub fn parse_nginx_timestamp(ts: &str) -> Option<DateTime<Utc>> {
         .map(|dt: DateTime<FixedOffset>| dt.with_timezone(&Utc))
 }
 
-/// Parse the request line into (method, path, protocol).
-/// Returns None if the request line is malformed.
-fn parse_request_line(request: &str) -> Option<(String, String, String)> {
-    let parts: Vec<&str> = request.splitn(3, ' ').collect();
-    if parts.len() >= 2 {
-        let method = parts[0].to_string();
-        let path = parts[1].to_string();
-        let protocol = if parts.len() == 3 {
-            parts[2].to_string()
-        } else {
-            String::new()
-        };
-        Some((method, path, protocol))
-    } else {
-        None
-    }
-}
-
 /// Map HTTP status code to an EventType.
 fn status_to_event_type(status: u16) -> EventType {
     match status {
@@ -101,14 +83,9 @@ pub fn parse_nginx_line(line: &str, pattern: &NginxPattern) -> Option<NginxEvent
 
     let timestamp = parse_nginx_timestamp(&caps[2]).unwrap_or_else(Utc::now);
 
-    let request_str = &caps[3];
-    let (method, path, protocol) = match parse_request_line(request_str) {
-        Some(parsed) => parsed,
-        None => {
-            trace!(line = line, "Malformed request line, skipping");
-            return None;
-        }
-    };
+    // Malformed request lines (`""`, `"-"`, TLS garbage) yield method "-"
+    // and an empty path instead of being dropped (same as source-file).
+    let (method, path, protocol) = hiveguard_plugin_utils::nginx::split_request_line(&caps[3]);
 
     let status_code: u16 = match caps[4].parse() {
         Ok(s) => s,
@@ -381,6 +358,23 @@ mod tests {
         let event = parse_nginx_line(line, &pattern()).unwrap();
         assert_eq!(event.source_ip, "192.168.1.10".parse::<IpAddr>().unwrap());
         assert_eq!(event.path, "/dashboard");
+    }
+
+    #[test]
+    fn test_malformed_request_line_still_parses() {
+        // `"-" 400` / `"" 400` / TLS garbage: the connection-flood lines must
+        // stay visible (method "-", empty path), see source-file.
+        for line in [
+            r#"100.64.72.70 - - [21/Oct/2026:11:23:01 +0000] "-" 400 166 "-" "-""#,
+            r#"100.64.72.70 - - [21/Oct/2026:11:23:01 +0000] "" 400 0 "-" "-""#,
+            r#"100.64.72.70 - - [21/Oct/2026:11:23:01 +0000] "\x16\x03\x01\x00\xF7\x01" 400 166 "-" "-""#,
+        ] {
+            let event = parse_nginx_line(line, &pattern()).unwrap_or_else(|| panic!("{line}"));
+            assert_eq!(event.method, "-");
+            assert_eq!(event.path, "");
+            assert_eq!(event.protocol, "");
+            assert_eq!(event.status_code, 400);
+        }
     }
 
     #[test]
