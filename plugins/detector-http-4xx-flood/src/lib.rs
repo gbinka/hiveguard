@@ -2,7 +2,7 @@ use std::time::Duration;
 
 use chrono::Utc;
 use hiveguard_core::Detector;
-use hiveguard_core::detectors::http_4xx_flood::default_ignore_statuses;
+use hiveguard_core::detectors::http_4xx_flood::{default_ignore_paths, default_ignore_statuses};
 use hiveguard_core::detectors::Http4xxFloodDetector;
 use hiveguard_core::models::EventType;
 use hiveguard_plugin_api::prelude::*;
@@ -18,6 +18,9 @@ struct Config {
     ban_duration_secs: Option<u64>,
     /// Status codes that are not counted (default [499]; [] = count all).
     ignore_statuses: Option<Vec<u16>>,
+    /// Normalised-path prefixes whose 4xx are not counted (default: browser
+    /// icon / manifest files; [] = count all).
+    ignore_paths: Option<Vec<String>>,
 }
 
 pub struct Http4xxFloodPlugin {
@@ -58,6 +61,7 @@ impl Http4xxFloodPlugin {
         let ban = Duration::from_secs(cfg.ban_duration_secs.unwrap_or(3_600));
         Http4xxFloodDetector::with_config(threshold, window, ban)
             .with_ignore_statuses(cfg.ignore_statuses.unwrap_or_else(default_ignore_statuses))
+            .with_ignore_paths(cfg.ignore_paths.unwrap_or_else(default_ignore_paths))
     }
 }
 
@@ -221,5 +225,58 @@ mod tests {
             &serde_json::json!({ "ignore_statuses": [42] })
         )
         .is_err());
+    }
+
+    fn path_event(ip: &str, path: &str, ms: i64) -> NormalizedEvent {
+        let mut e = status_event(ip, 404, ms);
+        e.metadata.insert("path".to_string(), path.to_string());
+        e
+    }
+
+    #[tokio::test]
+    async fn ignore_paths_default_and_override() {
+        let schema = include_str!("../schema.json");
+        let plugin = Http4xxFloodPlugin::create(test_ctx(), serde_json::json!({}))
+            .await
+            .unwrap();
+        assert!((0..200).all(|i| plugin
+            .process(&path_event(
+                "100.64.41.1",
+                "/apple-touch-icon-152x152-precomposed.png",
+                i
+            ))
+            .is_none()));
+        assert!((0..50).any(|i| plugin
+            .process(&path_event("100.64.41.2", "/.well-known/core.php", i))
+            .is_some()));
+
+        let cfg = serde_json::json!({ "ignore_paths": ["/thumbs/"] });
+        hiveguard_plugin_api::validate_against_schema(schema, &cfg).unwrap();
+        let plugin = Http4xxFloodPlugin::create(test_ctx(), cfg).await.unwrap();
+        assert!((0..200).all(|i| plugin
+            .process(&path_event("100.64.41.3", "/thumbs/a.jpg", i))
+            .is_none()));
+        assert!((0..50).any(|i| plugin
+            .process(&path_event("100.64.41.4", "/apple-touch-icon.png", i))
+            .is_some()));
+
+        let cfg = serde_json::json!({ "ignore_paths": [] });
+        hiveguard_plugin_api::validate_against_schema(schema, &cfg).unwrap();
+        // Old configs still validate (no ignore_paths); bad entries do not.
+        hiveguard_plugin_api::validate_against_schema(
+            schema,
+            &serde_json::json!({ "threshold": 50, "window_secs": 60, "ban_duration_secs": 3600, "ignore_statuses": [499] }),
+        )
+        .unwrap();
+        for bad in [
+            serde_json::json!({ "ignore_paths": ["favicon.ico"] }),
+            serde_json::json!({ "ignore_paths": [""] }),
+            serde_json::json!({ "ignore_path": ["/x"] }),
+        ] {
+            assert!(
+                hiveguard_plugin_api::validate_against_schema(schema, &bad).is_err(),
+                "{bad}"
+            );
+        }
     }
 }

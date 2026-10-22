@@ -7,6 +7,7 @@ use dashmap::DashMap;
 use ipnet::IpNet;
 
 use crate::detector::Detector;
+use crate::http_path::normalize_path;
 use crate::models::{Action, DetectionSignal, EventType, NormalizedEvent};
 
 /// Status codes never counted by default: nginx's 499 means the *client*
@@ -15,6 +16,29 @@ use crate::models::{Action, DetectionSignal, EventType, NormalizedEvent};
 /// hostile. 444 (nginx dropped the connection) is still counted.
 pub fn default_ignore_statuses() -> Vec<u16> {
     vec![499]
+}
+
+/// Paths whose 4xx responses are not counted by default (prefixes of the
+/// normalised path, case-insensitive). Browsers fetch these on their own
+/// and many sites do not have them: Safari / iOS asks for several
+/// `/apple-touch-icon*.png` variants per page view, so a few colleagues
+/// behind one NAT address (an academic network, 2026-10) produced a 404
+/// burst and a ban. `/.well-known/` as a whole is **not** listed — scanners
+/// probe it for webshells (`/.well-known/core.php`) and ACME leftovers —
+/// only the files that apps and browsers request automatically.
+pub fn default_ignore_paths() -> Vec<String> {
+    [
+        "/apple-touch-icon",
+        "/favicon.ico",
+        "/browserconfig.xml",
+        "/site.webmanifest",
+        "/.well-known/apple-app-site-association",
+        "/.well-known/assetlinks.json",
+        "/.well-known/traffic-advice",
+    ]
+    .iter()
+    .map(|s| s.to_string())
+    .collect()
 }
 
 /// HTTP 4xx flood detector.
@@ -27,6 +51,8 @@ pub struct Http4xxFloodDetector {
     ban_duration: Duration,
     /// Status codes that are not counted (`status_code` metadata).
     ignore_statuses: Vec<u16>,
+    /// Lower-cased prefixes of the normalised path that are not counted.
+    ignore_paths: Vec<String>,
     /// Sliding window of 4xx timestamps per IP
     hits: DashMap<IpAddr, VecDeque<DateTime<Utc>>>,
 }
@@ -38,6 +64,7 @@ impl Http4xxFloodDetector {
             window: Duration::from_secs(60),        // 1 min
             ban_duration: Duration::from_secs(3600), // 1h
             ignore_statuses: default_ignore_statuses(),
+            ignore_paths: default_ignore_paths(),
             hits: DashMap::new(),
         }
     }
@@ -48,6 +75,7 @@ impl Http4xxFloodDetector {
             window,
             ban_duration,
             ignore_statuses: default_ignore_statuses(),
+            ignore_paths: default_ignore_paths(),
             hits: DashMap::new(),
         }
     }
@@ -57,6 +85,32 @@ impl Http4xxFloodDetector {
     pub fn with_ignore_statuses(mut self, statuses: Vec<u16>) -> Self {
         self.ignore_statuses = statuses;
         self
+    }
+
+    /// Replace the list of ignored path prefixes (default
+    /// [`default_ignore_paths`]; empty = count every path). Matched
+    /// case-insensitively against the normalised path (query cut, slashes
+    /// merged, one percent-decode, dot segments resolved).
+    pub fn with_ignore_paths(mut self, paths: Vec<String>) -> Self {
+        self.ignore_paths = paths
+            .into_iter()
+            .map(|p| p.trim().to_lowercase())
+            .filter(|p| !p.is_empty())
+            .collect();
+        self
+    }
+
+    fn ignored_path(&self, event: &NormalizedEvent) -> bool {
+        if self.ignore_paths.is_empty() {
+            return false;
+        }
+        let Some(raw) = event.metadata.get("path") else {
+            return false;
+        };
+        let path = normalize_path(raw).to_lowercase();
+        self.ignore_paths
+            .iter()
+            .any(|p| path.starts_with(p.as_str()))
     }
 
     fn ignored_status(&self, event: &NormalizedEvent) -> bool {
@@ -104,7 +158,10 @@ impl Detector for Http4xxFloodDetector {
     }
 
     fn process(&self, event: &NormalizedEvent) -> Option<DetectionSignal> {
-        if event.event_type != EventType::Http4xx || self.ignored_status(event) {
+        if event.event_type != EventType::Http4xx
+            || self.ignored_status(event)
+            || self.ignored_path(event)
+        {
             return None;
         }
 
@@ -487,5 +544,100 @@ mod tests {
             det.process(&e).is_some()
         });
         assert!(fired);
+    }
+
+    fn path_event(ip: &str, path: &str, ts: DateTime<Utc>) -> NormalizedEvent {
+        let mut e = make_4xx_event(ip, ts);
+        e.metadata.insert("path".to_string(), path.to_string());
+        e
+    }
+
+    /// 2026-10: Safari/iOS users behind one academic NAT address fetched
+    /// every `/apple-touch-icon*.png` variant per page (404 each) and the
+    /// address was banned.
+    #[test]
+    fn browser_icon_and_manifest_404s_are_not_counted() {
+        let det = Http4xxFloodDetector::new();
+        let base = Utc::now();
+        let paths = [
+            "/apple-touch-icon.png",
+            "/apple-touch-icon-precomposed.png",
+            "/apple-touch-icon-120x120.png",
+            "/apple-touch-icon-120x120-precomposed.png",
+            "/Apple-Touch-Icon.png",
+            "//apple-touch-icon.png",
+            "/favicon.ico",
+            "/favicon.ico?v=2",
+            "/browserconfig.xml",
+            "/site.webmanifest",
+            "/.well-known/apple-app-site-association",
+            "/.well-known/assetlinks.json",
+            "/.well-known/traffic-advice",
+        ];
+        for i in 0..300 {
+            let ts = base + chrono::Duration::milliseconds(i * 100);
+            let p = paths[i as usize % paths.len()];
+            assert!(
+                det.process(&path_event("100.64.70.1", p, ts)).is_none(),
+                "{p}"
+            );
+        }
+        // They do not pre-fill the window: 49 real 404s still do not ban.
+        for i in 0..49 {
+            let ts = base + chrono::Duration::milliseconds(30_000 + i);
+            assert!(det.process(&path_event("100.64.70.1", "/x", ts)).is_none());
+        }
+    }
+
+    #[test]
+    fn well_known_probes_and_lookalikes_still_count() {
+        let det = Http4xxFloodDetector::new();
+        let base = Utc::now();
+        let paths = [
+            "/.well-known/core.php",
+            "/.well-known/acme-challenge/x.php",
+            "/.well-known/security.txt",
+            "/img/apple-touch-icon.png",
+            "/favicon.php",
+        ];
+        let fired = (0..50).any(|i| {
+            let ts = base + chrono::Duration::milliseconds(i * 10);
+            det.process(&path_event(
+                "100.64.70.2",
+                paths[i as usize % paths.len()],
+                ts,
+            ))
+            .is_some()
+        });
+        assert!(fired, "scanner 404s under /.well-known/ must still count");
+    }
+
+    #[test]
+    fn ignore_paths_is_configurable() {
+        let base = Utc::now();
+        let det = Http4xxFloodDetector::new().with_ignore_paths(vec![]);
+        assert!((0..50).any(|i| det
+            .process(&path_event(
+                "100.64.70.3",
+                "/apple-touch-icon.png",
+                base + chrono::Duration::milliseconds(i)
+            ))
+            .is_some()));
+        let det = Http4xxFloodDetector::new().with_ignore_paths(vec!["/Static/Thumbs/".into()]);
+        assert!((0..200).all(|i| det
+            .process(&path_event(
+                "100.64.70.4",
+                "/static/thumbs/a.jpg",
+                base + chrono::Duration::milliseconds(i)
+            ))
+            .is_none()));
+        // A replaced list no longer contains the defaults.
+        assert!((0..50).any(|i| det
+            .process(&path_event(
+                "100.64.70.5",
+                "/favicon.ico",
+                base + chrono::Duration::milliseconds(i)
+            ))
+            .is_some()));
     }
 }

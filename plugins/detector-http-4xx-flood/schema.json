@@ -11,6 +11,11 @@
       "items": { "type": "integer", "minimum": 100, "maximum": 599 },
       "uniqueItems": true,
       "description": "Status codes that are not counted. Default [499] (nginx: client closed the connection, e.g. a phone aborting image downloads). 444 is counted. [] = count every 4xx."
+    },
+    "ignore_paths": {
+      "type": "array",
+      "items": { "type": "string", "minLength": 2, "pattern": "^/" },
+      "description": "Prefixes of the normalised request path (query cut, slashes merged, one percent-decode, dot segments resolved; case-insensitive) whose 4xx responses are not counted by this detector (path_probe and the other detectors still see them). Default: /apple-touch-icon /favicon.ico /browserconfig.xml /site.webmanifest /.well-known/apple-app-site-association /.well-known/assetlinks.json /.well-known/traffic-advice (files browsers and apps request on their own; /.well-known/ as a whole is not ignored because scanners probe it). A list here REPLACES the defaults; [] = count every path."
     }
   }
 }

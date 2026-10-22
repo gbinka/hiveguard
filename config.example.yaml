@@ -409,6 +409,14 @@ plugins:
       # extra_segment_paths: ["/.kube", "/.config/gcloud"]
       # extra_query_patterns: ["file:///"]
       # detect_traversal: true          # '..' climbing above the root
+  # 4xx rate per IP (soft: never counts for repeat offences / subnet escalation).
+  # - id: detector.http_4xx_flood
+  #   config:
+  #     threshold: 50
+  #     window_secs: 60
+  #     ban_duration_secs: 3600
+  #     ignore_statuses: [499]        # client closed the connection
+  #     # ignore_paths: ["/apple-touch-icon", "/favicon.ico", ...]   # default list; [] = count all
   - id: detector.scanner_fingerprint
     config:
       ban_duration_secs: 259200
