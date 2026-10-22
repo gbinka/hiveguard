@@ -28,7 +28,7 @@ Matching is a case-insensitive substring of the `User-Agent`.
 Built-in defaults (used when `scanners` is absent): `nikto sqlmap nuclei
 nessus openvas w3af skipfish wpscan dirbuster gobuster masscan zgrab wp2shell
 cve-20 l9scan l9explore infrawatch pbx-scanner censysinspect odin-scanner
-modatscanner`, plus exploit payloads carried in the UA itself: `jndi:`
+modatscanner mozlila` (`Mozlila` = misspelt UA of a webshell checker), plus exploit payloads carried in the UA itself: `jndi:`
 (Log4Shell), `/etc/passwd`, `win.ini`, `boot.ini`, `() {` (Shellshock),
 `sleep(` (time-based SQLi), `<script` (XSS). None of these occurs in browser
 or search-engine UAs.
@@ -38,6 +38,6 @@ defaults.** Add them with `extra_scanners` (binary with this key first):
 
 ```yaml
       extra_scanners: ["wp2shell", "cve-20", "l9scan", "l9explore", "infrawatch",
-                       "pbx-scanner", "censysinspect", "odin-scanner", "modatscanner",
+                       "pbx-scanner", "censysinspect", "odin-scanner", "modatscanner", "mozlila",
                        "jndi:", "/etc/passwd", "win.ini", "boot.ini", "() {", "sleep(", "<script"]
 ```
