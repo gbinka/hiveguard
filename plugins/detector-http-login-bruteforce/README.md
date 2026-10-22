@@ -22,6 +22,28 @@ plugins:
 - `window_secs`: sliding window in seconds.
 - `ban_duration_secs`: suggested ban duration in seconds.
 
+### Slow brute-force tier (on by default)
+
+Bots learn the short threshold and stay just below it (17–18 POSTs per hour
+for days against a 20/h limit, or one login cycle every 12 minutes). Every
+counted POST is therefore also counted per IP in a long window:
+
+- `long_window_secs` (default `86400`), `long_threshold` (default `40`, `0` =
+  off), `long_ban_duration_secs` (default `604800`, 7 days).
+
+A legitimate user does not send 40 login POSTs a day from one address; an
+office NAT shared by many editors, or an XML-RPC client (Jetpack, mobile app)
+that is not whitelisted, can. Whitelist such sources. Only the last
+`long_threshold` timestamps (4 bytes each) are kept per IP, and idle IPs are
+swept, so a busy site does not hold a day of history per request. A short-tier
+ban resets the long counter.
+
+```yaml
+      long_window_secs: 86400
+      long_threshold: 40
+      long_ban_duration_secs: 604800
+```
+
 ### Subnet aggregation (UA-rotating botnets)
 
 A botnet spreading `POST /wp-login.php` over 50 addresses of one /24, each with

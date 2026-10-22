@@ -1,5 +1,6 @@
 use std::collections::VecDeque;
 use std::net::IpAddr;
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::Duration;
 
 use chrono::{DateTime, Utc};
@@ -8,6 +9,7 @@ use ipnet::IpNet;
 
 use crate::detector::Detector;
 use crate::detectors::netkey::{source_key, DEFAULT_IPV6_PREFIX};
+use crate::detectors::rate_tier::{fmt_window, RateTier};
 use crate::models::{Action, DetectionSignal, EventType, NormalizedEvent};
 
 /// SSH brute-force and user-enumeration detector.
@@ -18,6 +20,12 @@ use crate::models::{Action, DetectionSignal, EventType, NormalizedEvent};
 ///
 /// IPv6 sources are counted per `/ipv6_prefix` (default /64) and banned as
 /// that prefix, so a client rotating addresses inside its /64 is one source.
+///
+/// A third, **long** tier (default 8 failures in 24 h, ban 48 h) catches slow
+/// brute force that stays below the short window: one attempt per hour on
+/// `root`, or a distributed spray where each address tries every ~1.5 h. It
+/// counts every failure (normal and invalid-user) and keeps at most
+/// `long_threshold` timestamps per source (see [`RateTier`]).
 pub struct SshBruteforceDetector {
     /// Normal brute-force settings
     threshold: u32,
@@ -35,6 +43,26 @@ pub struct SshBruteforceDetector {
     enum_failures: DashMap<IpAddr, VecDeque<DateTime<Utc>>>,
     /// IPv6 aggregation prefix (0/128 = per address).
     ipv6_prefix: u8,
+    /// Slow brute force: failures within a long window (threshold 0 = off).
+    long: RateTier,
+    events: AtomicU64,
+}
+
+/// Long-tier defaults (plugin keys `long_window_secs`, `long_threshold`,
+/// `long_ban_duration_secs`).
+pub const DEFAULT_LONG_WINDOW_SECS: u64 = 86_400;
+pub const DEFAULT_LONG_THRESHOLD: u32 = 8;
+pub const DEFAULT_LONG_BAN_SECS: u64 = 172_800;
+
+/// Sweep idle per-source state every this many failures.
+const SWEEP_EVERY: u64 = 4096;
+
+fn default_long_tier() -> RateTier {
+    RateTier::new(
+        DEFAULT_LONG_THRESHOLD,
+        Duration::from_secs(DEFAULT_LONG_WINDOW_SECS),
+        Duration::from_secs(DEFAULT_LONG_BAN_SECS),
+    )
 }
 
 impl SshBruteforceDetector {
@@ -49,6 +77,8 @@ impl SshBruteforceDetector {
             failures: DashMap::new(),
             enum_failures: DashMap::new(),
             ipv6_prefix: DEFAULT_IPV6_PREFIX,
+            long: default_long_tier(),
+            events: AtomicU64::new(0),
         }
     }
 
@@ -71,6 +101,8 @@ impl SshBruteforceDetector {
             failures: DashMap::new(),
             enum_failures: DashMap::new(),
             ipv6_prefix: DEFAULT_IPV6_PREFIX,
+            long: default_long_tier(),
+            events: AtomicU64::new(0),
         }
     }
 
@@ -78,6 +110,31 @@ impl SshBruteforceDetector {
     pub fn with_ipv6_prefix(mut self, prefix: u8) -> Self {
         self.ipv6_prefix = prefix;
         self
+    }
+
+    /// Configure the long (slow brute-force) tier; `threshold` 0 disables it.
+    pub fn with_long_window(
+        mut self,
+        threshold: u32,
+        window: Duration,
+        ban_duration: Duration,
+    ) -> Self {
+        self.long = RateTier::new(threshold, window, ban_duration);
+        self
+    }
+
+    fn maybe_sweep(&self, now: DateTime<Utc>) {
+        if self.events.fetch_add(1, Ordering::Relaxed) % SWEEP_EVERY != SWEEP_EVERY - 1 {
+            return;
+        }
+        let cutoff =
+            |w: Duration| now - chrono::Duration::from_std(w).unwrap_or(chrono::Duration::zero());
+        let (short, enum_) = (cutoff(self.window), cutoff(self.enum_window));
+        self.failures
+            .retain(|_, d| d.back().is_some_and(|t| *t >= short));
+        self.enum_failures
+            .retain(|_, d| d.back().is_some_and(|t| *t >= enum_));
+        self.long.sweep(now);
     }
 
     fn compute_evidence_hash(ip: &IpAddr, reason: &str) -> [u8; 32] {
@@ -122,6 +179,11 @@ impl Detector for SshBruteforceDetector {
             .get("invalid_user")
             .map(|v| v == "true")
             .unwrap_or(false);
+        self.maybe_sweep(now);
+
+        // Long tier counts every failure; evaluated after the short tiers so
+        // a fast attack is reported (and banned) by the short tier.
+        let long_fired = self.long.record(ip, now);
 
         // Always track in the normal brute-force window
         {
@@ -138,6 +200,7 @@ impl Detector for SshBruteforceDetector {
                 let evidence_hash = Self::compute_evidence_hash(&ip, &reason);
                 // Clear to avoid re-triggering on every subsequent event
                 deque.clear();
+                self.long.forget(&ip);
                 return Some(DetectionSignal {
                     source_ip: key,
                     severity: 150,
@@ -165,6 +228,7 @@ impl Detector for SshBruteforceDetector {
                 );
                 let evidence_hash = Self::compute_evidence_hash(&ip, &reason);
                 deque.clear();
+                self.long.forget(&ip);
                 return Some(DetectionSignal {
                     source_ip: key,
                     severity: 180,
@@ -178,7 +242,25 @@ impl Detector for SshBruteforceDetector {
             }
         }
 
-        None
+        let count = long_fired?;
+        let reason = format!(
+            "SSH slow brute-force: {count} failed logins from {key} in {}",
+            fmt_window(self.long.window())
+        );
+        let evidence_hash = Self::compute_evidence_hash(&ip, &reason);
+        // A short-tier window may still hold a few of these failures.
+        self.failures.remove(&ip);
+        self.enum_failures.remove(&ip);
+        Some(DetectionSignal {
+            source_ip: key,
+            severity: 150,
+            confidence: 0.9,
+            reason,
+            evidence_hash,
+            suggested_action: Action::Ban(self.long.ban_duration()),
+            detector_name: self.name().to_string(),
+            timestamp: now,
+        })
     }
 }
 
@@ -533,5 +615,168 @@ mod tests {
             last = det.process(&make_auth_failure(&format!("100.64.0.{i}"), now, false));
         }
         assert!(last.is_none());
+    }
+
+    // --- Long (slow brute-force) tier ---
+
+    /// Production 2026-10: one password attempt on `root` every ~60 min for
+    /// 11 days (206 attempts) never reached 5 in 300 s. The long tier bans on
+    /// the 8th attempt, ~7 h in, for 48 h.
+    #[test]
+    fn long_tier_bans_one_root_attempt_per_hour() {
+        let det = SshBruteforceDetector::new();
+        let t0 = Utc::now();
+        for h in 0..7 {
+            let ts = t0 + chrono::Duration::minutes(h * 60 + (h % 3) * 7);
+            assert!(
+                det.process(&make_auth_failure("100.64.7.7", ts, false))
+                    .is_none(),
+                "hour {h}"
+            );
+        }
+        let s = det
+            .process(&make_auth_failure(
+                "100.64.7.7",
+                t0 + chrono::Duration::hours(7),
+                false,
+            ))
+            .expect("8th attempt in 24h bans");
+        assert_eq!(
+            s.suggested_action,
+            Action::Ban(Duration::from_secs(DEFAULT_LONG_BAN_SECS))
+        );
+        assert_eq!(s.source_ip.to_string(), "100.64.7.7/32");
+        assert!(
+            s.reason.contains("slow brute-force") && s.reason.contains("24h"),
+            "{}",
+            s.reason
+        );
+        assert!(s.severity as f32 * s.confidence >= 100.0, "bans on its own");
+        // History cleared: the next attempt starts a new count.
+        assert!(det
+            .process(&make_auth_failure(
+                "100.64.7.7",
+                t0 + chrono::Duration::hours(8),
+                false
+            ))
+            .is_none());
+    }
+
+    /// Production 2026-10: distributed invalid-user spray, median gap of
+    /// 84 min per address. An address that keeps that pace is banned after
+    /// its 8th attempt (~10 h); one that tries every 4 h (6 per day) stays
+    /// below the default and is left to the subnet escalation / operator.
+    #[test]
+    fn long_tier_spray_with_84_minute_gap() {
+        let det = SshBruteforceDetector::new();
+        let t0 = Utc::now();
+        let mut fired_at = None;
+        for i in 0..12 {
+            let ts = t0 + chrono::Duration::minutes(i * 84);
+            if det
+                .process(&make_auth_failure("100.64.8.1", ts, true))
+                .is_some()
+            {
+                fired_at = Some(i);
+                break;
+            }
+        }
+        assert_eq!(fired_at, Some(7), "8th invalid-user attempt");
+
+        for i in 0..12 {
+            let ts = t0 + chrono::Duration::hours(i * 4);
+            assert!(det
+                .process(&make_auth_failure("100.64.8.2", ts, true))
+                .is_none());
+        }
+    }
+
+    #[test]
+    fn long_tier_can_be_disabled_and_tuned() {
+        let off = SshBruteforceDetector::new().with_long_window(
+            0,
+            Duration::from_secs(86_400),
+            Duration::from_secs(60),
+        );
+        let t0 = Utc::now();
+        for h in 0..48 {
+            assert!(off
+                .process(&make_auth_failure(
+                    "100.64.9.1",
+                    t0 + chrono::Duration::hours(h),
+                    false
+                ))
+                .is_none());
+        }
+        let tuned = SshBruteforceDetector::new().with_long_window(
+            3,
+            Duration::from_secs(3 * 3600),
+            Duration::from_secs(600),
+        );
+        assert!(tuned
+            .process(&make_auth_failure("100.64.9.2", t0, false))
+            .is_none());
+        assert!(tuned
+            .process(&make_auth_failure(
+                "100.64.9.2",
+                t0 + chrono::Duration::hours(1),
+                false
+            ))
+            .is_none());
+        let s = tuned
+            .process(&make_auth_failure(
+                "100.64.9.2",
+                t0 + chrono::Duration::hours(2),
+                false,
+            ))
+            .expect("3 in 3h");
+        assert_eq!(s.suggested_action, Action::Ban(Duration::from_secs(600)));
+        assert!(s.reason.contains("3h"));
+    }
+
+    #[test]
+    fn short_tier_firing_resets_long_tier() {
+        let det = SshBruteforceDetector::new();
+        let t0 = Utc::now();
+        // 5 fast failures -> short-tier ban (24h), not the long tier.
+        let mut last = None;
+        for i in 0..5 {
+            last = det.process(&make_auth_failure(
+                "100.64.9.3",
+                t0 + chrono::Duration::seconds(i),
+                false,
+            ));
+        }
+        let s = last.expect("short tier");
+        assert_eq!(s.suggested_action, Action::Ban(Duration::from_secs(86_400)));
+        // Three slow failures afterwards: 3 < 8, the five fast ones were forgotten.
+        for h in 1..=3 {
+            assert!(det
+                .process(&make_auth_failure(
+                    "100.64.9.3",
+                    t0 + chrono::Duration::hours(h),
+                    false
+                ))
+                .is_none());
+        }
+    }
+
+    #[test]
+    fn long_tier_aggregates_ipv6_per_prefix() {
+        let det = SshBruteforceDetector::new();
+        let t0 = Utc::now();
+        let mut last = None;
+        for i in 0..8 {
+            let ip = format!("2001:db8:7:1::{:x}", i + 1);
+            last = det.process(&make_auth_failure(
+                &ip,
+                t0 + chrono::Duration::hours(i),
+                false,
+            ));
+        }
+        assert_eq!(
+            last.expect("8 in 24h per /64").source_ip.to_string(),
+            "2001:db8:7:1::/64"
+        );
     }
 }

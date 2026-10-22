@@ -16,6 +16,7 @@ pub mod webshell_probe;
 pub mod distributed_crawl;
 pub mod attack_state;
 pub mod netkey;
+pub mod rate_tier;
 pub mod factory;
 
 pub use ssh_bruteforce::SshBruteforceDetector;

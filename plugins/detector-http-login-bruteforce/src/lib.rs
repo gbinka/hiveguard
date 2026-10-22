@@ -4,7 +4,8 @@ use std::time::Duration;
 use chrono::Utc;
 use hiveguard_core::Detector;
 use hiveguard_core::detectors::http_login_bruteforce::{
-    HttpLoginBruteforceDetector, DEFAULT_SUBNET_MIN_DISTINCT_IPS, DEFAULT_SUBNET_THRESHOLD,
+    HttpLoginBruteforceDetector, DEFAULT_LONG_BAN_SECS, DEFAULT_LONG_THRESHOLD,
+    DEFAULT_LONG_WINDOW_SECS, DEFAULT_SUBNET_MIN_DISTINCT_IPS, DEFAULT_SUBNET_THRESHOLD,
 };
 use hiveguard_core::detectors::netkey::{validate_ipv6_prefix, validate_v4_subnet_prefix};
 use hiveguard_core::models::{EventType, NormalizedEvent};
@@ -25,6 +26,10 @@ struct Config {
     subnet_v6_prefix: Option<u8>,
     subnet_threshold: Option<u32>,
     subnet_min_distinct_ips: Option<usize>,
+    /// Slow brute-force tier per IP (long_threshold 0 = off).
+    long_window_secs: Option<u64>,
+    long_threshold: Option<u32>,
+    long_ban_duration_secs: Option<u64>,
 }
 
 pub struct HttpLoginBruteforcePlugin {
@@ -70,6 +75,11 @@ impl HttpLoginBruteforcePlugin {
                 cfg.subnet_v6_prefix.unwrap_or(0),
                 cfg.subnet_threshold.unwrap_or(DEFAULT_SUBNET_THRESHOLD),
                 cfg.subnet_min_distinct_ips.unwrap_or(DEFAULT_SUBNET_MIN_DISTINCT_IPS),
+            )
+            .with_long_window(
+                cfg.long_threshold.unwrap_or(DEFAULT_LONG_THRESHOLD),
+                Duration::from_secs(cfg.long_window_secs.unwrap_or(DEFAULT_LONG_WINDOW_SECS)),
+                Duration::from_secs(cfg.long_ban_duration_secs.unwrap_or(DEFAULT_LONG_BAN_SECS)),
             )
     }
 }
@@ -228,5 +238,52 @@ mod tests {
         for cfg in [serde_json::json!({"subnet_v4_prefix": 8}), serde_json::json!({"subnet_v6_prefix": 32})] {
             assert!(HttpLoginBruteforcePlugin::create(test_ctx(), cfg).await.is_err());
         }
+    }
+
+    #[test]
+    fn schema_accepts_long_tier_keys() {
+        let schema = include_str!("../schema.json");
+        let ok = serde_json::json!({
+            "threshold": 20, "window_secs": 3600,
+            "long_window_secs": 86400, "long_threshold": 40, "long_ban_duration_secs": 604800
+        });
+        assert!(hiveguard_plugin_api::validate_against_schema(schema, &ok).is_ok());
+        assert!(hiveguard_plugin_api::validate_against_schema(
+            schema,
+            &serde_json::json!({ "long_threshold": 0 })
+        )
+        .is_ok());
+        assert!(hiveguard_plugin_api::validate_against_schema(
+            schema,
+            &serde_json::json!({ "long_window_secs": 5 })
+        )
+        .is_err());
+    }
+
+    #[tokio::test]
+    async fn long_tier_keys_reach_the_detector() {
+        let plugin = HttpLoginBruteforcePlugin::create(
+            test_ctx(),
+            serde_json::json!({ "threshold": 100, "long_threshold": 3, "long_window_secs": 3600, "long_ban_duration_secs": 900 }),
+        )
+        .await
+        .unwrap();
+        let post = |ip: &str| {
+            let mut ev = unrelated_event();
+            ev.source_ip = ip.parse().unwrap();
+            ev.event_type = EventType::HttpRequest;
+            ev.metadata = HashMap::from([
+                ("method".to_string(), "POST".to_string()),
+                ("path".to_string(), "/wp-login.php".to_string()),
+            ]);
+            ev
+        };
+        assert!(plugin.process(&post("100.64.30.1")).is_none());
+        assert!(plugin.process(&post("100.64.30.1")).is_none());
+        let s = plugin.process(&post("100.64.30.1")).expect("long tier");
+        assert_eq!(
+            s.suggested_action,
+            hiveguard_core::models::Action::Ban(Duration::from_secs(900))
+        );
     }
 }

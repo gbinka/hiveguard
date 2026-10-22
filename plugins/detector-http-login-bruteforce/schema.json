@@ -10,6 +10,9 @@
     "subnet_v4_prefix": { "type": "integer", "minimum": 0, "maximum": 32, "description": "Aggregate POSTs per IPv4 subnet of this prefix (e.g. 24) and ban the whole subnet; 0 = off (default). Allowed: 0 or 16..32." },
     "subnet_v6_prefix": { "type": "integer", "minimum": 0, "maximum": 128, "description": "Same for IPv6 (e.g. 64); 0 = off (default). Allowed: 0 or 48..128." },
     "subnet_threshold": { "type": "integer", "minimum": 0, "maximum": 1000000, "description": "POSTs from one subnet within window_secs that trigger a subnet ban; 0 disables subnet aggregation. Default 20." },
-    "subnet_min_distinct_ips": { "type": "integer", "minimum": 1, "maximum": 65536, "description": "Distinct source addresses required in the subnet before it fires. Default 5." }
+    "subnet_min_distinct_ips": { "type": "integer", "minimum": 1, "maximum": 65536, "description": "Distinct source addresses required in the subnet before it fires. Default 5." },
+    "long_window_secs": { "type": "integer", "minimum": 60, "maximum": 604800, "description": "Slow brute-force tier: window for long_threshold. Default 86400 (24 h)." },
+    "long_threshold": { "type": "integer", "minimum": 0, "maximum": 1000000, "description": "POSTs from one IP within long_window_secs that ban it; 0 disables the tier. Default 40. Memory per IP is bounded by this value." },
+    "long_ban_duration_secs": { "type": "integer", "minimum": 1, "maximum": 31536000, "description": "Ban duration for the slow tier. Default 604800 (7 days)." }
   }
 }
