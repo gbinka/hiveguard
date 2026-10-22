@@ -21,6 +21,15 @@
 //! | PHP under `/wp-content/uploads/` | +2.0 |
 //! | same path already probed by `>= shared_path_min_ips` other IPs | +1.0 |
 //!
+//! The shared-path view outlives the per-IP window: once a path has been
+//! probed by `>= shared_path_min_ips` other IPs inside `window` it stays a
+//! known *campaign path* for `shared_path_memory`, and an IP that was
+//! signalled keeps counting for every path it probed for that long. A
+//! distributed campaign whose first members are banned (and so stop showing
+//! up in the log — a firewall drop, a subnet escalation, a longer repeat
+//! offender ban) still gives the shared bonus to the next IP that walks the
+//! same probe list hours later.
+//!
 //! It fires when the IP has `>= min_distinct_paths` distinct paths **and**
 //! `>= score_threshold` points. Status codes only weight the score, so a
 //! scanner answered 200 by a catch-all vhost is still caught. Signals are
@@ -62,6 +71,9 @@ pub struct WebshellProbeConfig {
     pub ignore_vhosts: Vec<String>,
     /// Bonus when that many other IPs probed the same path (0 = off).
     pub shared_path_min_ips: usize,
+    /// How long a campaign path, and a signalled IP's paths, are remembered
+    /// for the shared bonus (clamped to at least `window`).
+    pub shared_path_memory: Duration,
     pub max_tracked_ips: usize,
     pub max_tracked_paths: usize,
     /// IPv6 counting/ban prefix (0 or 128 = per address).
@@ -113,6 +125,7 @@ impl Default for WebshellProbeConfig {
             ignore_user_agents: default_webshell_ignore_user_agents(),
             ignore_vhosts: Vec::new(),
             shared_path_min_ips: 3,
+            shared_path_memory: Duration::from_secs(72 * 3600),
             max_tracked_ips: 50_000,
             max_tracked_paths: 20_000,
             ipv6_prefix: DEFAULT_IPV6_PREFIX,
@@ -132,9 +145,60 @@ struct IpState {
     last_seen: DateTime<Utc>,
 }
 
+/// An IP that probed a path.
+struct PathIp {
+    ip: IpAddr,
+    /// Last probe of this path by this IP (or its signal).
+    seen: DateTime<Utc>,
+    /// The IP was signalled while this path was in its window: it keeps
+    /// counting for `shared_path_memory`, not just `window`.
+    flagged: bool,
+}
+
 struct PathState {
-    ips: Vec<IpAddr>,
+    ips: Vec<PathIp>,
     last_seen: DateTime<Utc>,
+    /// Probed by `>= shared_path_min_ips` other IPs: bonus until then.
+    campaign_until: Option<DateTime<Utc>>,
+}
+
+impl PathState {
+    /// A flagged entry still counts (`mem_cutoff` = now - shared_path_memory).
+    fn flagged_live(e: &PathIp, mem_cutoff: DateTime<Utc>) -> bool {
+        e.flagged && e.seen >= mem_cutoff
+    }
+
+    /// Record (or refresh) `ip`; with `cap` entries already present the
+    /// stalest unflagged one (else the stalest) makes room.
+    fn touch(&mut self, ip: IpAddr, now: DateTime<Utc>, flag: bool, cap: usize) {
+        if let Some(e) = self.ips.iter_mut().find(|e| e.ip == ip) {
+            e.seen = now;
+            e.flagged |= flag;
+            return;
+        }
+        if self.ips.len() >= cap {
+            let victim = self
+                .ips
+                .iter()
+                .enumerate()
+                .min_by_key(|(_, e)| (e.flagged, e.seen))
+                .map(|(i, _)| i)
+                .unwrap_or(0);
+            self.ips.remove(victim);
+        }
+        self.ips.push(PathIp {
+            ip,
+            seen: now,
+            flagged: flag,
+        });
+    }
+
+    /// Worth keeping at `now` (see [`WebshellProbeDetector::sweep`]).
+    fn keep(&self, now: DateTime<Utc>, cutoff: DateTime<Utc>, mem_cutoff: DateTime<Utc>) -> bool {
+        self.last_seen >= cutoff
+            || self.campaign_until.is_some_and(|t| t >= now)
+            || self.ips.iter().any(|e| Self::flagged_live(e, mem_cutoff))
+    }
 }
 
 #[derive(Default)]
@@ -279,10 +343,18 @@ impl WebshellProbeDetector {
         chrono::Duration::from_std(self.cfg.window).unwrap_or(chrono::Duration::hours(6))
     }
 
+    /// `shared_path_memory`, never shorter than the window.
+    fn memory(&self) -> chrono::Duration {
+        chrono::Duration::from_std(self.cfg.shared_path_memory)
+            .unwrap_or(chrono::Duration::days(3))
+            .max(self.window())
+    }
+
     fn sweep(&self, inner: &mut Inner, now: DateTime<Utc>) {
         let cutoff = now - self.window();
+        let mem_cutoff = now - self.memory();
         inner.ips.retain(|_, s| s.last_seen >= cutoff);
-        inner.paths.retain(|_, s| s.last_seen >= cutoff);
+        inner.paths.retain(|_, s| s.keep(now, cutoff, mem_cutoff));
     }
 
     /// Evict ~10 % least recently seen entries when a map is full.
@@ -380,8 +452,10 @@ impl Detector for WebshellProbeDetector {
             self.sweep(&mut inner, now);
         }
         let cutoff = now - self.window();
+        let mem_cutoff = now - self.memory();
 
-        // Cross-IP view: how many *other* IPs probed this path recently.
+        // Cross-IP view: how many *other* IPs probed this path recently, or
+        // whether it is a remembered campaign path.
         let mut shared_bonus = 0.0;
         if self.cfg.shared_path_min_ips > 0 {
             if !inner.paths.contains_key(&hash) && inner.paths.len() >= self.cfg.max_tracked_paths {
@@ -394,21 +468,22 @@ impl Detector for WebshellProbeDetector {
             let ps = inner.paths.entry(hash).or_insert_with(|| PathState {
                 ips: Vec::new(),
                 last_seen: now,
+                campaign_until: None,
             });
             if ps.last_seen < cutoff {
-                ps.ips.clear();
+                // The path went quiet for a whole window: forget its probers
+                // except the signalled ones still inside the memory.
+                ps.ips.retain(|e| PathState::flagged_live(e, mem_cutoff));
             }
             ps.last_seen = now;
-            let others = ps.ips.iter().filter(|p| **p != ip).count();
+            let others = ps.ips.iter().filter(|e| e.ip != ip).count();
             if others >= self.cfg.shared_path_min_ips {
+                ps.campaign_until = Some(now + self.memory());
+            }
+            if ps.campaign_until.is_some_and(|t| t >= now) {
                 shared_bonus = 1.0;
             }
-            if !ps.ips.contains(&ip) {
-                if ps.ips.len() >= cap {
-                    ps.ips.remove(0);
-                }
-                ps.ips.push(ip);
-            }
+            ps.touch(ip, now, false, cap);
         }
 
         if !inner.ips.contains_key(&ip) && inner.ips.len() >= self.cfg.max_tracked_ips {
@@ -459,7 +534,17 @@ impl Detector for WebshellProbeDetector {
         if distinct < self.cfg.min_distinct_paths || score < self.cfg.score_threshold {
             return None;
         }
-        state.paths.clear();
+        let probed: Vec<u64> = state.paths.drain(..).map(|(h, _, _)| h).collect();
+        // The signalled IP will be banned and vanish from the log: keep it
+        // counted for every path it probed, for `shared_path_memory`.
+        if self.cfg.shared_path_min_ips > 0 {
+            let cap = self.cfg.shared_path_min_ips + 1;
+            for h in probed {
+                if let Some(ps) = inner.paths.get_mut(&h) {
+                    ps.touch(ip, now, true, cap);
+                }
+            }
+        }
         drop(inner);
 
         let evidence = format!("{key}:webshell_probe:{distinct}:{}", now.timestamp() / 60);
@@ -767,6 +852,156 @@ mod tests {
         }
         assert!(!fired, "min_distinct_paths still applies ({n})");
         assert!(d.tracked_paths() >= 3);
+    }
+
+    /// Probe list of a distributed campaign: plain names (no shell word, no
+    /// unusual extension), so a browser-like UA scores 1.0 per 404 and
+    /// needs the shared bonus (+1.0) to reach 12 points with 6..11 paths.
+    const CAMPAIGN: &[&str] = &[
+        "/inputs.php",
+        "/cache.php",
+        "/themes.php",
+        "/rip.php",
+        "/an.php",
+        "/function/function.php",
+        "/wp-content/users.php",
+        "/system_core.php",
+    ];
+    const GO_UA: &str = "Go-http-client/1.1";
+
+    /// Feed `paths` from `ip` starting at `t`, one per minute, until the
+    /// first signal; returns it. The caller stops sending for that IP
+    /// afterwards, as the firewall would.
+    fn probe_until_signal(
+        d: &WebshellProbeDetector,
+        ip: &str,
+        paths: &[&str],
+        ua: &str,
+        t: DateTime<Utc>,
+    ) -> Option<DetectionSignal> {
+        for (i, p) in paths.iter().enumerate() {
+            let ts = t + chrono::Duration::minutes(i as i64);
+            if let Some(s) = d.process(&req(ip, p, 404, ua, "a.example.org", ts)) {
+                return Some(s);
+            }
+        }
+        None
+    }
+
+    /// Replay regression (2026-10-22): the first wave of a distributed
+    /// campaign is cut off early (subnet escalation bans its /24 after a few
+    /// paths), the path lists then go quiet for longer than `window`. The
+    /// next IP walking the same list hours later must still get the shared
+    /// bonus — the path is a remembered campaign path.
+    #[test]
+    fn campaign_path_remembered_after_first_wave_is_cut_off() {
+        let d = WebshellProbeDetector::new();
+        let t0 = base();
+        // Wave 1: five hosts of one /24 probe the list; most are cut off
+        // (banned) before they ever reach a webshell signal of their own.
+        for (n, ip) in [
+            "100.64.23.10",
+            "100.64.23.11",
+            "100.64.23.12",
+            "100.64.23.13",
+            "100.64.23.14",
+        ]
+        .iter()
+        .enumerate()
+        {
+            let sent = if n < 3 { 4 } else { CAMPAIGN.len() };
+            let _ = probe_until_signal(
+                &d,
+                ip,
+                &CAMPAIGN[..sent],
+                GO_UA,
+                t0 + chrono::Duration::seconds(n as i64),
+            );
+        }
+        // 9 h of silence (> 6 h window), then a new prober from elsewhere.
+        let late = t0 + chrono::Duration::hours(9);
+        let s = probe_until_signal(&d, "100.64.77.20", CAMPAIGN, GO_UA, late)
+            .expect("campaign path bonus must survive the per-IP window");
+        assert_eq!(s.source_ip.to_string(), "100.64.77.20/32");
+
+        // Same sequence with the memory reduced to the window: the old
+        // behaviour, no signal (1.0 × 8 paths < 12).
+        let d = WebshellProbeDetector::with_config(WebshellProbeConfig {
+            shared_path_memory: Duration::ZERO,
+            ..Default::default()
+        });
+        for (n, ip) in [
+            "100.64.23.10",
+            "100.64.23.11",
+            "100.64.23.12",
+            "100.64.23.13",
+            "100.64.23.14",
+        ]
+        .iter()
+        .enumerate()
+        {
+            let sent = if n < 3 { 4 } else { CAMPAIGN.len() };
+            let _ = probe_until_signal(
+                &d,
+                ip,
+                &CAMPAIGN[..sent],
+                GO_UA,
+                t0 + chrono::Duration::seconds(n as i64),
+            );
+        }
+        assert!(probe_until_signal(&d, "100.64.77.20", CAMPAIGN, GO_UA, late).is_none());
+    }
+
+    /// Replay regression (2026-10-22): campaign members are signalled one by
+    /// one (never three at once, so the path never becomes a campaign path
+    /// by itself), then stay banned for days (repeat-offender bans) and
+    /// vanish from the log. They keep counting for the paths they probed.
+    #[test]
+    fn signalled_ips_keep_counting_while_banned() {
+        let d = WebshellProbeDetector::new();
+        let t0 = base();
+        let six = &CAMPAIGN[..6];
+        // Three earlier probers, empty UA (2.0 per path): each is signalled
+        // on its own after 6 paths and then cut off by its ban.
+        for (n, ip) in ["100.64.31.1", "100.64.32.2", "100.64.33.3"]
+            .iter()
+            .enumerate()
+        {
+            let t = t0 + chrono::Duration::hours(4 * n as i64);
+            let s = probe_until_signal(&d, ip, six, "-", t).expect("empty-UA prober");
+            assert_eq!(s.source_ip.to_string(), format!("{ip}/32"));
+        }
+        // 30 h after the last one, a prober with a browser UA walks the
+        // same six paths: 6 × (1.0 + 1.0 shared) = 12.
+        let late = t0 + chrono::Duration::hours(8 + 30);
+        assert!(
+            probe_until_signal(&d, "100.64.40.4", six, "Mozilla/5.0", late).is_some(),
+            "banned campaign members must still count for their paths"
+        );
+        // ... but not forever: after shared_path_memory (72 h) they expire.
+        let d2 = WebshellProbeDetector::new();
+        for (n, ip) in ["100.64.31.1", "100.64.32.2", "100.64.33.3"]
+            .iter()
+            .enumerate()
+        {
+            let t = t0 + chrono::Duration::hours(4 * n as i64);
+            assert!(probe_until_signal(&d2, ip, six, "-", t).is_some());
+        }
+        let too_late = t0 + chrono::Duration::hours(8 + 73);
+        assert!(probe_until_signal(&d2, "100.64.40.4", six, "Mozilla/5.0", too_late).is_none());
+    }
+
+    /// One other IP is not a campaign: no bonus from a single earlier
+    /// prober, signalled or not.
+    #[test]
+    fn single_earlier_prober_gives_no_bonus() {
+        let d = WebshellProbeDetector::new();
+        let t0 = base();
+        assert!(probe_until_signal(&d, "100.64.50.1", &CAMPAIGN[..6], "-", t0).is_some());
+        let late = t0 + chrono::Duration::hours(2);
+        assert!(
+            probe_until_signal(&d, "100.64.50.2", &CAMPAIGN[..6], "Mozilla/5.0", late).is_none()
+        );
     }
 
     #[test]

@@ -25,10 +25,21 @@ trailing `/` ignored) that is **not** a legit entry point scores:
 | unusual extension (`.php7`, `.phtml`, `.PhP`) or trailing `/` | +1.5 |
 | random/shell-like name (all digits, ≥8 chars mixed case+digits, `wso`, `alfa`, `filemanager`, `shell`, …) | +1.0 |
 | under `/wp-content/uploads/` | +2.0 |
-| same path probed by ≥ `shared_path_min_ips` other IPs in the window | +1.0 |
+| same path probed by ≥ `shared_path_min_ips` other IPs (see below) | +1.0 |
 
 Fires when distinct paths ≥ `min_distinct_paths` **and** score ≥
 `score_threshold`, then resets the IP. A repeated path is counted once.
+
+**Shared bonus.** A path counts as shared when ≥ `shared_path_min_ips`
+other IPs probed it inside `window_secs`. It then stays a known *campaign
+path* for `shared_path_memory_secs` (default 72 h, refreshed while the
+campaign continues), and an IP that was signalled keeps counting for every
+path it probed for that long. Reason: banned campaign members disappear from
+the log (firewall drop, `/24` subnet escalation, longer repeat-offender
+bans), so the IP list of a path would otherwise empty out and the next IP
+walking the same probe list hours later would miss the bonus. A single
+earlier prober never makes a path shared. `0` (or anything below
+`window_secs`) restores the old window-only behaviour.
 
 Legit paths (default, replace with `legit_paths` or append with
 `extra_legit_paths`):
@@ -63,6 +74,7 @@ plugins:
       extra_ignore_user_agents: []
       ignore_vhosts: []
       shared_path_min_ips: 3    # default, 0 = off
+      shared_path_memory_secs: 259200 # default 72 h: campaign paths / banned probers keep counting
       max_tracked_ips: 50000
       max_tracked_paths: 20000
       ipv6_prefix: 64           # default; IPv6 counted/banned per /64 (0/128 = per address)

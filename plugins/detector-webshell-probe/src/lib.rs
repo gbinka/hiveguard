@@ -26,6 +26,8 @@ struct Config {
     extra_ignore_user_agents: Vec<String>,
     ignore_vhosts: Option<Vec<String>>,
     shared_path_min_ips: Option<usize>,
+    /// How long campaign paths / signalled IPs count for the shared bonus.
+    shared_path_memory_secs: Option<u64>,
     max_tracked_ips: Option<usize>,
     max_tracked_paths: Option<usize>,
     /// IPv6 counting/ban prefix (default 64; 0/128 = per address).
@@ -82,6 +84,10 @@ impl WebshellProbePlugin {
             ignore_user_agents: ignore_ua,
             ignore_vhosts: cfg.ignore_vhosts.unwrap_or(d.ignore_vhosts),
             shared_path_min_ips: cfg.shared_path_min_ips.unwrap_or(d.shared_path_min_ips),
+            shared_path_memory: cfg
+                .shared_path_memory_secs
+                .map(Duration::from_secs)
+                .unwrap_or(d.shared_path_memory),
             max_tracked_ips: cfg.max_tracked_ips.unwrap_or(d.max_tracked_ips),
             max_tracked_paths: cfg.max_tracked_paths.unwrap_or(d.max_tracked_paths),
             ipv6_prefix: cfg.ipv6_prefix.unwrap_or(d.ipv6_prefix),
@@ -204,6 +210,7 @@ mod tests {
                 "extra_ignore_user_agents": ["site-monitor"],
                 "ignore_vhosts": ["legacy.example"],
                 "shared_path_min_ips": 3,
+                "shared_path_memory_secs": 259200,
                 "max_tracked_ips": 50000,
                 "max_tracked_paths": 20000
             }),
@@ -227,6 +234,41 @@ mod tests {
         let schema: serde_json::Value =
             serde_json::from_str(include_str!("../schema.json")).unwrap();
         assert_eq!(schema["additionalProperties"], serde_json::json!(false));
+    }
+
+    #[test]
+    fn schema_accepts_old_and_new_configs() {
+        use hiveguard_plugin_api::validate_against_schema;
+        let schema = include_str!("../schema.json");
+        // Production config before shared_path_memory_secs existed.
+        validate_against_schema(
+            schema,
+            &serde_json::json!({
+                "window_secs": 21600,
+                "min_distinct_paths": 6,
+                "score_threshold": 12,
+                "ban_duration_secs": 259200,
+                "extra_legit_paths": [],
+                "ignore_vhosts": []
+            }),
+        )
+        .unwrap();
+        validate_against_schema(schema, &serde_json::json!({ "shared_path_memory_secs": 0 }))
+            .unwrap();
+        validate_against_schema(
+            schema,
+            &serde_json::json!({ "shared_path_memory_secs": 604800 }),
+        )
+        .unwrap();
+        assert!(validate_against_schema(
+            schema,
+            &serde_json::json!({ "shared_path_memory_secs": -1 })
+        )
+        .is_err());
+        assert!(
+            validate_against_schema(schema, &serde_json::json!({ "shared_path_memory": 1 }))
+                .is_err()
+        );
     }
 
     #[tokio::test]

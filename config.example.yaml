@@ -454,6 +454,8 @@ plugins:
       ban_duration_secs: 259200
       extra_legit_paths: []
       ignore_vhosts: []
+      shared_path_min_ips: 3          # paths probed by >= 3 other IPs score +1
+      shared_path_memory_secs: 259200 # campaign paths / banned probers remembered 72 h
   # Port scans from source.firewall; the long tier catches hours-long slow scans.
   - id: detector.port_scan
     config:
