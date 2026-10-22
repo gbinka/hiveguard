@@ -702,19 +702,13 @@ fn parse_nginx_timestamp(ts: &str) -> Option<DateTime<Utc>> {
         .map(|dt: DateTime<FixedOffset>| dt.with_timezone(&Utc))
 }
 
-fn parse_request_line(request: &str) -> Option<(String, String)> {
-    let parts: Vec<&str> = request.splitn(3, ' ').collect();
-    if parts.len() < 2 {
-        return None;
-    }
-    Some((parts[0].to_string(), parts[1].to_string()))
-}
-
 fn parse_nginx_line(line: &str, pattern: &NginxPattern) -> Option<NginxEvent> {
     let captures = pattern.combined.captures(line)?;
     let source_ip = captures[1].parse().ok()?;
     let timestamp = parse_nginx_timestamp(&captures[2]).unwrap_or_else(Utc::now);
-    let (method, path) = parse_request_line(&captures[3])?;
+    // A malformed request line (`""`, `"-"`, TLS garbage) still yields an
+    // event (method "-", empty path) so the rate / 4xx detectors see floods.
+    let (method, path, _) = hiveguard_plugin_utils::nginx::split_request_line(&captures[3]);
     let status_code = captures[4].parse().ok()?;
     let user_agent = captures[6].to_string();
     let vhost = hiveguard_plugin_utils::nginx::trailing_vhost(&line[captures.get(0)?.end()..]);
@@ -1189,5 +1183,74 @@ mod tests {
         assert_eq!(event.metadata.get("vhost").unwrap(), "catchall.example.org");
         assert_eq!(event.metadata.get("user_agent").unwrap(), "-");
         assert_eq!(event.event_type, EventType::HttpRequest);
+    }
+
+    /// Connection flood of 2026-10-21: thousands of `"-" 400` lines from one
+    /// /24 in two minutes were dropped by the parser, so neither http_flood
+    /// nor http_4xx_flood saw them.
+    const MALFORMED_REQUEST_LINES: &[&str] = &[
+        r#"100.64.72.70 - - [21/Oct/2026:11:23:01 +0000] "-" 400 166 "-" "-" "node-a.example.org""#,
+        r#"100.64.72.70 - - [21/Oct/2026:11:23:01 +0000] "" 400 0 "-" "-""#,
+        r#"100.64.72.70 - - [21/Oct/2026:11:23:01 +0000] "\x16\x03\x01\x00\xF7\x01\x00\x00\xF3\x03\x03" 400 166 "-" "-""#,
+        r#"100.64.72.70 - - [21/Oct/2026:11:23:01 +0000] "\x16\x03\x01 \x00\xF7 x" 400 166 "-" "-""#,
+    ];
+
+    #[test]
+    fn malformed_request_lines_become_events() {
+        for line in MALFORMED_REQUEST_LINES {
+            let event = parse_nginx_normalized(line).unwrap_or_else(|| panic!("{line}"));
+            assert_eq!(event.event_type, EventType::Http4xx, "{line}");
+            assert_eq!(event.metadata.get("method").unwrap(), "-");
+            assert_eq!(event.metadata.get("path").unwrap(), "");
+            assert_eq!(event.metadata.get("status_code").unwrap(), "400");
+            assert_eq!(event.raw_line, *line, "raw line kept as evidence");
+        }
+        assert_eq!(
+            parse_nginx_normalized(MALFORMED_REQUEST_LINES[0])
+                .unwrap()
+                .metadata
+                .get("vhost")
+                .map(String::as_str),
+            Some("node-a.example.org")
+        );
+    }
+
+    #[test]
+    fn malformed_request_flood_is_seen_by_rate_detectors() {
+        use hiveguard_core::detectors::{http_flood::HttpFloodDetector, Http4xxFloodDetector};
+        use hiveguard_core::Detector;
+        let flood = HttpFloodDetector::new();
+        let four_xx = Http4xxFloodDetector::new();
+        let (mut flood_hit, mut four_xx_hit) = (false, false);
+        // ~6000 connections in 2 minutes, as in production.
+        for i in 0..6000u32 {
+            let line = format!(
+                r#"100.64.72.70 - - [21/Oct/2026:11:{:02}:{:02} +0000] "-" 400 166 "-" "-""#,
+                23 + i / 3000,
+                (i / 50) % 60
+            );
+            let event = parse_nginx_normalized(&line).unwrap();
+            flood_hit |= flood.process(&event).is_some();
+            four_xx_hit |= four_xx.process(&event).is_some();
+        }
+        assert!(flood_hit, "http_flood must see the malformed-request flood");
+        // Path-based detectors ignore the empty path.
+        let event = parse_nginx_normalized(MALFORMED_REQUEST_LINES[2]).unwrap();
+        assert!(hiveguard_core::detectors::PathProbeDetector::new()
+            .process(&event)
+            .is_none());
+        assert!(hiveguard_core::detectors::EntropyDetector::new()
+            .process(&event)
+            .is_none());
+        assert!(hiveguard_core::detectors::WebshellProbeDetector::new()
+            .process(&event)
+            .is_none());
+        assert!(hiveguard_core::detectors::HoneypotDetector::new()
+            .process(&event)
+            .is_none());
+        assert!(
+            four_xx_hit,
+            "http_4xx_flood must see the malformed-request flood"
+        );
     }
 }

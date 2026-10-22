@@ -59,17 +59,10 @@ fn parse_nginx_timestamp(ts: &str) -> Option<DateTime<Utc>> {
     DateTime::parse_from_str(ts, "%d/%b/%Y:%H:%M:%S %z").ok().map(|dt: DateTime<FixedOffset>| dt.with_timezone(&Utc))
 }
 
-fn parse_request_line(request: &str) -> Option<(String, String)> {
-    let parts: Vec<&str> = request.splitn(3, ' ').collect();
-    if parts.len() < 2 {
-        return None;
-    }
-    Some((parts[0].to_string(), parts[1].to_string()))
-}
-
 pub fn parse_nginx_line(line: &str, pattern: &NginxPattern) -> Option<NginxEvent> {
     let caps = pattern.combined.captures(line)?;
-    let (method, path) = parse_request_line(&caps[3])?;
+    // Malformed request lines still yield an event (method "-", empty path).
+    let (method, path, _) = hiveguard_plugin_utils::nginx::split_request_line(&caps[3]);
     Some(NginxEvent {
         source_ip: caps[1].parse().ok()?,
         timestamp: parse_nginx_timestamp(&caps[2]).unwrap_or_else(Utc::now),
@@ -172,6 +165,22 @@ mod tests {
         assert_eq!(nginx_event_to_normalized(event).event_type, EventType::Http4xx);
         let event = parse_nginx_line(r#"9.9.9.9 - - [10/Oct/2026:03:43:27 +0000] "POST /wp-login.php HTTP/1.1" 200 5 "-" "UA" "site-a.example.org""#, &NginxPattern::new()).unwrap();
         assert_eq!(nginx_event_to_normalized(event).metadata.get("vhost").map(String::as_str), Some("site-a.example.org"));
+    }
+
+    #[test]
+    fn nginx_parser_keeps_malformed_request_lines() {
+        for line in [
+            r#"100.64.72.70 - - [21/Oct/2026:11:23:01 +0000] "-" 400 166 "-" "-""#,
+            r#"100.64.72.70 - - [21/Oct/2026:11:23:01 +0000] "" 400 0 "-" "-""#,
+            r#"100.64.72.70 - - [21/Oct/2026:11:23:01 +0000] "\x16\x03\x01\x00\xF7\x01" 400 166 "-" "-""#,
+        ] {
+            let event =
+                parse_nginx_line(line, &NginxPattern::new()).unwrap_or_else(|| panic!("{line}"));
+            let event = nginx_event_to_normalized(event);
+            assert_eq!(event.event_type, EventType::Http4xx);
+            assert_eq!(event.metadata.get("method").map(String::as_str), Some("-"));
+            assert_eq!(event.metadata.get("path").map(String::as_str), Some(""));
+        }
     }
 
     #[test]

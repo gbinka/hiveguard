@@ -42,3 +42,11 @@ resume after restart.
 an extra quoted field such as `"$host"` (e.g. `log_format` `... "$http_user_agent" "$host"`) —
 `vhost` (lower-cased; `-`/empty ignored). `detector.campaign` and
 `detector.webshell_probe` use `vhost` (per-vhost keys, `ignore_vhosts`).
+
+`path` is the raw request target as logged (detectors normalise it for
+matching, see `hiveguard_core::http_path`). A request line that cannot be
+split — `"" 400`, `"-" 400`, a TLS handshake on the plain-HTTP port logged as
+`"\x16\x03\x01…"` — still produces an event with `method` `-` and an empty
+`path`, so `detector.http_flood` and `detector.http_4xx_flood` count
+connection floods that never send a valid request. (Before 2026-10-22 such
+lines were dropped.)
