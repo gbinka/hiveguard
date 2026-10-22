@@ -363,6 +363,10 @@ plugins:
       subnet_escalation_min_hosts: 4      # 0 = off
       subnet_escalation_window_secs: 3600
       subnet_escalation_ban_secs: 21600
+      # Never escalate inside these networks (host bans still apply). Default:
+      # Cloudflare's published ranges; a list here replaces it, extra_* appends.
+      # subnet_escalation_exclude: ["173.245.48.0/20", "104.16.0.0/13", "2606:4700::/32", ...]
+      extra_subnet_escalation_exclude: []
       # Only bans from these detectors count (soft ones such as http_4xx_flood,
       # http_flood and bot_policy are left out). Omit to use the default list.
       # escalation_detectors: [path_probe, scanner_fingerprint, webshell_probe, campaign,

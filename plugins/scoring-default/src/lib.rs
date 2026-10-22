@@ -13,6 +13,11 @@
 //!   drains it via `take_followup_decisions`, checks it against the whitelist
 //!   and issues it next to the host ban.
 //!
+//! Subnets overlapping `subnet_escalation_exclude` (default: the published
+//! Cloudflare ranges, plus `extra_subnet_escalation_exclude`) are never
+//! escalated: one /24 of an anycast / proxy network carries traffic of many
+//! unrelated clients. Host bans inside them are unaffected.
+//!
 //! Both only count decisions with at least one signal from a detector in
 //! `escalation_detectors` (attack detectors by default; volume/heuristic
 //! detectors such as `http_4xx_flood`, `http_flood` and `bot_policy` are
@@ -64,6 +69,36 @@ pub const DEFAULT_ESCALATION_DETECTORS: &[&str] = &[
     "honeypot",
 ];
 
+/// Networks never escalated to a subnet ban by default: the published
+/// Cloudflare IPv4 / IPv6 ranges (<https://www.cloudflare.com/ips/>).
+/// Requests from them are proxied (a site behind Cloudflare without
+/// `real_ip`), Workers or WARP egress: one /24 is shared by many unrelated
+/// clients, so a few host bans say nothing about the rest of it.
+pub const DEFAULT_SUBNET_ESCALATION_EXCLUDE: &[&str] = &[
+    "173.245.48.0/20",
+    "103.21.244.0/22",
+    "103.22.200.0/22",
+    "103.31.4.0/22",
+    "141.101.64.0/18",
+    "108.162.192.0/18",
+    "190.93.240.0/20",
+    "188.114.96.0/20",
+    "197.234.240.0/22",
+    "198.41.128.0/17",
+    "162.158.0.0/15",
+    "104.16.0.0/13",
+    "104.24.0.0/14",
+    "172.64.0.0/13",
+    "131.0.72.0/22",
+    "2400:cb00::/32",
+    "2606:4700::/32",
+    "2803:f800::/32",
+    "2405:b500::/32",
+    "2405:8100::/32",
+    "2a06:98c0::/29",
+    "2c0f:f248::/32",
+];
+
 /// Upper bounds of the in-memory offence / subnet maps.
 const HISTORY_MAX: usize = 200_000;
 const SUBNETS_MAX: usize = 100_000;
@@ -106,6 +141,13 @@ struct Config {
     /// Detectors whose bans count for recidivism and subnet escalation.
     #[serde(default = "default_escalation_detectors")]
     escalation_detectors: Vec<String>,
+    /// Networks (CIDR or address) whose subnets are never escalated;
+    /// replaces the default Cloudflare list.
+    #[serde(default = "default_esc_exclude")]
+    subnet_escalation_exclude: Vec<String>,
+    /// Appended to `subnet_escalation_exclude` (or to the defaults).
+    #[serde(default)]
+    extra_subnet_escalation_exclude: Vec<String>,
 }
 
 fn default_window() -> u64 { 1800 }
@@ -124,6 +166,35 @@ fn default_escalation_detectors() -> Vec<String> {
         .iter()
         .map(|s| s.to_string())
         .collect()
+}
+
+fn default_esc_exclude() -> Vec<String> {
+    DEFAULT_SUBNET_ESCALATION_EXCLUDE
+        .iter()
+        .map(|s| s.to_string())
+        .collect()
+}
+
+/// Parse `subnet_escalation_exclude` + `extra_subnet_escalation_exclude`
+/// (CIDR or bare address, host bits cleared).
+fn parse_exclude(config: &Config) -> Result<Vec<IpNet>, String> {
+    let mut out: Vec<IpNet> = Vec::new();
+    for raw in config
+        .subnet_escalation_exclude
+        .iter()
+        .chain(&config.extra_subnet_escalation_exclude)
+    {
+        let s = raw.trim();
+        let net = s
+            .parse::<IpNet>()
+            .or_else(|_| s.parse::<IpAddr>().map(IpNet::from))
+            .map_err(|_| format!("subnet_escalation_exclude: invalid network '{raw}'"))?
+            .trunc();
+        if !out.contains(&net) {
+            out.push(net);
+        }
+    }
+    Ok(out)
 }
 
 impl Default for Config {
@@ -166,6 +237,8 @@ pub struct DefaultScoringPlugin {
     signals: DashMap<IpAddr, Vec<DetectionSignal>>,
     offences: DashMap<IpNet, Offence>,
     subnets: DashMap<IpNet, VecDeque<SubnetHit>>,
+    /// Parsed `subnet_escalation_exclude` + `extra_…`.
+    escalation_exclude: Vec<IpNet>,
     followups: Mutex<Vec<BanDecision>>,
     decisions: AtomicU64,
 }
@@ -211,6 +284,7 @@ impl DefaultScoringPlugin {
     fn with_config(config: Config) -> Self {
         DefaultScoringPlugin {
             manifest: Self::manifest_fn(),
+            escalation_exclude: parse_exclude(&config).unwrap_or_default(),
             config,
             signals: DashMap::new(),
             offences: DashMap::new(),
@@ -240,7 +314,15 @@ impl DefaultScoringPlugin {
                 V6_HOST_PREFIX - 1
             )));
         }
+        parse_exclude(&config).map_err(PluginError::ConfigValidation)?;
         Ok(config)
+    }
+
+    /// The subnet overlaps an excluded network (anycast / proxy ranges).
+    fn escalation_excluded(&self, subnet: &IpNet) -> bool {
+        self.escalation_exclude
+            .iter()
+            .any(|ex| ex.contains(subnet) || subnet.contains(ex))
     }
 
     fn prune_signals(&self, ip: IpAddr, now: DateTime<Utc>) {
@@ -420,6 +502,9 @@ impl DefaultScoringPlugin {
         if host.prefix_len() <= subnet.prefix_len() {
             return None; // already a subnet (or wider) ban
         }
+        if self.escalation_excluded(&subnet) {
+            return None; // anycast / proxy network: host bans only
+        }
         // Rotation inside one IPv6 /64 is one subscriber, not many hosts.
         let host = match host {
             IpNet::V6(_) if host.prefix_len() > V6_HOST_PREFIX => {
@@ -516,6 +601,8 @@ impl Plugin for DefaultScoringPlugin {
 
     async fn init(&mut self, cfg: serde_json::Value) -> PluginResult<()> {
         self.config = Self::parse_config(cfg)?;
+        self.escalation_exclude =
+            parse_exclude(&self.config).map_err(PluginError::ConfigValidation)?;
         self.signals.clear();
         self.offences.clear();
         self.subnets.clear();
@@ -1096,6 +1183,115 @@ mod tests {
         assert_eq!(f[0].subject.to_string(), "2001:db8:5::/48");
     }
 
+    /// Replay 2026-10-22: six Cloudflare /24s were escalated (proxied and
+    /// Workers traffic shares the anycast ranges). Host bans stay, the
+    /// subnet ban does not happen.
+    #[test]
+    fn cloudflare_ranges_are_not_escalated_by_default() {
+        let e = engine(serde_json::json!({}));
+        let t0 = Utc::now();
+        for i in 1..=6u8 {
+            let d = ban(&e, &format!("172.70.1.{i}"), "path_probe", 3600, t0);
+            assert_eq!(d.subject.prefix_len(), 32, "host bans still issued");
+            ban(
+                &e,
+                &format!("2606:4700:10:{i:x}::1"),
+                "path_probe",
+                3600,
+                t0,
+            );
+            ban(&e, &format!("2a06:98c3:1:{i:x}::1"), "path_probe", 3600, t0);
+        }
+        assert!(e.take_followup_decisions().is_empty());
+        // Outside the ranges the same campaign still escalates.
+        for i in 1..=4u8 {
+            ban(&e, &format!("100.64.51.{i}"), "path_probe", 3600, t0);
+        }
+        let f = e.take_followup_decisions();
+        assert_eq!(f.len(), 1);
+        assert_eq!(f[0].subject.to_string(), "100.64.51.0/24");
+    }
+
+    #[test]
+    fn escalation_exclude_lists_replace_and_extend() {
+        let t0 = Utc::now();
+        let campaign = |e: &DefaultScoringPlugin, net: &str| {
+            for i in 1..=4u8 {
+                ban(e, &format!("{net}.{i}"), "path_probe", 3600, t0);
+            }
+            e.take_followup_decisions().len()
+        };
+        // extra_* extends the defaults: Cloudflare and the extra net are off.
+        let e = engine(serde_json::json!({
+            "extra_subnet_escalation_exclude": ["100.64.52.0/23", "100.64.60.7"]
+        }));
+        assert_eq!(
+            e.escalation_exclude.len(),
+            DEFAULT_SUBNET_ESCALATION_EXCLUDE.len() + 2
+        );
+        assert_eq!(campaign(&e, "104.16.9"), 0);
+        assert_eq!(campaign(&e, "100.64.53"), 0);
+        // A single excluded address keeps its /24 from being escalated.
+        assert_eq!(campaign(&e, "100.64.60"), 0);
+        assert_eq!(campaign(&e, "100.64.61"), 1);
+        // An explicit list replaces the defaults.
+        let e = engine(serde_json::json!({ "subnet_escalation_exclude": ["100.64.52.0/24"] }));
+        assert_eq!(campaign(&e, "100.64.52"), 0);
+        assert_eq!(campaign(&e, "104.16.9"), 1);
+        let e = engine(serde_json::json!({ "subnet_escalation_exclude": [] }));
+        assert_eq!(campaign(&e, "104.16.9"), 1);
+        // Invalid entries are rejected.
+        for bad in ["104.16.0.0/33", "cloudflare", "2606:4700::/129"] {
+            assert!(
+                DefaultScoringPlugin::parse_config(
+                    serde_json::json!({ "extra_subnet_escalation_exclude": [bad] })
+                )
+                .is_err(),
+                "{bad}"
+            );
+        }
+    }
+
+    /// A short detector ban (path_probe query pattern, 6 h) escalates from
+    /// its own length: 6 h -> 24 h -> 4 d, not straight to weeks. Only when
+    /// the previous ban of the subject was longer does that one set the
+    /// base (72 h -> 12 d).
+    #[test]
+    fn short_bans_escalate_from_their_own_length() {
+        let e = engine(serde_json::json!({}));
+        let t0 = Utc::now();
+        let ip = "100.64.54.1";
+        let six_h = 21_600u64;
+        assert_eq!(
+            ban(&e, ip, "path_probe", six_h, t0).duration.as_secs(),
+            six_h
+        );
+        let t1 = t0 + chrono::Duration::seconds(six_h as i64 + 600);
+        assert_eq!(
+            ban(&e, ip, "path_probe", six_h, t1).duration.as_secs(),
+            4 * six_h
+        );
+        let t2 = t1 + chrono::Duration::seconds(4 * six_h as i64 + 600);
+        assert_eq!(
+            ban(&e, ip, "path_probe", six_h, t2).duration.as_secs(),
+            16 * six_h
+        );
+        // Back after the recidive window (7 d after the ban ended): fresh 6 h.
+        let t3 = t2 + chrono::Duration::seconds(16 * six_h as i64 + 8 * DAY);
+        assert_eq!(
+            ban(&e, ip, "path_probe", six_h, t3).duration.as_secs(),
+            six_h
+        );
+
+        let ip = "100.64.54.2";
+        ban(&e, ip, "path_probe", 259_200, t0);
+        let back = t0 + chrono::Duration::seconds(259_200 + 600);
+        assert_eq!(
+            ban(&e, ip, "path_probe", six_h, back).duration.as_secs(),
+            4 * 259_200
+        );
+    }
+
     #[test]
     fn subnet_ban_decisions_do_not_count_as_hosts() {
         let e = engine(serde_json::json!({ "escalation_detectors": ["http_login_bruteforce"] }));
@@ -1141,6 +1337,17 @@ mod tests {
             "accumulation_window_secs": 1800, "ban_severity_threshold": 100, "default_ban_duration_secs": 86400
         });
         assert!(hiveguard_plugin_api::validate_against_schema(schema, &legacy).is_ok());
+        let excl = serde_json::json!({
+            "subnet_escalation_exclude": ["173.245.48.0/20", "2606:4700::/32", "100.64.0.1"],
+            "extra_subnet_escalation_exclude": ["100.64.0.0/10"]
+        });
+        assert!(hiveguard_plugin_api::validate_against_schema(schema, &excl).is_ok());
+        assert!(DefaultScoringPlugin::parse_config(excl).is_ok());
+        assert!(hiveguard_plugin_api::validate_against_schema(
+            schema,
+            &serde_json::json!({ "subnet_escalation_exclude_extra": [] })
+        )
+        .is_err());
         assert!(hiveguard_plugin_api::validate_against_schema(
             schema,
             &serde_json::json!({ "subnet_escalation_window_secs": 5 })
