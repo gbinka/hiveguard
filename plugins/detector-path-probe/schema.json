@@ -4,14 +4,19 @@
   "additionalProperties": false,
   "properties": {
     "paths": {
+      "description": "Prefixes (case-sensitive) of the raw request target or of the normalised path. A list here REPLACES the defaults /wp-login.php /xmlrpc.php /.env /phpmyadmin /wp-admin (use extra_paths to extend).",
       "type": "array",
       "items": { "type": "string", "minLength": 1 },
       "minItems": 1
     },
     "ban_duration_secs": { "type": "integer", "minimum": 1, "maximum": 31536000 },
-    "segment_paths": { "type": "array", "items": { "type": "string", "minLength": 2 }, "description": "Patterns matched case-insensitively anywhere in the path (query excluded, also after one percent-decode) on a segment boundary: must start a segment and be followed by end, '/', '.', '-', '_' or '~'. Default: /.git /.svn /.hg /.env /.aws /.ssh /.DS_Store /.htpasswd /vendor/phpunit. [] = off." },
-    "query_patterns": { "type": "array", "items": { "type": "string", "minLength": 3 }, "description": "Case-insensitive substrings of the query string, checked raw and after one and two percent-decodes. Default: pearcmd peclcmd allow_url_include auto_prepend_file /etc/passwd /proc/self/environ win.ini ..%2f php://filter php://input jndi:. [] = off." },
+    "segment_paths": { "type": "array", "items": { "type": "string", "minLength": 2 }, "description": "Patterns matched case-insensitively anywhere in the normalised path (query excluded; slashes merged, dot segments resolved, after one and two percent-decodes) on a segment boundary: must start a segment and be followed by end, '/', '.', '-', '_' or '~'. Default: /.git /.svn /.hg /.env /.aws /.ssh /.DS_Store /.htpasswd /vendor/phpunit /.claude /.docker /.npmrc /.netrc /.pypirc /.gitconfig /@fs/. A list here REPLACES the defaults (use extra_segment_paths to extend). [] = off." },
+    "query_patterns": { "type": "array", "items": { "type": "string", "minLength": 3 }, "description": "Case-insensitive substrings looked for in the query string and in the path: raw, after one and two percent-decodes, and SQL-folded ('+' = space, /**/ comments and whitespace runs = one space). Default: LFI/RCE primitives (pearcmd, /etc/passwd, ..%2f, php://filter, jndi: ...), multi-word SQL injection tokens (union all select, union select null, extractvalue(, updatexml(, sleep(, information_schema, concat(0x ...) and <script. A list here REPLACES the defaults (use extra_query_patterns to extend). [] = off." },
     "exact_paths": { "type": "array", "items": { "type": "string", "minLength": 1 }, "description": "Exact paths (query and trailing '/' ignored, case-insensitive). Default: /mcp /api/mcp /v1/models (MCP / LLM API reconnaissance). Override with [] on hosts that serve these endpoints." },
-    "ipv6_prefix": { "type": "integer", "minimum": 0, "maximum": 128, "description": "IPv6 ban prefix. 0 or 128 = per address (default); otherwise 48..128 (e.g. 64)." }
+    "ipv6_prefix": { "type": "integer", "minimum": 0, "maximum": 128, "description": "IPv6 ban prefix. 0 or 128 = per address (default); otherwise 48..128 (e.g. 64)." },
+    "extra_paths": { "type": "array", "items": { "type": "string", "minLength": 1 }, "description": "Appended to paths (or to the default list when paths is unset). Default []." },
+    "extra_segment_paths": { "type": "array", "items": { "type": "string", "minLength": 2 }, "description": "Appended to segment_paths (or to the default list). Default []." },
+    "extra_query_patterns": { "type": "array", "items": { "type": "string", "minLength": 3 }, "description": "Appended to query_patterns (or to the default list). Default []." },
+    "detect_traversal": { "type": "boolean", "description": "Signal a path whose '..' segments climb above the root after one or two percent-decodes (/cgi-bin/.%2e/.%2e/bin/sh, /../.claude/...). Default true." }
   }
 }
