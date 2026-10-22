@@ -124,4 +124,14 @@ pub trait ScoringEnginePlugin: Plugin {
     /// (the daemon will refuse to start, which is the safer outcome
     /// for a security tool).
     fn restore(&self, state: serde_json::Value) -> PluginResult<()>;
+
+    /// Extra decisions that follow from earlier evaluations — e.g. a subnet
+    /// ban once several hosts of one /24 have been banned. The pipeline
+    /// drains them right after every [`evaluate`](Self::evaluate) and treats
+    /// each like a regular decision (whitelist overlap check, admission,
+    /// enforcement, replication). The narrower decision that triggered the
+    /// follow-up is still issued on its own. Default: none.
+    fn take_followup_decisions(&self) -> Vec<BanDecision> {
+        Vec::new()
+    }
 }

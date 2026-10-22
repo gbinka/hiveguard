@@ -351,6 +351,23 @@ plugins:
       accumulation_window_secs: 1800
       ban_severity_threshold: 100
       default_ban_duration_secs: 86400
+      # Repeat offenders: banned again within 7 d after the last ban ended →
+      # ×4 (24 h → 4 d → 16 d → 30 d cap). In-memory, forgotten on restart.
+      recidive_window_secs: 604800        # 0 = off
+      recidive_multiplier: 4
+      recidive_max_ban_secs: 2592000
+      # 4 hosts of one /24 (IPv6: /64s of one /48) banned within 1 h → the
+      # whole /24 for 6 h (source subnet_escalation; whitelist overlap skips it).
+      subnet_escalation_v4_prefix: 24     # 0 = off
+      subnet_escalation_v6_prefix: 48
+      subnet_escalation_min_hosts: 4      # 0 = off
+      subnet_escalation_window_secs: 3600
+      subnet_escalation_ban_secs: 21600
+      # Only bans from these detectors count (soft ones such as http_4xx_flood,
+      # http_flood and bot_policy are left out). Omit to use the default list.
+      # escalation_detectors: [path_probe, scanner_fingerprint, webshell_probe, campaign,
+      #   http_login_bruteforce, http_auth_failure, ssh_bruteforce, smtp_bruteforce,
+      #   port_scan, port_scan_slow, honeypot]
 
   # ── Mandatory: at least one enforcer plugin ─────────────────────────────
   - id: enforcer.nftables
@@ -370,6 +387,9 @@ plugins:
       threshold: 5
       window_secs: 300
       ban_duration_secs: 86400
+      long_window_secs: 86400         # slow brute force (1 attempt/h on root)
+      long_threshold: 8               # 0 disables the tier
+      long_ban_duration_secs: 172800
   - id: detector.path_probe
     config:
       paths: ["/wp-login.php", "/xmlrpc.php", "/.env", "/phpmyadmin"]   # prefix match
@@ -400,6 +420,18 @@ plugins:
   #     subnet_v6_prefix: 64
   #     subnet_threshold: 20
   #     subnet_min_distinct_ips: 5
+  #     long_window_secs: 86400       # bots staying just below threshold/window
+  #     long_threshold: 40            # 0 disables the tier
+  #     long_ban_duration_secs: 604800
+  # HTTP Basic Auth / token stuffing: 10 responses 401 per source in 600 s →
+  # ban 24 h. Scope it with paths/vhosts where APIs answer 401 to bad tokens.
+  # - id: detector.http_auth_failure
+  #   config:
+  #     statuses: [401]
+  #     threshold: 10
+  #     window_secs: 600
+  #     ban_duration_secs: 86400
+  #     vhosts: ["panel.node-a.example.org"]
   # Cross-IP login campaign (distributed credential stuffing): one UA hitting
   # POST /wp-login.php|/xmlrpc.php from many IPs → ban every participant.
   # All keys optional; see plugins/detector-campaign/README.md.

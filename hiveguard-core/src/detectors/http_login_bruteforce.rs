@@ -10,6 +10,7 @@ use ipnet::IpNet;
 use crate::detector::Detector;
 use crate::detectors::netkey::subnet_of;
 use crate::http_path::normalize_path;
+use crate::detectors::rate_tier::{fmt_window, RateTier};
 use crate::models::{Action, DetectionSignal, EventType, NormalizedEvent};
 
 /// Sweep idle per-IP / per-subnet state every this many counted POSTs.
@@ -25,6 +26,11 @@ const SWEEP_EVERY: u64 = 4096;
 /// too aggressive for legitimate admin login pages), this detector
 /// uses threshold-based rate limiting — real users log in once or
 /// twice, bots hammer the endpoint dozens of times.
+///
+/// A second, **long** tier (default 40 POSTs in 24 h, ban 7 days) catches
+/// bots that learned the short threshold and stay just below it (e.g.
+/// 17–18 POSTs per hour for days, or a credential-stuffing cycle every
+/// 12 minutes). It keeps at most `long_threshold` compact timestamps per IP.
 pub struct HttpLoginBruteforceDetector {
     /// Login paths to monitor (POST requests only).
     paths: Vec<String>,
@@ -47,7 +53,23 @@ pub struct HttpLoginBruteforceDetector {
     subnet_min_distinct_ips: usize,
     /// Sliding window of (timestamp, source IP) per subnet.
     subnet_hits: DashMap<IpNet, VecDeque<(DateTime<Utc>, IpAddr)>>,
+    /// Slow brute force per IP (threshold 0 = off).
+    long: RateTier,
     events: AtomicU64,
+}
+
+/// Long-tier defaults (plugin keys `long_window_secs`, `long_threshold`,
+/// `long_ban_duration_secs`).
+pub const DEFAULT_LONG_WINDOW_SECS: u64 = 86_400;
+pub const DEFAULT_LONG_THRESHOLD: u32 = 40;
+pub const DEFAULT_LONG_BAN_SECS: u64 = 604_800;
+
+fn default_long_tier() -> RateTier {
+    RateTier::new(
+        DEFAULT_LONG_THRESHOLD,
+        Duration::from_secs(DEFAULT_LONG_WINDOW_SECS),
+        Duration::from_secs(DEFAULT_LONG_BAN_SECS),
+    )
 }
 
 /// Defaults applied when subnet aggregation is enabled without explicit
@@ -68,6 +90,7 @@ impl HttpLoginBruteforceDetector {
             subnet_threshold: DEFAULT_SUBNET_THRESHOLD,
             subnet_min_distinct_ips: DEFAULT_SUBNET_MIN_DISTINCT_IPS,
             subnet_hits: DashMap::new(),
+            long: default_long_tier(),
             events: AtomicU64::new(0),
         }
     }
@@ -89,6 +112,7 @@ impl HttpLoginBruteforceDetector {
             subnet_threshold: DEFAULT_SUBNET_THRESHOLD,
             subnet_min_distinct_ips: DEFAULT_SUBNET_MIN_DISTINCT_IPS,
             subnet_hits: DashMap::new(),
+            long: default_long_tier(),
             events: AtomicU64::new(0),
         }
     }
@@ -113,6 +137,45 @@ impl HttpLoginBruteforceDetector {
         self
     }
 
+    /// Configure the long (slow brute-force) per-IP tier; `threshold` 0
+    /// disables it.
+    pub fn with_long_window(
+        mut self,
+        threshold: u32,
+        window: Duration,
+        ban_duration: Duration,
+    ) -> Self {
+        self.long = RateTier::new(threshold, window, ban_duration);
+        self
+    }
+
+    fn long_signal(
+        &self,
+        ip: IpAddr,
+        count: u32,
+        path: &str,
+        now: DateTime<Utc>,
+    ) -> DetectionSignal {
+        let reason = format!(
+            "HTTP login brute-force (slow): {count} POST requests to '{path}' from {ip} in {}",
+            fmt_window(self.long.window()),
+        );
+        let evidence = format!(
+            "{ip}:http_login_bruteforce:long:{count}:{}",
+            now.timestamp() / 60
+        );
+        DetectionSignal {
+            source_ip: Self::ip_to_net(ip),
+            severity: 180,
+            confidence: 0.90,
+            reason,
+            evidence_hash: *blake3::hash(evidence.as_bytes()).as_bytes(),
+            suggested_action: Action::Ban(self.long.ban_duration()),
+            detector_name: self.name().to_string(),
+            timestamp: now,
+        }
+    }
+
     fn maybe_sweep(&self, now: DateTime<Utc>) {
         if self.events.fetch_add(1, Ordering::Relaxed) % SWEEP_EVERY != SWEEP_EVERY - 1 {
             return;
@@ -121,6 +184,7 @@ impl HttpLoginBruteforceDetector {
         self.hits.retain(|_, d| d.back().is_some_and(|t| *t >= cutoff));
         self.subnet_hits
             .retain(|_, d| d.back().is_some_and(|(t, _)| *t >= cutoff));
+        self.long.sweep(now);
     }
 
     /// Record a POST in the subnet window; returns the subnet signal when
@@ -236,15 +300,19 @@ impl Detector for HttpLoginBruteforceDetector {
             return Some(signal);
         }
 
+        let long_fired = self.long.record(ip, now);
+
         let mut deque = self.hits.entry(ip).or_default();
         deque.push_back(now);
         Self::prune_window(&mut deque, self.window, now);
 
         let count = deque.len() as u32;
         if count < self.threshold {
-            return None;
+            drop(deque);
+            return long_fired.map(|n| self.long_signal(ip, n, request_path, now));
         }
         drop(deque);
+        self.long.forget(&ip);
 
         let reason = format!(
             "HTTP login brute-force: {} POST requests to '{}' from {} in {:?}",
@@ -566,6 +634,116 @@ mod tests {
         }
     }
 
+    // --- Long (slow brute-force) tier ---
+
+    /// Production config of the short tier (20 POSTs / 1 h, ban 24 h).
+    fn prod_short_tier() -> HttpLoginBruteforceDetector {
+        HttpLoginBruteforceDetector::with_config(
+            default_login_paths(),
+            20,
+            Duration::from_secs(3600),
+            Duration::from_secs(86_400),
+        )
+    }
+
+    /// Production 2026-10: one IP sent 17–18 POSTs/h to wp-login.php for six
+    /// days against a 20/h threshold and was never banned. The long tier
+    /// (40 / 24 h) bans it on the 40th POST, after ~2.3 h, for 7 days.
+    #[test]
+    fn long_tier_catches_bot_staying_below_hourly_threshold() {
+        let det = prod_short_tier();
+        let t0 = Utc::now();
+        let mut fired = None;
+        // 18 POSTs per hour, evenly spaced (200 s apart).
+        for i in 0..(18 * 24) {
+            let ts = t0 + chrono::Duration::seconds(i * 200);
+            if let Some(s) = det.process(&make_post_event("100.64.20.1", "/wp-login.php", ts)) {
+                fired = Some((i + 1, s));
+                break;
+            }
+        }
+        let (n, s) = fired.expect("long tier fires");
+        assert_eq!(n, 40);
+        assert_eq!(
+            s.suggested_action,
+            Action::Ban(Duration::from_secs(DEFAULT_LONG_BAN_SECS))
+        );
+        assert!(
+            s.reason.contains("(slow)") && s.reason.contains("24h"),
+            "{}",
+            s.reason
+        );
+        assert_eq!(s.source_ip.to_string(), "100.64.20.1/32");
+    }
+
+    /// Production 2026-10: a credential-stuffing bot ran one login cycle
+    /// every ~12 min (one POST to the shop's loginPost) for 27 h. With the
+    /// shop's login path configured and a 30 / 24 h long tier it is banned
+    /// after 6 h; the short tier (5 / 10 min) never fires.
+    #[test]
+    fn long_tier_catches_shop_login_cycle_every_12_minutes() {
+        let det = HttpLoginBruteforceDetector::with_config(
+            vec!["/customer/account/loginPost".into()],
+            5,
+            Duration::from_secs(600),
+            Duration::from_secs(86_400),
+        )
+        .with_long_window(
+            30,
+            Duration::from_secs(86_400),
+            Duration::from_secs(604_800),
+        );
+        let t0 = Utc::now();
+        let mut fired_after = None;
+        for cycle in 0..126 {
+            let ts = t0 + chrono::Duration::minutes(cycle * 12);
+            if det
+                .process(&make_post_event(
+                    "100.64.21.1",
+                    "/customer/account/loginPost/",
+                    ts,
+                ))
+                .is_some()
+            {
+                fired_after = Some(ts - t0);
+                break;
+            }
+        }
+        let after = fired_after.expect("fires");
+        assert_eq!(
+            after,
+            chrono::Duration::minutes(29 * 12),
+            "30th cycle, ~6 h"
+        );
+    }
+
+    #[test]
+    fn long_tier_ignores_normal_editor_logins_and_can_be_disabled() {
+        let det = HttpLoginBruteforceDetector::new();
+        let t0 = Utc::now();
+        // An editor logging in 6 times a day for 30 days.
+        for day in 0..30 {
+            for k in 0..6 {
+                let ts = t0 + chrono::Duration::hours(day * 24 + k * 3);
+                assert!(det
+                    .process(&make_post_event("100.64.22.1", "/wp-login.php", ts))
+                    .is_none());
+            }
+        }
+        // Disabled: 4 POSTs/10 min forever never bans.
+        let off = HttpLoginBruteforceDetector::new().with_long_window(
+            0,
+            Duration::from_secs(86_400),
+            Duration::from_secs(1),
+        );
+        for i in 0..500 {
+            let ts = t0 + chrono::Duration::seconds(i * 151);
+            assert!(off
+                .process(&make_post_event("100.64.22.2", "/wp-login.php", ts))
+                .is_none());
+        }
+    }
+
     #[test]
     fn normalisation_does_not_widen_the_login_paths() {
         let det = HttpLoginBruteforceDetector::new();
@@ -587,6 +765,45 @@ mod tests {
                 now + chrono::Duration::seconds(i as i64),
             );
             assert!(det.process(&ev).is_none(), "{path}");
+        }
+    }
+
+    #[test]
+    fn short_tier_ban_resets_long_tier() {
+        let det = HttpLoginBruteforceDetector::new(); // short 5 / 10 min
+        let t0 = Utc::now();
+        // 30 slow POSTs, then a burst of 5 -> short tier.
+        for i in 0..30 {
+            assert!(det
+                .process(&make_post_event(
+                    "100.64.23.1",
+                    "/wp-login.php",
+                    t0 + chrono::Duration::minutes(i * 15)
+                ))
+                .is_none());
+        }
+        let burst = t0 + chrono::Duration::hours(8);
+        let mut last = None;
+        for i in 0..5 {
+            last = det.process(&make_post_event(
+                "100.64.23.1",
+                "/wp-login.php",
+                burst + chrono::Duration::seconds(i),
+            ));
+        }
+        assert_eq!(
+            last.expect("short tier").suggested_action,
+            Action::Ban(Duration::from_secs(86_400))
+        );
+        // The long history was dropped: 9 more slow POSTs do not reach 40.
+        for i in 1..=9 {
+            assert!(det
+                .process(&make_post_event(
+                    "100.64.23.1",
+                    "/wp-login.php",
+                    burst + chrono::Duration::minutes(i * 15)
+                ))
+                .is_none());
         }
     }
 }

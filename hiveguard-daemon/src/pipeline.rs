@@ -8,11 +8,11 @@ use tracing::{debug, error, info, warn};
 use hiveguard_core::ban_store::BanStore;
 use hiveguard_core::bot_registry::{BotPolicy, BotRegistry};
 use hiveguard_core::detector::Detector;
-use hiveguard_core::models::{BanRecord, GeoIpInfo, NormalizedEvent};
+use hiveguard_core::models::{BanRecord, BanSource, GeoIpInfo, NormalizedEvent};
 use hiveguard_core::persistence::{BanAdmission, StateManager};
 use hiveguard_enforce::Enforcer;
 use hiveguard_plugin_api::traits::Plugin;
-use hiveguard_plugin_api::{AlertEvent, ScoringEnginePlugin, SiemSinkPlugin};
+use hiveguard_plugin_api::{AlertEvent, BanDecision, ScoringEnginePlugin, SiemSinkPlugin};
 use hiveguard_host::AlertDispatcherHandle;
 
 use crate::plugin_bridge::decision_to_record;
@@ -572,9 +572,36 @@ impl Pipeline {
                     sniffer.observe(signal.clone());
                 }
                 self.scoring.record(signal);
-                let decision = self.scoring.evaluate(signal_ip);
+                let mut decisions: Vec<(BanDecision, String)> = self
+                    .scoring
+                    .evaluate(signal_ip)
+                    .map(|d| (d, detector_name.clone()))
+                    .into_iter()
+                    .collect();
+                // Follow-ups (subnet escalation): their subject is wider than
+                // the signal that was checked above, so check it again. The
+                // host ban above is issued either way.
+                for followup in self.scoring.take_followup_decisions() {
+                    let whitelisted = {
+                        let st = self.state.lock().await;
+                        st.whitelist().overlaps(&followup.subject)
+                    };
+                    if whitelisted {
+                        info!(
+                            subject = %followup.subject,
+                            reason = %followup.reason,
+                            "Follow-up ban skipped: subject overlaps the whitelist"
+                        );
+                        continue;
+                    }
+                    let name = match &followup.source {
+                        BanSource::LocalDetector(n) => n.clone(),
+                        _ => detector_name.clone(),
+                    };
+                    decisions.push((followup, name));
+                }
 
-                if let Some(decision) = decision {
+                for (decision, detector_name) in decisions {
                     let mut ban_record = decision_to_record(decision);
                     // Attach GeoIP enrichment to the ban record — only when the
                     // ban is about this event's source (campaign detectors can
@@ -1418,5 +1445,161 @@ mod tests {
 
         assert!(applied.lock().unwrap().is_empty(), "covered by the /24 ban");
         assert_eq!(state.lock().await.ban_store().get_all_bans().len(), 1);
+    }
+
+    /// Production 2026-10: scanner campaigns rotate addresses inside one /24
+    /// and every address got 7–25 requests before its own ban. After the 4th
+    /// host ban within an hour the scoring engine escalates to the /24; the
+    /// pipeline issues it next to the host bans and the enforcer gets it.
+    #[tokio::test]
+    async fn rotating_scanner_subnet_is_escalated_to_slash24() {
+        use hiveguard_core::detectors::PathProbeDetector;
+        let dir = tempfile::TempDir::new().unwrap();
+        let state = Arc::new(Mutex::new(
+            StateManager::new(dir.path(), WalSyncMode::None).unwrap(),
+        ));
+        let counting = CountingEnforcer::default();
+        let applied = Arc::clone(&counting.applied);
+        let enforcer: Arc<Mutex<Box<dyn Enforcer>>> = Arc::new(Mutex::new(Box::new(counting)));
+        let (tx, rx) = mpsc::channel(64);
+        let mut pipeline = Pipeline::new(
+            rx,
+            vec![Box::new(PathProbeDetector::new())],
+            default_scoring().await,
+            state.clone(),
+            enforcer,
+        );
+        for i in [11u8, 23, 57, 141] {
+            tx.send(probe_event(
+                format!("100.64.60.{i}").parse().unwrap(),
+                "/.env",
+            ))
+            .await
+            .unwrap();
+        }
+        drop(tx);
+        pipeline.run().await;
+
+        let st = state.lock().await;
+        let neighbour: IpAddr = "100.64.60.200".parse().unwrap();
+        let ban = st
+            .ban_store()
+            .is_banned(&neighbour)
+            .expect("whole /24 banned");
+        assert_eq!(ban.subject.to_string(), "100.64.60.0/24");
+        assert_eq!(
+            ban.source,
+            hiveguard_core::models::BanSource::LocalDetector("subnet_escalation".into())
+        );
+        let ttl = ban.expires_at.expect("temporary") - ban.created_at;
+        assert_eq!(ttl.num_seconds(), 21_600);
+        // Host bans are kept (they outlive the 6 h subnet ban).
+        let hosts = st
+            .ban_store()
+            .get_all_bans()
+            .iter()
+            .filter(|b| b.subject.prefix_len() == 32)
+            .count();
+        assert_eq!(hosts, 4);
+        let applied = applied.lock().unwrap();
+        assert_eq!(applied.len(), 5, "4 hosts + the /24: {applied:?}");
+        assert!(applied.iter().any(|n| n.to_string() == "100.64.60.0/24"));
+    }
+
+    /// A whitelisted address inside the subnet blocks the escalation (the
+    /// /24 would cover it); the attacking hosts are still banned.
+    #[tokio::test]
+    async fn subnet_escalation_respects_whitelist_overlap() {
+        use hiveguard_core::detectors::PathProbeDetector;
+        let dir = tempfile::TempDir::new().unwrap();
+        let state = Arc::new(Mutex::new(
+            StateManager::new(dir.path(), WalSyncMode::None).unwrap(),
+        ));
+        let partner: IpAddr = "100.64.61.250".parse().unwrap();
+        state
+            .lock()
+            .await
+            .add_whitelist(ipnet::IpNet::from(partner))
+            .unwrap();
+        let enforcer: Arc<Mutex<Box<dyn Enforcer>>> =
+            Arc::new(Mutex::new(Box::new(ObserveOnlyEnforcer::new())));
+        let (tx, rx) = mpsc::channel(64);
+        let mut pipeline = Pipeline::new(
+            rx,
+            vec![Box::new(PathProbeDetector::new())],
+            default_scoring().await,
+            state.clone(),
+            enforcer,
+        );
+        for i in 1..=6u8 {
+            tx.send(probe_event(
+                format!("100.64.61.{i}").parse().unwrap(),
+                "/.env",
+            ))
+            .await
+            .unwrap();
+        }
+        drop(tx);
+        pipeline.run().await;
+
+        let st = state.lock().await;
+        assert!(
+            st.ban_store().is_banned(&partner).is_none(),
+            "whitelisted neighbour untouched"
+        );
+        let bans = st.ban_store().get_all_bans();
+        assert_eq!(bans.len(), 6);
+        assert!(bans.iter().all(|b| b.subject.prefix_len() == 32));
+    }
+
+    /// Production 2026-10: Basic-Auth credential stuffing from VPN ranges,
+    /// 64 GETs answered 401 per address, then the next address of the same
+    /// /24. Each address is banned on its 10th 401; the 4th banned address
+    /// escalates to the /24 (http_auth_failure counts for escalation).
+    #[tokio::test]
+    async fn basic_auth_stuffing_bans_hosts_then_the_slash24() {
+        use hiveguard_core::detectors::HttpAuthFailureDetector;
+        let dir = tempfile::TempDir::new().unwrap();
+        let state = Arc::new(Mutex::new(
+            StateManager::new(dir.path(), WalSyncMode::None).unwrap(),
+        ));
+        let enforcer: Arc<Mutex<Box<dyn Enforcer>>> =
+            Arc::new(Mutex::new(Box::new(ObserveOnlyEnforcer::new())));
+        let (tx, rx) = mpsc::channel(512);
+        let mut pipeline = Pipeline::new(
+            rx,
+            vec![Box::new(HttpAuthFailureDetector::default())],
+            default_scoring().await,
+            state.clone(),
+            enforcer,
+        );
+        for host in [10u8, 20, 30, 40] {
+            let ip: IpAddr = format!("100.64.62.{host}").parse().unwrap();
+            for _ in 0..12 {
+                let mut ev = ua_event(ip, "Mozilla/5.0 Firefox/139.0");
+                ev.event_type = EventType::Http4xx;
+                ev.metadata.insert("status_code".into(), "401".into());
+                tx.send(ev).await.unwrap();
+            }
+        }
+        drop(tx);
+        pipeline.run().await;
+
+        let st = state.lock().await;
+        let bans = st.ban_store().get_all_bans();
+        assert_eq!(
+            bans.iter().filter(|b| b.subject.prefix_len() == 32).count(),
+            4
+        );
+        let subnet = st
+            .ban_store()
+            .is_banned(&"100.64.62.99".parse().unwrap())
+            .expect("/24 banned");
+        assert_eq!(subnet.subject.to_string(), "100.64.62.0/24");
+        assert!(
+            subnet.reason.contains("http_auth_failure"),
+            "{}",
+            subnet.reason
+        );
     }
 }

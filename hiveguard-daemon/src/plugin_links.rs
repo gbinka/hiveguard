@@ -84,6 +84,8 @@ extern crate hiveguard_plugin_detector_entropy as _;
 extern crate hiveguard_plugin_detector_honeypot as _;
 #[cfg(feature = "detector-http-4xx-flood")]
 extern crate hiveguard_plugin_detector_http_4xx_flood as _;
+#[cfg(feature = "detector-http-auth-failure")]
+extern crate hiveguard_plugin_detector_http_auth_failure as _;
 #[cfg(feature = "detector-http-flood")]
 extern crate hiveguard_plugin_detector_http_flood as _;
 #[cfg(feature = "detector-http-login-bruteforce")]
@@ -116,3 +118,25 @@ extern crate hiveguard_plugin_ui_rest as _;
 extern crate hiveguard_plugin_ui_tui as _;
 #[cfg(feature = "ui-web")]
 extern crate hiveguard_ui_web as _;
+
+#[cfg(test)]
+mod tests {
+    /// Every force-linked detector must self-register through `inventory`;
+    /// a missing `extern crate` line above makes the id "not linked into this
+    /// binary" at startup.
+    #[test]
+    #[cfg(all(feature = "detector-http-auth-failure", feature = "scoring-default"))]
+    fn linked_plugins_are_registered() {
+        for id in [
+            "detector.http_auth_failure",
+            "detector.http_login_bruteforce",
+            "detector.ssh_bruteforce",
+            "scoring.default",
+        ] {
+            assert!(
+                hiveguard_plugin_api::registry::find_descriptor(id).is_some(),
+                "{id} not registered"
+            );
+        }
+    }
+}

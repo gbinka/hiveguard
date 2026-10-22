@@ -1,0 +1,14 @@
+{
+  "$schema": "http://json-schema.org/draft-07/schema#",
+  "type": "object",
+  "additionalProperties": false,
+  "properties": {
+    "statuses": { "type": "array", "items": { "type": "integer", "minimum": 100, "maximum": 599 }, "minItems": 1, "uniqueItems": true, "description": "Response statuses counted as failed authentication. Default [401]." },
+    "paths": { "type": "array", "items": { "type": "string", "minLength": 1 }, "description": "Count only requests whose path starts with one of these prefixes. Default [] = every path." },
+    "vhosts": { "type": "array", "items": { "type": "string", "minLength": 1 }, "description": "Count only these vhosts (nginx $host logged as metadata vhost; case-insensitive exact). Default [] = every vhost. Requests without a vhost never match a non-empty list." },
+    "threshold": { "type": "integer", "minimum": 0, "maximum": 1000000, "description": "Failures from one source within window_secs that ban it; 0 disables the detector. Default 10." },
+    "window_secs": { "type": "integer", "minimum": 1, "maximum": 604800, "description": "Sliding window. Default 600." },
+    "ban_duration_secs": { "type": "integer", "minimum": 1, "maximum": 31536000, "description": "Ban duration. Default 86400." },
+    "ipv6_prefix": { "type": "integer", "minimum": 0, "maximum": 128, "description": "IPv6 sources are counted and banned per this prefix. 0 or 128 = per address; otherwise 48..128. Default 64." }
+  }
+}

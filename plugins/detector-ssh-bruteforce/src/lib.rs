@@ -3,6 +3,9 @@ use std::time::Duration;
 use chrono::Utc;
 use hiveguard_core::Detector;
 use hiveguard_core::detectors::netkey::{validate_ipv6_prefix, DEFAULT_IPV6_PREFIX};
+use hiveguard_core::detectors::ssh_bruteforce::{
+    DEFAULT_LONG_BAN_SECS, DEFAULT_LONG_THRESHOLD, DEFAULT_LONG_WINDOW_SECS,
+};
 use hiveguard_core::detectors::SshBruteforceDetector;
 use hiveguard_core::models::EventType;
 use hiveguard_plugin_api::prelude::*;
@@ -21,6 +24,10 @@ struct Config {
     enum_ban_duration_secs: Option<u64>,
     /// IPv6 sources counted/banned per this prefix (0/128 = per address).
     ipv6_prefix: Option<u8>,
+    /// Slow brute-force tier (long_threshold 0 = off).
+    long_window_secs: Option<u64>,
+    long_threshold: Option<u32>,
+    long_ban_duration_secs: Option<u64>,
 }
 
 pub struct SshBruteforcePlugin {
@@ -72,6 +79,11 @@ impl SshBruteforcePlugin {
             enum_ban,
         )
         .with_ipv6_prefix(cfg.ipv6_prefix.unwrap_or(DEFAULT_IPV6_PREFIX))
+        .with_long_window(
+            cfg.long_threshold.unwrap_or(DEFAULT_LONG_THRESHOLD),
+            Duration::from_secs(cfg.long_window_secs.unwrap_or(DEFAULT_LONG_WINDOW_SECS)),
+            Duration::from_secs(cfg.long_ban_duration_secs.unwrap_or(DEFAULT_LONG_BAN_SECS)),
+        )
     }
 }
 
@@ -224,5 +236,47 @@ mod tests {
         assert!(SshBruteforcePlugin::create(test_ctx(), serde_json::json!({ "ipv6_prefix": 16 }))
             .await
             .is_err());
+    }
+
+    #[test]
+    fn schema_accepts_long_tier_keys_and_rejects_bad_values() {
+        let schema = include_str!("../schema.json");
+        let ok = serde_json::json!({
+            "long_window_secs": 86400, "long_threshold": 8, "long_ban_duration_secs": 172800
+        });
+        assert!(hiveguard_plugin_api::validate_against_schema(schema, &ok).is_ok());
+        let off = serde_json::json!({ "long_threshold": 0 });
+        assert!(hiveguard_plugin_api::validate_against_schema(schema, &off).is_ok());
+        let bad = serde_json::json!({ "long_window_secs": 10 });
+        assert!(hiveguard_plugin_api::validate_against_schema(schema, &bad).is_err());
+    }
+
+    #[tokio::test]
+    async fn long_tier_keys_reach_the_detector() {
+        // Short tier out of reach; long tier 2 failures -> ban 600 s.
+        let plugin = SshBruteforcePlugin::create(
+            test_ctx(),
+            serde_json::json!({ "threshold": 100, "long_threshold": 2, "long_window_secs": 3600, "long_ban_duration_secs": 600 }),
+        )
+        .await
+        .unwrap();
+        assert!(plugin.process(&auth_failure_event("100.64.1.1")).is_none());
+        let s = plugin
+            .process(&auth_failure_event("100.64.1.1"))
+            .expect("long tier");
+        assert_eq!(
+            s.suggested_action,
+            hiveguard_core::models::Action::Ban(Duration::from_secs(600))
+        );
+
+        let off = SshBruteforcePlugin::create(
+            test_ctx(),
+            serde_json::json!({ "threshold": 100, "long_threshold": 0 }),
+        )
+        .await
+        .unwrap();
+        for _ in 0..20 {
+            assert!(off.process(&auth_failure_event("100.64.1.2")).is_none());
+        }
     }
 }
