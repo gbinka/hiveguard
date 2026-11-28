@@ -6,6 +6,7 @@ use hiveguard_core::detectors::netkey::{validate_ipv6_prefix, DEFAULT_IPV6_PREFI
 use hiveguard_core::detectors::ssh_bruteforce::{
     DEFAULT_LONG_BAN_SECS, DEFAULT_LONG_THRESHOLD, DEFAULT_LONG_WINDOW_SECS,
     DEFAULT_PREAUTH_BAN_SECS, DEFAULT_PREAUTH_THRESHOLD, DEFAULT_PREAUTH_WINDOW_SECS,
+    DEFAULT_SPRAY_BAN_SECS, DEFAULT_SPRAY_MIN_SOURCES, DEFAULT_SPRAY_WINDOW_SECS,
 };
 use hiveguard_core::detectors::SshBruteforceDetector;
 use hiveguard_core::models::EventType;
@@ -33,6 +34,12 @@ struct Config {
     preauth_threshold: Option<u32>,
     preauth_window_secs: Option<u64>,
     preauth_ban_duration_secs: Option<u64>,
+    /// User-spray tier (spray_min_sources 0 = off).
+    spray_min_sources: Option<usize>,
+    spray_window_secs: Option<u64>,
+    spray_ban_duration_secs: Option<u64>,
+    #[serde(default)]
+    spray_exempt_users: Vec<String>,
 }
 
 pub struct SshBruteforcePlugin {
@@ -100,6 +107,12 @@ impl SshBruteforcePlugin {
                     .unwrap_or(DEFAULT_PREAUTH_BAN_SECS),
             ),
         )
+        .with_spray(
+            cfg.spray_min_sources.unwrap_or(DEFAULT_SPRAY_MIN_SOURCES),
+            Duration::from_secs(cfg.spray_window_secs.unwrap_or(DEFAULT_SPRAY_WINDOW_SECS)),
+            Duration::from_secs(cfg.spray_ban_duration_secs.unwrap_or(DEFAULT_SPRAY_BAN_SECS)),
+            cfg.spray_exempt_users,
+        )
     }
 }
 
@@ -122,6 +135,10 @@ impl Plugin for SshBruteforcePlugin {
 impl DetectorPlugin for SshBruteforcePlugin {
     fn process(&self, event: &NormalizedEvent) -> Option<DetectionSignal> {
         self.detector.process(event)
+    }
+
+    fn process_multi(&self, event: &NormalizedEvent) -> Vec<DetectionSignal> {
+        self.detector.signals(event)
     }
 }
 

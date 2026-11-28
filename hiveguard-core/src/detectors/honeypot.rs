@@ -4,23 +4,25 @@ use std::time::Duration;
 use ipnet::IpNet;
 
 use crate::detector::Detector;
+use crate::detectors::netkey::source_key;
 use crate::http_path::normalize_path;
 use crate::models::{Action, DetectionSignal, EventType, NormalizedEvent};
 
 /// Honeypot path detector — fake endpoints that trigger immediate high-severity bans.
 ///
 /// Any access to a configured honeypot path is by definition malicious,
-/// providing zero false positives. Uses `Action::Escalate` for cluster
-/// propagation with high priority.
+/// providing zero false positives. With a configured `ban_duration` the
+/// signal asks for exactly that ban (`Action::Ban`); without one it uses
+/// `Action::Escalate` and the scoring engine's default duration applies.
 pub struct HoneypotDetector {
     /// Honeypot paths that will trigger detection.
     paths: Vec<String>,
-    /// Ban duration (None = permanent). Stored for config roundtrip; actual
-    /// ban duration is determined by the scoring engine.
-    #[allow(dead_code)]
+    /// Requested ban duration (None = the scoring engine's default).
     ban_duration: Option<Duration>,
     /// Severity score (≥ 250 by default).
     severity: u8,
+    /// IPv6 ban prefix (128 = per address).
+    ipv6_prefix: u8,
 }
 
 impl HoneypotDetector {
@@ -34,17 +36,19 @@ impl HoneypotDetector {
                 "/server-status".into(),
                 "/actuator/env".into(),
             ],
-            ban_duration: None, // permanent
+            ban_duration: None, // scoring default
             severity: 250,
+            ipv6_prefix: 128,
         }
     }
 
-    /// Create with custom honeypot paths (legacy, permanent ban).
+    /// Create with custom honeypot paths (scoring-default ban duration).
     pub fn with_paths(paths: Vec<String>) -> Self {
         Self {
             paths,
             ban_duration: None,
             severity: 250,
+            ipv6_prefix: 128,
         }
     }
 
@@ -54,14 +58,18 @@ impl HoneypotDetector {
             paths,
             ban_duration,
             severity: severity.max(250), // enforce minimum 250
+            ipv6_prefix: 128,
         }
     }
 
-    fn ip_to_net(ip: IpAddr) -> IpNet {
-        match ip {
-            IpAddr::V4(v4) => IpNet::V4(ipnet::Ipv4Net::new(v4, 32).unwrap()),
-            IpAddr::V6(v6) => IpNet::V6(ipnet::Ipv6Net::new(v6, 128).unwrap()),
-        }
+    /// Ban IPv6 sources as this prefix (0 or 128 = per address).
+    pub fn with_ipv6_prefix(mut self, prefix: u8) -> Self {
+        self.ipv6_prefix = prefix;
+        self
+    }
+
+    fn ip_to_net(&self, ip: IpAddr) -> IpNet {
+        source_key(ip, self.ipv6_prefix)
     }
 }
 
@@ -78,7 +86,9 @@ impl Detector for HoneypotDetector {
 
     fn process(&self, event: &NormalizedEvent) -> Option<DetectionSignal> {
         match event.event_type {
-            EventType::HttpRequest | EventType::Http4xx => {}
+            // Any answer counts: a trap that the backend answers with 502
+            // was requested just the same.
+            EventType::HttpRequest | EventType::Http4xx | EventType::Http5xx => {}
             _ => return None,
         }
 
@@ -90,12 +100,15 @@ impl Detector for HoneypotDetector {
             if path.starts_with(honeypot.as_str()) || normalized.starts_with(honeypot.as_str()) {
                 let evidence = format!("{}:honeypot:{}", event.source_ip, path);
                 return Some(DetectionSignal {
-                    source_ip: Self::ip_to_net(event.source_ip),
+                    source_ip: self.ip_to_net(event.source_ip),
                     severity: self.severity,
                     confidence: 1.0,
                     reason: format!("Honeypot path accessed: {}", honeypot),
                     evidence_hash: *blake3::hash(evidence.as_bytes()).as_bytes(),
-                    suggested_action: Action::Escalate,
+                    suggested_action: match self.ban_duration {
+                        Some(d) => Action::Ban(d),
+                        None => Action::Escalate,
+                    },
                     detector_name: "honeypot".into(),
                     timestamp: event.timestamp,
                 });
@@ -237,6 +250,16 @@ mod tests {
         let event = make_http_event("10.0.0.1", "/canary");
         let s = d.process(&event).unwrap();
         assert!(s.severity >= 250);
+        assert_eq!(s.suggested_action, Action::Ban(Duration::from_secs(3600)));
+    }
+
+    #[test]
+    fn honeypot_ipv6_prefix_widens_the_subject() {
+        let d = HoneypotDetector::with_paths(vec!["/trap".into()]).with_ipv6_prefix(64);
+        let s = d.process(&make_http_event("2001:db8:1:2:3:4:5:6", "/trap")).unwrap();
+        assert_eq!(s.source_ip.to_string(), "2001:db8:1:2::/64");
+        let s = d.process(&make_http_event("100.64.1.9", "/trap")).unwrap();
+        assert_eq!(s.source_ip.to_string(), "100.64.1.9/32");
     }
 
     #[test]
@@ -323,7 +346,7 @@ mod tests {
     }
 
     #[test]
-    fn honeypot_http5xx_ignored() {
+    fn honeypot_http5xx_counts() {
         let mut d = HoneypotDetector::new();
         let event = NormalizedEvent {
             timestamp: Utc::now(),
@@ -337,7 +360,7 @@ mod tests {
                 m
             },
         };
-        assert!(d.process(&event).is_none());
+        assert!(d.process(&event).is_some());
     }
 
     #[test]

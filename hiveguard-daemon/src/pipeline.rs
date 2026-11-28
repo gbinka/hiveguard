@@ -529,7 +529,7 @@ impl Pipeline {
                     );
 
                     // Emit HoneypotHit alert
-                    if detector.name() == "honeypot" {
+                    if signal.detector_name == "honeypot" {
                         if let Some(ref am) = self.alert_dispatcher {
                             let path = event
                                 .metadata

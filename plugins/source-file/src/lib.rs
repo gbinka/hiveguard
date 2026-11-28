@@ -813,6 +813,8 @@ struct NginxEvent {
     user_agent: String,
     /// `$remote_user` as logged (`-` = no credentials).
     remote_user: String,
+    /// `$http_referer` (`None` for `-`).
+    referer: Option<String>,
     vhost: Option<String>,
     raw_line: String,
 }
@@ -844,7 +846,8 @@ fn parse_nginx_line(line: &str, pattern: &NginxPattern) -> Option<NginxEvent> {
     // event (method "-", empty path) so the rate / 4xx detectors see floods.
     let (method, path, _) = hiveguard_plugin_utils::nginx::split_request_line(&captures[4]);
     let status_code = captures[5].parse().ok()?;
-    let user_agent = captures[7].to_string();
+    let referer = hiveguard_plugin_utils::nginx::referer_field(&captures[7]);
+    let user_agent = captures[8].to_string();
     let vhost = hiveguard_plugin_utils::nginx::trailing_vhost(&line[captures.get(0)?.end()..]);
 
     Some(NginxEvent {
@@ -855,6 +858,7 @@ fn parse_nginx_line(line: &str, pattern: &NginxPattern) -> Option<NginxEvent> {
         status_code,
         user_agent,
         remote_user,
+        referer,
         vhost,
         raw_line: line.to_string(),
     })
@@ -879,6 +883,9 @@ fn parse_nginx_normalized(line: &str) -> Option<NormalizedEvent> {
     metadata.insert("user_agent".to_string(), event.user_agent);
     metadata.insert("status_code".to_string(), event.status_code.to_string());
     metadata.insert("remote_user".to_string(), event.remote_user);
+    if let Some(referer) = event.referer {
+        metadata.insert("referer".to_string(), referer);
+    }
     if let Some(vhost) = event.vhost {
         metadata.insert("vhost".to_string(), vhost);
     }

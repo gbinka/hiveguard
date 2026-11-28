@@ -44,6 +44,132 @@ pub fn percent_decode(input: &str) -> String {
     String::from_utf8_lossy(&out).into_owned()
 }
 
+/// Turn nginx access-log escapes (`\xHH`, used for `"`, `\` and bytes outside
+/// printable ASCII in `$request`) into percent escapes, so the later
+/// percent-decodes see `"` where the client sent a raw quote. Borrows when
+/// the text holds no such escape.
+pub fn log_hex_to_percent(input: &str) -> Cow<'_, str> {
+    if !input.contains("\\x") {
+        return Cow::Borrowed(input);
+    }
+    let b = input.as_bytes();
+    let mut out = String::with_capacity(input.len());
+    let mut i = 0;
+    while i < b.len() {
+        if b[i] == b'\\'
+            && i + 3 < b.len()
+            && b[i + 1] == b'x'
+            && b[i + 2].is_ascii_hexdigit()
+            && b[i + 3].is_ascii_hexdigit()
+        {
+            out.push('%');
+            out.push(b[i + 2] as char);
+            out.push(b[i + 3] as char);
+            i += 4;
+            continue;
+        }
+        // Copy one whole UTF-8 character.
+        let ch = input[i..].chars().next().unwrap_or(' ');
+        out.push(ch);
+        i += ch.len_utf8();
+    }
+    Cow::Owned(out)
+}
+
+/// Minimum length of a base64 token worth decoding (shorter runs are
+/// ordinary words, ids and nonces).
+pub const BASE64_MIN_TOKEN: usize = 16;
+const BASE64_MAX_TOKEN: usize = 8192;
+const BASE64_MAX_TOKENS: usize = 8;
+
+fn b64_value(c: u8) -> Option<u8> {
+    match c {
+        b'A'..=b'Z' => Some(c - b'A'),
+        b'a'..=b'z' => Some(c - b'a' + 26),
+        b'0'..=b'9' => Some(c - b'0' + 52),
+        b'+' | b'-' => Some(62),
+        b'/' | b'_' => Some(63),
+        _ => None,
+    }
+}
+
+/// Decode standard or URL-safe base64 (padding optional). `None` when a
+/// character is outside both alphabets.
+pub fn base64_decode_lenient(token: &str) -> Option<Vec<u8>> {
+    let body = token.trim_end_matches('=');
+    let mut out = Vec::with_capacity(body.len() * 3 / 4);
+    let (mut acc, mut bits) = (0u32, 0u32);
+    for &c in body.as_bytes() {
+        acc = (acc << 6) | b64_value(c)? as u32;
+        bits += 6;
+        if bits >= 8 {
+            bits -= 8;
+            out.push((acc >> bits) as u8);
+            acc &= (1 << bits) - 1;
+        }
+    }
+    Some(out)
+}
+
+/// Base64 tokens of `text` (≥ [`BASE64_MIN_TOKEN`] characters of the
+/// standard or URL-safe alphabet, both upper- and lower-case letters
+/// present) whose decoded bytes are mostly printable text, decoded. At most
+/// 8 tokens of at most 8 KiB each are looked at.
+///
+/// This is what lets payload patterns see `?a=Li4vLi4vZXRjL3Bhc3N3ZA==`
+/// (`../../etc/passwd`) or `data:text/plain;base64,PD9waHAg…` (`<?php …`).
+/// Merely *containing* base64 is no evidence at all: analytics linkers
+/// (`_gl=…`), Magento's `uenc` return URLs, JWTs and signed links carry it
+/// on ordinary requests, so callers match the decoded text, never the
+/// presence of a token.
+pub fn decoded_base64_tokens(text: &str) -> Vec<String> {
+    let mut out = Vec::new();
+    let mut looked = 0;
+    for tok in text.split(|c: char| !(c.is_ascii_alphanumeric() || matches!(c, '+' | '/' | '-' | '_' | '='))) {
+        if looked >= BASE64_MAX_TOKENS {
+            break;
+        }
+        // `=` only as padding; a `k=v` boundary splits into candidates.
+        for part in tok.split_inclusive('=') {
+            let core = part.trim_end_matches('=');
+            if core.len() < BASE64_MIN_TOKEN
+                || core.len() > BASE64_MAX_TOKEN
+                || !core.bytes().any(|b| b.is_ascii_uppercase())
+                || !core.bytes().any(|b| b.is_ascii_lowercase())
+            {
+                continue;
+            }
+            looked += 1;
+            // A token can be glued to a path (`/x/Li4v…`): try it whole and
+            // after its last `/`, which base64 rarely needs at that spot.
+            let mut cands = vec![core];
+            if let Some((_, tail)) = core.rsplit_once('/') {
+                if tail.len() >= BASE64_MIN_TOKEN {
+                    cands.push(tail);
+                }
+            }
+            for c in cands {
+                let Some(bytes) = base64_decode_lenient(c) else { continue };
+                if bytes.len() < 6 {
+                    continue;
+                }
+                let printable = bytes
+                    .iter()
+                    .filter(|&&b| (0x20..0x7f).contains(&b) || matches!(b, b'\t' | b'\n' | b'\r'))
+                    .count();
+                if printable * 10 >= bytes.len() * 9 {
+                    out.push(String::from_utf8_lossy(&bytes).into_owned());
+                    break;
+                }
+            }
+            if looked >= BASE64_MAX_TOKENS {
+                break;
+            }
+        }
+    }
+    out
+}
+
 /// Split a raw request target into `(path, query)`. The fragment is dropped
 /// from both; the query is empty when there is no `?`.
 pub fn split_target(target: &str) -> (&str, &str) {
@@ -210,6 +336,17 @@ pub fn sql_canonical(s: &str) -> String {
             };
             continue;
         }
+        // Line comments (`#…` and `--…` up to a newline) used to split
+        // keywords: `UNION%23foo%0ASELECT`, `UNION--+x%0ASELECT`. Only folded
+        // when a newline actually ends the comment; a trailing `-- -` (the
+        // usual payload terminator) is kept so patterns can match it.
+        if rest.starts_with('#') || rest.starts_with("--") {
+            if let Some(nl) = rest.find('\n') {
+                push(&mut out, ' ', &mut last_space);
+                rest = &rest[nl + 1..];
+                continue;
+            }
+        }
         if let Some(after) = rest.strip_prefix("*/") {
             push(&mut out, ' ', &mut last_space);
             rest = after;
@@ -322,6 +459,35 @@ mod tests {
             " union select 1"
         );
         assert_eq!(sql_canonical("a/*unterminated"), "a ");
+        assert_eq!(sql_canonical("union#foo\nselect 1"), "union select 1");
+        assert_eq!(sql_canonical("union-- x\nselect 1"), "union select 1");
+        assert_eq!(sql_canonical("' order by 1-- -"), "' order by 1-- -");
+        assert_eq!(sql_canonical("c# i c++"), "c# i c++");
+    }
+
+    #[test]
+    fn base64_tokens_are_decoded_only_when_they_are_text() {
+        assert_eq!(base64_decode_lenient("aGk=").unwrap(), b"hi");
+        assert_eq!(base64_decode_lenient("PD9waHA_").unwrap(), b"<?php?");
+        assert!(base64_decode_lenient("a*b").is_none());
+        let d = decoded_base64_tokens("p=179&a=Li4vLi4vLi4vZXRjL3Bhc3N3ZCUwMA==&x=1");
+        assert_eq!(d, vec!["../../../etc/passwd%00".to_string()]);
+        let d = decoded_base64_tokens("file=data:text/plain;base64,PD9waHAgc3lzdGVtKCd3aG9hbWknKTs/Pg==");
+        assert_eq!(d, vec!["<?php system('whoami');?>".to_string()]);
+        // Magento return URL inside a path.
+        let d = decoded_base64_tokens("/checkout/cart/add/uenc/aHR0cHM6Ly9zaG9wLmV4YW1wbGUub3JnL3Byb2R1Y3QuaHRtbA,,/product/7/");
+        assert_eq!(d, vec!["https://shop.example.org/product.html".to_string()]);
+        // Binary-looking or lower-case-only runs are not decoded.
+        assert!(decoded_base64_tokens("sig=Zk3qT9xV0bL2mN8pR4sW6yA1cE5gI7kM").is_empty());
+        assert!(decoded_base64_tokens("q=abcdefghijklmnopqrstuvwxyz").is_empty());
+        assert!(decoded_base64_tokens("/wp-content/uploads/2026/11/IMG_20261127_123456.jpg").is_empty());
+    }
+
+    #[test]
+    fn nginx_hex_escapes_become_percent_escapes() {
+        assert_eq!(log_hex_to_percent("/a?b=c"), "/a?b=c");
+        assert_eq!(log_hex_to_percent(r"/a?q=\x22 or \x221\x22=\x221"), "/a?q=%22 or %221%22=%221");
+        assert_eq!(log_hex_to_percent(r"/ż\x5Cx41\xZZ\x4"), r"/ż%5Cx41\xZZ\x4");
         assert_eq!(sql_canonical("Zażółć  GĘŚLĄ"), "zażółć gęślą");
     }
 

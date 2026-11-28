@@ -5,8 +5,10 @@ use hiveguard_core::Detector;
 use hiveguard_core::detectors::netkey::validate_ipv6_prefix;
 use hiveguard_core::detectors::path_probe::{
     default_exact_paths, default_probe_paths, default_query_patterns, default_segment_paths,
-    DEFAULT_QUERY_BAN_SECS,
+    default_soft_paths, default_soft_query_patterns, default_upload_script_dirs,
+    DEFAULT_QUERY_BAN_SECS, DEFAULT_SOFT_BAN_SECS, DEFAULT_SOFT_WINDOW_SECS,
 };
+use hiveguard_core::detectors::payload_wave::{PayloadWave, PayloadWaveConfig, DEFAULT_FLAG_FILE};
 use hiveguard_core::detectors::PathProbeDetector;
 use hiveguard_core::models::EventType;
 use hiveguard_plugin_api::prelude::*;
@@ -39,8 +41,65 @@ struct Config {
     /// Appended to `query_patterns` (or to the defaults).
     #[serde(default)]
     extra_query_patterns: Vec<String>,
+    /// Appended to `exact_paths` (or to the defaults).
+    #[serde(default)]
+    extra_exact_paths: Vec<String>,
+    /// Directories where a script request is a probe (default list; `[]` = off).
+    upload_script_dirs: Option<Vec<String>>,
     /// Flag `..` climbing above the root (default true).
     detect_traversal: Option<bool>,
+    /// Match payloads inside decoded base64 tokens (default true).
+    inspect_base64: Option<bool>,
+    /// Match payloads in a non-URL Referer (default true).
+    inspect_referer: Option<bool>,
+    /// Soft reconnaissance exact paths (default list; `[]` = off).
+    soft_paths: Option<Vec<String>>,
+    #[serde(default)]
+    extra_soft_paths: Vec<String>,
+    /// Soft query substrings on `&` + decoded query (default list; `[]` = off).
+    soft_query_patterns: Option<Vec<String>>,
+    #[serde(default)]
+    extra_soft_query_patterns: Vec<String>,
+    soft_window_secs: Option<u64>,
+    soft_ban_duration_secs: Option<u64>,
+    /// Under-attack state for payload waves (absent = off).
+    payload_wave: Option<WaveConfig>,
+}
+
+#[derive(Debug, Deserialize, Default)]
+struct WaveConfig {
+    min_sources: Option<usize>,
+    window_secs: Option<u64>,
+    cooldown_secs: Option<u64>,
+    v4_prefix: Option<u8>,
+    v6_prefix: Option<u8>,
+    /// Absolute path; `""` = no file (gauge and log only).
+    flag_file: Option<String>,
+}
+
+fn wave_config(w: &WaveConfig) -> Result<PayloadWaveConfig, String> {
+    let d = PayloadWaveConfig::default();
+    let flag_file = match w.flag_file.as_deref() {
+        None => Some(std::path::PathBuf::from(DEFAULT_FLAG_FILE)),
+        Some(s) if s.trim().is_empty() => None,
+        Some(s) => {
+            let p = std::path::PathBuf::from(s);
+            if !p.is_absolute() || p.file_name().is_none() {
+                return Err("payload_wave.flag_file must be an absolute file path".into());
+            }
+            Some(p)
+        }
+    };
+    let v6 = w.v6_prefix.unwrap_or(d.v6_prefix);
+    validate_ipv6_prefix("payload_wave.v6_prefix", v6)?;
+    Ok(PayloadWaveConfig {
+        min_sources: w.min_sources.unwrap_or(d.min_sources).max(1),
+        window: w.window_secs.map(Duration::from_secs).unwrap_or(d.window),
+        cooldown: w.cooldown_secs.map(Duration::from_secs).unwrap_or(d.cooldown),
+        v4_prefix: w.v4_prefix.unwrap_or(d.v4_prefix).min(32),
+        v6_prefix: v6,
+        flag_file,
+    })
 }
 
 pub struct PathProbePlugin {
@@ -106,9 +165,34 @@ impl PathProbePlugin {
                     cfg.query_patterns.unwrap_or_else(default_query_patterns),
                     cfg.extra_query_patterns,
                 ),
-                cfg.exact_paths.unwrap_or_else(default_exact_paths),
+                extend(
+                    cfg.exact_paths.unwrap_or_else(default_exact_paths),
+                    cfg.extra_exact_paths,
+                ),
+            )
+            .with_upload_script_dirs(
+                cfg.upload_script_dirs.unwrap_or_else(default_upload_script_dirs),
             )
             .with_traversal_detection(cfg.detect_traversal.unwrap_or(true))
+            .with_base64_inspection(cfg.inspect_base64.unwrap_or(true))
+            .with_referer_inspection(cfg.inspect_referer.unwrap_or(true))
+            .with_soft_tier(
+                extend(
+                    cfg.soft_paths.unwrap_or_else(default_soft_paths),
+                    cfg.extra_soft_paths,
+                ),
+                extend(
+                    cfg.soft_query_patterns.unwrap_or_else(default_soft_query_patterns),
+                    cfg.extra_soft_query_patterns,
+                ),
+                Duration::from_secs(cfg.soft_window_secs.unwrap_or(DEFAULT_SOFT_WINDOW_SECS)),
+                Duration::from_secs(cfg.soft_ban_duration_secs.unwrap_or(DEFAULT_SOFT_BAN_SECS)),
+            )
+            .with_payload_wave(
+                cfg.payload_wave
+                    .as_ref()
+                    .map(|w| PayloadWave::new(wave_config(w).expect("validated in init"))),
+            )
             .with_ipv6_prefix(cfg.ipv6_prefix.unwrap_or(128))
     }
 }
@@ -124,6 +208,9 @@ impl Plugin for PathProbePlugin {
             .map_err(|e| PluginError::ConfigValidation(e.to_string()))?;
         validate_ipv6_prefix("ipv6_prefix", cfg.ipv6_prefix.unwrap_or(128))
             .map_err(PluginError::ConfigValidation)?;
+        if let Some(w) = &cfg.payload_wave {
+            wave_config(w).map_err(PluginError::ConfigValidation)?;
+        }
         self.detector = Self::from_config(cfg);
         Ok(())
     }

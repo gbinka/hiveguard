@@ -35,6 +35,17 @@ use crate::models::{Action, DetectionSignal, EventType, NormalizedEvent};
 /// other tiers and use their own, laxer threshold (default 10 per hour).
 /// sshd often logs two or three close lines for one connection; they are
 /// counted once per connection (`sshd_pid` + `src_port` metadata).
+///
+/// A fifth, **spray** tier is keyed by the *username*: when one user name
+/// (also `root`, also pre-auth closes) fails from at least
+/// `spray_min_sources` distinct sources within `spray_window`, every one of
+/// those sources is banned (`process_multi`), and while the user stays "hot"
+/// each further source trying it is banned on its first attempt. This is the
+/// distributed spray that keeps every address at 1–6 tries (below all
+/// per-source tiers), e.g. user names taken from the hosted site names.
+/// Sources that logged in successfully within the last 24 h are never
+/// banned by this tier; `spray_exempt_users` lists shared accounts
+/// (`git`, `sftp`, …) that legitimately fail from many places.
 pub struct SshBruteforceDetector {
     /// Normal brute-force settings
     threshold: u32,
@@ -60,7 +71,34 @@ pub struct SshBruteforceDetector {
     /// (unix seconds, connection id).
     preauth_seen: DashMap<IpAddr, VecDeque<(i64, String)>>,
     events: AtomicU64,
+    /// Spray tier settings (min_sources 0 = off).
+    spray_min_sources: usize,
+    spray_window: Duration,
+    spray_ban_duration: Duration,
+    spray_exempt_users: Vec<String>,
+    /// Per user name: recent failing sources (time, key), and "hot" until.
+    spray: DashMap<String, SprayState>,
+    /// Sources with a successful login (unix seconds of the last one).
+    recent_success: DashMap<IpAddr, i64>,
 }
+
+#[derive(Debug, Default)]
+struct SprayState {
+    sources: VecDeque<(DateTime<Utc>, IpNet)>,
+    hot_until: Option<DateTime<Utc>>,
+}
+
+/// Spray tier defaults (plugin keys `spray_min_sources`,
+/// `spray_window_secs`, `spray_ban_duration_secs`, `spray_exempt_users`).
+pub const DEFAULT_SPRAY_MIN_SOURCES: usize = 5;
+pub const DEFAULT_SPRAY_WINDOW_SECS: u64 = 3600;
+pub const DEFAULT_SPRAY_BAN_SECS: u64 = 86_400;
+/// A successful login exempts its source from the spray tier this long.
+const SUCCESS_MEMORY_SECS: i64 = 86_400;
+/// Bounded memory: user names and sources per user tracked at most.
+const SPRAY_MAX_USERS: usize = 20_000;
+const SPRAY_MAX_SOURCES_PER_USER: usize = 256;
+const SUCCESS_MAX: usize = 50_000;
 
 /// Long-tier defaults (plugin keys `long_window_secs`, `long_threshold`,
 /// `long_ban_duration_secs`).
@@ -114,6 +152,12 @@ impl SshBruteforceDetector {
             preauth: default_preauth_tier(),
             preauth_seen: DashMap::new(),
             events: AtomicU64::new(0),
+            spray_min_sources: DEFAULT_SPRAY_MIN_SOURCES,
+            spray_window: Duration::from_secs(DEFAULT_SPRAY_WINDOW_SECS),
+            spray_ban_duration: Duration::from_secs(DEFAULT_SPRAY_BAN_SECS),
+            spray_exempt_users: Vec::new(),
+            spray: DashMap::new(),
+            recent_success: DashMap::new(),
         }
     }
 
@@ -140,6 +184,12 @@ impl SshBruteforceDetector {
             preauth: default_preauth_tier(),
             preauth_seen: DashMap::new(),
             events: AtomicU64::new(0),
+            spray_min_sources: DEFAULT_SPRAY_MIN_SOURCES,
+            spray_window: Duration::from_secs(DEFAULT_SPRAY_WINDOW_SECS),
+            spray_ban_duration: Duration::from_secs(DEFAULT_SPRAY_BAN_SECS),
+            spray_exempt_users: Vec::new(),
+            spray: DashMap::new(),
+            recent_success: DashMap::new(),
         }
     }
 
@@ -171,6 +221,141 @@ impl SshBruteforceDetector {
         self
     }
 
+    /// Configure the spray tier; `min_sources` 0 disables it.
+    pub fn with_spray(
+        mut self,
+        min_sources: usize,
+        window: Duration,
+        ban_duration: Duration,
+        exempt_users: Vec<String>,
+    ) -> Self {
+        self.spray_min_sources = min_sources;
+        self.spray_window = window;
+        self.spray_ban_duration = ban_duration;
+        self.spray_exempt_users = exempt_users;
+        self
+    }
+
+    fn succeeded_recently(&self, ip: &IpAddr, now: DateTime<Utc>) -> bool {
+        self.recent_success
+            .get(ip)
+            .is_some_and(|t| now.timestamp() - *t < SUCCESS_MEMORY_SECS)
+    }
+
+    fn note_success(&self, event: &NormalizedEvent) {
+        let now = event.timestamp.timestamp();
+        if self.recent_success.len() >= SUCCESS_MAX {
+            self.recent_success.retain(|_, t| now - *t < SUCCESS_MEMORY_SECS);
+            if self.recent_success.len() >= SUCCESS_MAX {
+                return;
+            }
+        }
+        self.recent_success.insert(event.source_ip, now);
+        // Whatever that source tried before is not part of a spray.
+        let key = source_key(event.source_ip, self.ipv6_prefix);
+        for mut st in self.spray.iter_mut() {
+            st.sources.retain(|(_, k)| *k != key);
+        }
+    }
+
+    fn spray_signal(&self, key: IpNet, user: &str, n: usize, now: DateTime<Utc>) -> DetectionSignal {
+        let reason = format!(
+            "SSH user spray: user '{user}' failed from {n} sources in {} (incl. {key})",
+            fmt_window(self.spray_window)
+        );
+        DetectionSignal {
+            source_ip: key,
+            severity: 150,
+            confidence: 0.9,
+            evidence_hash: Self::compute_evidence_hash(&key.addr(), &format!("spray:{user}")),
+            reason,
+            suggested_action: Action::Ban(self.spray_ban_duration),
+            detector_name: self.name().to_string(),
+            timestamp: now,
+        }
+    }
+
+    /// Spray tier: signals for the sources of a user name sprayed from many
+    /// sources (see the struct documentation).
+    fn process_spray(&self, event: &NormalizedEvent, key: IpNet) -> Vec<DetectionSignal> {
+        if self.spray_min_sources == 0 {
+            return Vec::new();
+        }
+        let Some(user) = event.metadata.get("user").map(|u| u.trim()) else {
+            return Vec::new();
+        };
+        if user.is_empty() || user.len() > 64 || self.spray_exempt_users.iter().any(|u| u == user) {
+            return Vec::new();
+        }
+        let now = event.timestamp;
+        if self.succeeded_recently(&event.source_ip, now) {
+            return Vec::new();
+        }
+        if self.spray.len() >= SPRAY_MAX_USERS && !self.spray.contains_key(user) {
+            return Vec::new();
+        }
+        let window = chrono::Duration::from_std(self.spray_window).unwrap_or(chrono::Duration::zero());
+        let mut st = self.spray.entry(user.to_string()).or_default();
+        while st.sources.front().is_some_and(|(t, _)| *t < now - window) {
+            st.sources.pop_front();
+        }
+        let hot = st.hot_until.is_some_and(|h| now < h);
+        if hot {
+            // Already reported campaign: ban each new source at once.
+            if st.sources.iter().any(|(_, k)| *k == key) {
+                return Vec::new();
+            }
+            if st.sources.len() >= SPRAY_MAX_SOURCES_PER_USER {
+                st.sources.pop_front();
+            }
+            st.sources.push_back((now, key));
+            st.hot_until = Some(now + window);
+            let n = st.sources.len();
+            return vec![self.spray_signal(key, user, n, now)];
+        }
+        if !st.sources.iter().any(|(_, k)| *k == key) {
+            if st.sources.len() >= SPRAY_MAX_SOURCES_PER_USER {
+                st.sources.pop_front();
+            }
+            st.sources.push_back((now, key));
+        }
+        let mut distinct: Vec<IpNet> = st.sources.iter().map(|(_, k)| *k).collect();
+        distinct.sort();
+        distinct.dedup();
+        if distinct.len() < self.spray_min_sources {
+            return Vec::new();
+        }
+        st.hot_until = Some(now + window);
+        let n = distinct.len();
+        drop(st);
+        distinct
+            .into_iter()
+            .filter(|k| !self.succeeded_recently(&k.addr(), now))
+            .map(|k| self.spray_signal(k, user, n, now))
+            .collect()
+    }
+
+    /// Every signal for one event: the per-source tiers first, then the
+    /// spray tier (which may name other sources).
+    pub fn signals(&self, event: &NormalizedEvent) -> Vec<DetectionSignal> {
+        match event.event_type {
+            EventType::AuthSuccess => {
+                self.note_success(event);
+                return Vec::new();
+            }
+            EventType::AuthFailure => {}
+            _ => return Vec::new(),
+        }
+        let key: IpNet = source_key(event.source_ip, self.ipv6_prefix);
+        let mut out: Vec<DetectionSignal> = self.process_single(event).into_iter().collect();
+        for sig in self.process_spray(event, key) {
+            if !out.iter().any(|o| o.source_ip == sig.source_ip) {
+                out.push(sig);
+            }
+        }
+        out
+    }
+
     fn maybe_sweep(&self, now: DateTime<Utc>) {
         if self.events.fetch_add(1, Ordering::Relaxed) % SWEEP_EVERY != SWEEP_EVERY - 1 {
             return;
@@ -187,6 +372,13 @@ impl SshBruteforceDetector {
         let dedup = now.timestamp() - PREAUTH_DEDUP_SECS;
         self.preauth_seen
             .retain(|_, d| d.back().is_some_and(|(t, _)| *t >= dedup));
+        let spray_cut = cutoff(self.spray_window);
+        self.spray.retain(|_, st| {
+            st.sources.back().is_some_and(|(t, _)| *t >= spray_cut)
+                || st.hot_until.is_some_and(|h| h > now)
+        });
+        let ts = now.timestamp();
+        self.recent_success.retain(|_, t| ts - *t < SUCCESS_MEMORY_SECS);
     }
 
     /// True if this close message belongs to a connection already counted
@@ -279,6 +471,17 @@ impl Detector for SshBruteforceDetector {
     }
 
     fn process(&self, event: &NormalizedEvent) -> Option<DetectionSignal> {
+        self.signals(event).into_iter().next()
+    }
+
+    fn process_multi(&self, event: &NormalizedEvent) -> Vec<DetectionSignal> {
+        self.signals(event)
+    }
+}
+
+impl SshBruteforceDetector {
+    /// The per-source tiers (short, user enumeration, long, pre-auth).
+    fn process_single(&self, event: &NormalizedEvent) -> Option<DetectionSignal> {
         if event.event_type != EventType::AuthFailure {
             return None;
         }
@@ -723,13 +926,15 @@ mod tests {
 
     #[test]
     fn ipv6_prefix_128_is_per_address_and_v4_unchanged() {
-        let det = SshBruteforceDetector::new().with_ipv6_prefix(128);
+        // Per-source tiers only (five sources on one user would be a spray).
+        let no_spray = |d: SshBruteforceDetector| d.with_spray(0, Duration::from_secs(60), Duration::from_secs(60), vec![]);
+        let det = no_spray(SshBruteforceDetector::new().with_ipv6_prefix(128));
         let now = Utc::now();
         for i in 1..=5 {
             let ip = format!("2001:db8:8000:2::{i:x}");
             assert!(det.process(&make_auth_failure(&ip, now, false)).is_none());
         }
-        let det = SshBruteforceDetector::new();
+        let det = no_spray(SshBruteforceDetector::new());
         let mut last = None;
         for i in 1..=5 {
             // Five different IPv4 hosts in one /24: still per host.
@@ -1066,5 +1271,73 @@ mod tests {
             last.expect("10 per /64").source_ip.to_string(),
             "2001:db8:9:1::/64"
         );
+    }
+
+    // --- User-spray tier ---
+
+    fn fail_as(ip: &str, user: &str, ts: DateTime<Utc>) -> NormalizedEvent {
+        let mut e = make_auth_failure(ip, ts, true);
+        e.metadata.insert("user".to_string(), user.to_string());
+        e
+    }
+
+    #[test]
+    fn spray_bans_every_source_of_a_sprayed_user() {
+        let det = SshBruteforceDetector::new();
+        let t0 = Utc::now();
+        for i in 1..=4 {
+            let ip = format!("100.64.{i}.9");
+            assert!(det.signals(&fail_as(&ip, "sitename", t0)).is_empty(), "{ip}");
+        }
+        let sigs = det.signals(&fail_as("100.64.5.9", "sitename", t0));
+        assert_eq!(sigs.len(), 5, "{sigs:?}");
+        assert!(sigs.iter().all(|s| s.reason.contains("user spray")));
+        assert!(sigs.iter().all(|s| s.suggested_action == Action::Ban(Duration::from_secs(DEFAULT_SPRAY_BAN_SECS))));
+        // Campaign is hot: the next source is banned on its first try.
+        let later = t0 + chrono::Duration::seconds(600);
+        let s = det.signals(&fail_as("100.64.6.9", "sitename", later));
+        assert_eq!(s.len(), 1);
+        assert_eq!(s[0].source_ip.to_string(), "100.64.6.9/32");
+        // A different user is unaffected.
+        assert!(det.signals(&fail_as("100.64.7.9", "operator", later)).is_empty());
+    }
+
+    #[test]
+    fn spray_spares_sources_with_a_recent_successful_login() {
+        let det = SshBruteforceDetector::new();
+        let t0 = Utc::now();
+        let mut ok = fail_as("100.64.1.1", "admin", t0);
+        ok.event_type = EventType::AuthSuccess;
+        assert!(det.signals(&ok).is_empty());
+        for i in 1..=5 {
+            det.signals(&fail_as(&format!("100.64.1.{i}"), "dp", t0));
+        }
+        let sigs = det.signals(&fail_as("100.64.1.6", "dp", t0));
+        assert!(!sigs.is_empty());
+        let all: Vec<String> = (1..=6)
+            .flat_map(|i| det.signals(&fail_as(&format!("100.64.1.{i}"), "dp", t0)))
+            .chain(sigs)
+            .map(|s| s.source_ip.to_string())
+            .collect();
+        assert!(!all.contains(&"100.64.1.1/32".to_string()), "{all:?}");
+    }
+
+    #[test]
+    fn spray_ignores_exempt_users_and_old_failures() {
+        let det = SshBruteforceDetector::new().with_spray(
+            3,
+            Duration::from_secs(3600),
+            Duration::from_secs(60),
+            vec!["git".into()],
+        );
+        let t0 = Utc::now();
+        for i in 1..=5 {
+            assert!(det.signals(&fail_as(&format!("100.64.2.{i}"), "git", t0)).is_empty());
+        }
+        // Two sources two hours ago + one now: below 3 within the window.
+        let old = t0 - chrono::Duration::seconds(7200);
+        det.signals(&fail_as("100.64.3.1", "oracle", old));
+        det.signals(&fail_as("100.64.3.2", "oracle", old));
+        assert!(det.signals(&fail_as("100.64.3.3", "oracle", t0)).is_empty());
     }
 }

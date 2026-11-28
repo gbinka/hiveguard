@@ -53,3 +53,24 @@ plugins:
   `sshd_pid`/`src_port` within 2 minutes). `Received disconnect` lines and
   closes of invalid users (already counted by `Invalid user`) are not parsed.
   `preauth_threshold: 0` disables the tier.
+
+## User-spray tier (2026-11-28)
+
+`spray_min_sources` (default 5), `spray_window_secs` (3600),
+`spray_ban_duration_secs` (86400), `spray_exempt_users` ([]).
+
+A distributed spray keeps every address at 1–6 attempts, below all per-source
+tiers (seen on the production hosts in November 2026: the hosted sites' names
+tried as user names from ~25 addresses, a root spray from hundreds). This tier
+is keyed by the **user name**: when one name (root and pre-auth closes
+included) fails from `spray_min_sources` distinct sources (IPv4 address,
+IPv6 `ipv6_prefix`) within the window, all of them are banned at once
+(`process_multi`), and while the name stays "hot" every further source trying
+it is banned on its first attempt. A source with a successful login in the
+last 24 h is never banned by this tier. List shared accounts that legitimately
+fail from many places (`git`, `sftp`, …) in `spray_exempt_users`; `0`
+disables the tier.
+
+The parser also counts `Connection reset by authenticating user … [preauth]`
+(a TCP reset instead of a clean close) for the pre-auth tier.
+

@@ -119,6 +119,9 @@ impl SshPatterns {
             } else if let Some(s) = [
                 "Connection closed by authenticating user ",
                 "Disconnected from authenticating user ",
+                // TCP reset instead of a clean close (seen in slow root
+                // sprays that abort right after the key exchange).
+                "Connection reset by authenticating user ",
             ]
             .iter()
             .find_map(|prefix| message.strip_prefix(prefix))
@@ -316,6 +319,7 @@ mod tests {
             ("Disconnected from authenticating user", "203.0.113.7"),
             ("Connection closed by authenticating user", "2001:db8::7"),
             ("Disconnected from authenticating user", "2001:db8:0:1::7"),
+            ("Connection reset by authenticating user", "203.0.113.7"),
         ] {
             let line =
                 format!("Nov 20 10:00:00 host sshd[4242]: {prefix} root {ip} port 55555 [preauth]");

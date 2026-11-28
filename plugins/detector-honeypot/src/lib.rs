@@ -16,6 +16,8 @@ struct Config {
     paths: Option<Vec<String>>,
     ban_duration_secs: Option<u64>,
     severity: Option<u8>,
+    /// IPv6 ban prefix (default 128 = per address).
+    ipv6_prefix: Option<u8>,
 }
 
 pub struct HoneypotPlugin {
@@ -62,6 +64,7 @@ impl HoneypotPlugin {
         let ban_duration = cfg.ban_duration_secs.map(Duration::from_secs);
         let severity = cfg.severity.unwrap_or(250);
         HoneypotDetector::with_config(paths, ban_duration, severity)
+            .with_ipv6_prefix(cfg.ipv6_prefix.unwrap_or(128))
     }
 }
 
@@ -74,6 +77,11 @@ impl Plugin for HoneypotPlugin {
     async fn init(&mut self, cfg: serde_json::Value) -> PluginResult<()> {
         let cfg: Config = serde_json::from_value(cfg)
             .map_err(|e| PluginError::ConfigValidation(e.to_string()))?;
+        hiveguard_core::detectors::netkey::validate_ipv6_prefix(
+            "ipv6_prefix",
+            cfg.ipv6_prefix.unwrap_or(128),
+        )
+        .map_err(PluginError::ConfigValidation)?;
         self.detector = Self::from_config(cfg);
         Ok(())
     }

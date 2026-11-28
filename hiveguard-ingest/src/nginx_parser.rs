@@ -101,7 +101,7 @@ pub fn parse_nginx_line(line: &str, pattern: &NginxPattern) -> Option<NginxEvent
     };
 
     let body_bytes_sent: u64 = caps[6].parse().unwrap_or(0);
-    let user_agent = caps[7].to_string();
+    let user_agent = caps[8].to_string();
     let remote_user = caps[2].to_string();
     let vhost = hiveguard_plugin_utils::nginx::trailing_vhost(&line[caps.get(0)?.end()..]);
 

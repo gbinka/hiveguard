@@ -37,6 +37,8 @@ pub struct NginxEvent {
     pub user_agent: String,
     /// `$remote_user` as logged (`-` = no credentials).
     pub remote_user: String,
+    /// `$http_referer` (`None` for `-`).
+    pub referer: Option<String>,
     pub vhost: Option<String>,
     pub raw_line: String,
 }
@@ -67,8 +69,9 @@ pub fn parse_nginx_line(line: &str, pattern: &NginxPattern) -> Option<NginxEvent
         method,
         path,
         status_code: caps[5].parse().ok()?,
-        user_agent: caps[7].to_string(),
+        user_agent: caps[8].to_string(),
         remote_user: caps[2].to_string(),
+        referer: hiveguard_plugin_utils::nginx::referer_field(&caps[7]),
         vhost: hiveguard_plugin_utils::nginx::trailing_vhost(&line[caps.get(0)?.end()..]),
         raw_line: line.to_string(),
     })
@@ -86,6 +89,9 @@ pub fn nginx_event_to_normalized(event: NginxEvent) -> NormalizedEvent {
     metadata.insert("user_agent".to_string(), event.user_agent);
     metadata.insert("status_code".to_string(), event.status_code.to_string());
     metadata.insert("remote_user".to_string(), event.remote_user);
+    if let Some(referer) = event.referer {
+        metadata.insert("referer".to_string(), referer);
+    }
     if let Some(vhost) = event.vhost {
         metadata.insert("vhost".to_string(), vhost);
     }

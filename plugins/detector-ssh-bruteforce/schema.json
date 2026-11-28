@@ -15,6 +15,10 @@
     "long_ban_duration_secs": { "type": "integer", "minimum": 1, "maximum": 31536000, "description": "Ban duration for the slow tier. Default 172800 (48 h)." },
     "preauth_threshold": { "type": "integer", "minimum": 0, "maximum": 100000, "description": "Pre-auth tier: connections closed while authenticating an existing user ('Connection closed by / Disconnected from authenticating user ... [preauth]', the only trace of a password spray on key-only hosts) within preauth_window_secs that ban a source. Counted once per connection and never toward the failed-login tiers. 0 disables the tier. Default 10." },
     "preauth_window_secs": { "type": "integer", "minimum": 60, "maximum": 604800, "description": "Window for preauth_threshold. Default 3600 (1 h)." },
-    "preauth_ban_duration_secs": { "type": "integer", "minimum": 1, "maximum": 31536000, "description": "Ban duration for the pre-auth tier. Default 86400 (24 h)." }
+    "preauth_ban_duration_secs": { "type": "integer", "minimum": 1, "maximum": 31536000, "description": "Ban duration for the pre-auth tier. Default 86400 (24 h)." },
+    "spray_min_sources": { "type": "integer", "minimum": 0, "maximum": 10000, "description": "User-spray tier: one user name (root included, pre-auth closes included) failing from this many distinct sources (IPv4 address / IPv6 ipv6_prefix) within spray_window_secs bans all of them, and every further source trying that user while the campaign is active is banned on its first attempt. Sources with a successful login in the last 24 h are never banned by this tier. 0 disables it. Default 5." },
+    "spray_window_secs": { "type": "integer", "minimum": 60, "maximum": 604800, "description": "Window of the spray tier (and how long a sprayed user stays 'hot' after its last failure). Default 3600." },
+    "spray_ban_duration_secs": { "type": "integer", "minimum": 1, "maximum": 31536000, "description": "Ban duration for the spray tier. Default 86400 (24 h)." },
+    "spray_exempt_users": { "type": "array", "items": { "type": "string", "minLength": 1, "maxLength": 64 }, "description": "User names the spray tier ignores: shared accounts that legitimately fail from many places (git, sftp, a mail account on a submission port...). Default []." }
   }
 }

@@ -3,7 +3,8 @@
 /// Regex of the nginx `combined` format (optionally followed by more
 /// fields, e.g. a trailing `"$host"`). Groups: 1 `$remote_addr`,
 /// 2 `$remote_user`, 3 `$time_local`, 4 `$request`, 5 `$status`,
-/// 6 `$body_bytes_sent`, 7 `$http_user_agent`.
+/// 6 `$body_bytes_sent`, 7 `$http_referer`, 8 `$http_user_agent`
+/// (see [`referer_field`] for turning group 7 into an `Option`).
 ///
 /// `$remote_user` is whatever the client put into a Basic `Authorization`
 /// header: nginx escapes `"`, `\` and control bytes (`\x22`…) but not
@@ -13,7 +14,12 @@
 /// quoted request. A stricter `\S+` made every line with a spaced username
 /// (`"a b:pw"`) unparseable, i.e. invisible to all HTTP detectors.
 pub const COMBINED_PATTERN: &str =
-    r#"^([0-9a-fA-F.:]+) - (.*?) \[([^\[\]]+)\] "([^"]*)" (\d{3}) (\d+) "[^"]*" "([^"]*)""#;
+    r#"^([0-9a-fA-F.:]+) - (.*?) \[([^\[\]]+)\] "([^"]*)" (\d{3}) (\d+) "([^"]*)" "([^"]*)""#;
+
+/// The logged `$http_referer` as an `Option` (`-` and empty = none).
+pub fn referer_field(raw: &str) -> Option<String> {
+    (!raw.is_empty() && raw != "-").then(|| raw.to_string())
+}
 
 /// Extract the virtual host from the text that follows the `combined` part
 /// of an nginx access-log line.
@@ -83,7 +89,7 @@ mod tests {
             c[2].to_string(),
             c[3].to_string(),
             c[4].to_string(),
-            c[7].to_string(),
+            c[8].to_string(),
         ))
     }
 

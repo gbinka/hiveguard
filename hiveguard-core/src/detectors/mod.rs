@@ -17,6 +17,7 @@ pub mod webshell_probe;
 pub mod ua_ignore;
 pub mod distributed_crawl;
 pub mod attack_state;
+pub mod payload_wave;
 pub mod netkey;
 pub mod rate_tier;
 pub mod subnet_tier;

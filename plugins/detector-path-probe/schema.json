@@ -6,18 +6,190 @@
     "paths": {
       "description": "Prefixes (case-sensitive) of the raw request target or of the normalised path. A list here REPLACES the defaults /wp-login.php /xmlrpc.php /.env /phpmyadmin /wp-admin (use extra_paths to extend).",
       "type": "array",
-      "items": { "type": "string", "minLength": 1 },
+      "items": {
+        "type": "string",
+        "minLength": 1
+      },
       "minItems": 1
     },
-    "ban_duration_secs": { "type": "integer", "minimum": 1, "maximum": 31536000, "description": "Ban for a paths / segment_paths / exact_paths / traversal match. Default 259200 (72 h)." },
-    "query_ban_duration_secs": { "type": "integer", "minimum": 1, "maximum": 31536000, "description": "Ban for a query_patterns match (SQLi / XSS / LFI tokens, also when found in the path). Default 21600 (6 h), capped at ban_duration_secs when that is shorter. Still a single-hit ban; repeat offenders are lengthened by scoring.default's recidive policy. Set 259200 for the pre-2026-10-22 behaviour." },
-    "segment_paths": { "type": "array", "items": { "type": "string", "minLength": 2 }, "description": "Patterns matched case-insensitively anywhere in the normalised path (query excluded; slashes merged, dot segments resolved, after one and two percent-decodes) on a segment boundary: must start a segment and be followed by end, '/', '.', '-', '_' or '~'. Default: /.git /.svn /.hg /.env /.aws /.ssh /.DS_Store /.htpasswd /vendor/phpunit /.claude /.docker /.npmrc /.netrc /.pypirc /.gitconfig /@fs/. A list here REPLACES the defaults (use extra_segment_paths to extend). [] = off." },
-    "query_patterns": { "type": "array", "items": { "type": "string", "minLength": 3 }, "description": "Case-insensitive substrings looked for in the query string and in the path: raw, after one and two percent-decodes, and SQL-folded ('+' = space, /**/ comments and whitespace runs = one space). Default: LFI/RCE primitives (pearcmd, /etc/passwd, ..%2f, php://filter, jndi: ...), multi-word SQL injection tokens (union all select, union select null, extractvalue(, updatexml(, sleep(, information_schema, concat(0x ...) and <script. A list here REPLACES the defaults (use extra_query_patterns to extend). [] = off." },
-    "exact_paths": { "type": "array", "items": { "type": "string", "minLength": 1 }, "description": "Exact paths (query and trailing '/' ignored, case-insensitive). Default: /mcp /api/mcp /v1/models (MCP / LLM API reconnaissance). Override with [] on hosts that serve these endpoints." },
-    "ipv6_prefix": { "type": "integer", "minimum": 0, "maximum": 128, "description": "IPv6 ban prefix. 0 or 128 = per address (default); otherwise 48..128 (e.g. 64)." },
-    "extra_paths": { "type": "array", "items": { "type": "string", "minLength": 1 }, "description": "Appended to paths (or to the default list when paths is unset). Default []." },
-    "extra_segment_paths": { "type": "array", "items": { "type": "string", "minLength": 2 }, "description": "Appended to segment_paths (or to the default list). Default []." },
-    "extra_query_patterns": { "type": "array", "items": { "type": "string", "minLength": 3 }, "description": "Appended to query_patterns (or to the default list). Default []." },
-    "detect_traversal": { "type": "boolean", "description": "Signal a path whose '..' segments climb above the root after one or two percent-decodes (/cgi-bin/.%2e/.%2e/bin/sh, /../.claude/...). Default true." }
+    "ban_duration_secs": {
+      "type": "integer",
+      "minimum": 1,
+      "maximum": 31536000,
+      "description": "Ban for a paths / segment_paths / exact_paths / traversal match. Default 259200 (72 h)."
+    },
+    "query_ban_duration_secs": {
+      "type": "integer",
+      "minimum": 1,
+      "maximum": 31536000,
+      "description": "Ban for a query_patterns match (SQLi / XSS / LFI tokens, also when found in the path). Default 21600 (6 h), capped at ban_duration_secs when that is shorter. Still a single-hit ban; repeat offenders are lengthened by scoring.default's recidive policy. Set 259200 for the pre-2026-10-22 behaviour."
+    },
+    "segment_paths": {
+      "type": "array",
+      "items": {
+        "type": "string",
+        "minLength": 2
+      },
+      "description": "Patterns matched case-insensitively anywhere in the normalised path (query excluded; slashes merged, dot segments resolved, after one and two percent-decodes) on a segment boundary: must start a segment and be followed by end, '/', '.', '-', '_' or '~'. Default: /.git /.svn /.hg /.env /.aws /.ssh /.DS_Store /.htpasswd /vendor/phpunit /.claude /.docker /.npmrc /.netrc /.pypirc /.gitconfig /@fs/. A list here REPLACES the defaults (use extra_segment_paths to extend). [] = off."
+    },
+    "query_patterns": {
+      "type": "array",
+      "items": {
+        "type": "string",
+        "minLength": 3
+      },
+      "description": "Case-insensitive substrings looked for in the query string and in the path: raw, after one and two percent-decodes, and SQL-folded ('+' = space, /**/ comments and whitespace runs = one space). Default: LFI/RCE primitives (pearcmd, /etc/passwd, ..%2f, php://filter, jndi: ...), multi-word SQL injection tokens (union all select, union select null, extractvalue(, updatexml(, sleep(, information_schema, concat(0x ...) and <script. A list here REPLACES the defaults (use extra_query_patterns to extend). [] = off."
+    },
+    "exact_paths": {
+      "type": "array",
+      "items": {
+        "type": "string",
+        "minLength": 1
+      },
+      "description": "Exact paths (query and trailing '/' ignored, case-insensitive). Default: /mcp /api/mcp /v1/models (MCP / LLM API reconnaissance) and root-level fingerprinting / secret files (/composer.json /composer.lock /package.json /package-lock.json /yarn.lock /server-status /server-info /phpinfo.php /info.php /actuator/env /actuator/heapdump /sftp-config.json /.vscode/sftp.json /docker-compose.yml /docker-compose.yaml /terraform.tfstate /wp-config.php.bak /wp-config.php~ /wp-config.bak /solr/admin/info/system /_cat/indices). A list here REPLACES the defaults (use extra_exact_paths to extend); [] = off."
+    },
+    "extra_exact_paths": {
+      "type": "array",
+      "items": {
+        "type": "string",
+        "minLength": 1
+      },
+      "description": "Appended to exact_paths (or to the default list). Default []."
+    },
+    "upload_script_dirs": {
+      "type": "array",
+      "items": {
+        "type": "string",
+        "minLength": 2
+      },
+      "description": "Directories (matched case-insensitively anywhere in the normalised path) in which a request for a server-side script (.php .phtml .phar .jsp .asp ...) is a single-hit probe: webshell lookup or use. Default: /wp-content/uploads/ /sites/default/files/ /pub/media/ /media/custom_options/. [] = off."
+    },
+    "ipv6_prefix": {
+      "type": "integer",
+      "minimum": 0,
+      "maximum": 128,
+      "description": "IPv6 ban prefix. 0 or 128 = per address (default); otherwise 48..128 (e.g. 64)."
+    },
+    "extra_paths": {
+      "type": "array",
+      "items": {
+        "type": "string",
+        "minLength": 1
+      },
+      "description": "Appended to paths (or to the default list when paths is unset). Default []."
+    },
+    "extra_segment_paths": {
+      "type": "array",
+      "items": {
+        "type": "string",
+        "minLength": 2
+      },
+      "description": "Appended to segment_paths (or to the default list). Default []."
+    },
+    "extra_query_patterns": {
+      "type": "array",
+      "items": {
+        "type": "string",
+        "minLength": 3
+      },
+      "description": "Appended to query_patterns (or to the default list). Default []."
+    },
+    "detect_traversal": {
+      "type": "boolean",
+      "description": "Signal a path whose '..' segments climb above the root after one or two percent-decodes (/cgi-bin/.%2e/.%2e/bin/sh, /../.claude/...). Default true."
+    },
+    "inspect_base64": {
+      "type": "boolean",
+      "description": "Decode base64 / base64url tokens (>= 16 chars, mostly printable when decoded) of the query and the path and match query_patterns and the query traversal check on the decoded text: catches ?a=Li4vLi4vZXRjL3Bhc3N3ZA== (../../etc/passwd) and data:text/plain;base64,PD9waHA... The presence of base64 alone never counts (analytics _gl links, Magento uenc, JWTs carry it). Default true."
+    },
+    "inspect_referer": {
+      "type": "boolean",
+      "description": "Match query_patterns in a Referer header that is not a browser URL (does not start with http://, https:// or android-app://), e.g. Referer: ${jndi:ldap://...}. Browser referers are never inspected, so a third-party page cannot get its visitors banned. Needs a parser that fills the referer metadata (source.file / source.syslog nginx). Default true."
+    },
+    "soft_paths": {
+      "type": "array",
+      "items": {
+        "type": "string",
+        "minLength": 1
+      },
+      "description": "Soft reconnaissance exact paths (query and trailing '/' ignored, case-insensitive): each DISTINCT soft path or soft query pattern a source hits within soft_window_secs is a weak signal (40 x 0.9 = 36 points), so three of them reach scoring.default's threshold 100 and ban for soft_ban_duration_secs. Default: CMS version files (/readme.html /license.txt /changelog.txt /core/CHANGELOG.txt /magento_version ...), /wp-json/wp/v2/users, API descriptions (/swagger.json /openapi.json /api-docs /actuator ...), /.htaccess /web.config. A list here REPLACES the defaults (use extra_soft_paths); [] = off."
+    },
+    "extra_soft_paths": {
+      "type": "array",
+      "items": {
+        "type": "string",
+        "minLength": 1
+      },
+      "description": "Appended to soft_paths (or to the default list). Default []."
+    },
+    "soft_query_patterns": {
+      "type": "array",
+      "items": {
+        "type": "string",
+        "minLength": 3
+      },
+      "description": "Soft query substrings, matched case-insensitively on '&' + the decoded query, so '&author=' anchors a parameter name. Default: rest_route=/wp/v2/users, &author=, &xdebug_session_start=, &phpinfo=. A list here REPLACES the defaults (use extra_soft_query_patterns); [] = off."
+    },
+    "extra_soft_query_patterns": {
+      "type": "array",
+      "items": {
+        "type": "string",
+        "minLength": 3
+      },
+      "description": "Appended to soft_query_patterns (or to the default list). Default []."
+    },
+    "soft_window_secs": {
+      "type": "integer",
+      "minimum": 60,
+      "maximum": 86400,
+      "description": "How long a source's distinct soft hits are remembered; keep it <= scoring.default accumulation_window_secs or the signals expire before they add up. Default 1800."
+    },
+    "soft_ban_duration_secs": {
+      "type": "integer",
+      "minimum": 60,
+      "maximum": 31536000,
+      "description": "Ban asked for by soft signals once they reach the threshold. Default 86400 (24 h)."
+    },
+    "payload_wave": {
+      "type": "object",
+      "additionalProperties": false,
+      "description": "Under-attack state for exploit-payload waves (absent = off): when query/base64/referer payloads or path traversals arrive from at least min_sources distinct networks (/v4_prefix, /v6_prefix) within window_secs, a flag file is written (for nginx: challenge or refuse query strings while it exists), the gauge hiveguard_under_attack{detector=\"payload_wave\"} goes to 1 and a WARN is logged; it is removed after cooldown_secs without the condition. Senders are still banned individually; the state itself bans nobody.",
+      "properties": {
+        "min_sources": {
+          "type": "integer",
+          "minimum": 1,
+          "maximum": 100000,
+          "description": "Distinct networks. Default 5."
+        },
+        "window_secs": {
+          "type": "integer",
+          "minimum": 10,
+          "maximum": 86400,
+          "description": "Default 600."
+        },
+        "cooldown_secs": {
+          "type": "integer",
+          "minimum": 0,
+          "maximum": 86400,
+          "description": "Default 1800."
+        },
+        "v4_prefix": {
+          "type": "integer",
+          "minimum": 8,
+          "maximum": 32,
+          "description": "Default 24."
+        },
+        "v6_prefix": {
+          "type": "integer",
+          "minimum": 0,
+          "maximum": 128,
+          "description": "Default 48."
+        },
+        "flag_file": {
+          "type": "string",
+          "description": "Absolute path; \"\" = no file. Default /run/hiveguard/under_attack_payload."
+        }
+      }
+    }
   }
 }

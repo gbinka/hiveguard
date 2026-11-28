@@ -72,6 +72,11 @@ an extra quoted field such as `"$host"` (e.g. `log_format` `... "$http_user_agen
 `vhost` (lower-cased; `-`/empty ignored). `detector.campaign` and
 `detector.webshell_probe` use `vhost` (per-vhost keys, `ignore_vhosts`).
 
+`referer` is `$http_referer` as logged (key absent for `-` or empty).
+`detector.path_probe` checks a non-URL Referer for payloads and
+`detector.distributed_crawl` uses it for `require_no_referer`. Like the user
+agent it is chosen by the client.
+
 `remote_user` is nginx's `$remote_user` as logged — the Basic-Auth user name
 the client sent, `-` when the request carried no credentials.
 `detector.http_auth_failure` uses it for its distinct-username tiers and to
