@@ -344,6 +344,38 @@ Administrative unban persists a **local** cutoff against older remote records.
 Cluster-wide signed revocations and durable forwarding of original signatures
 remain future protocol work; apply cluster-wide unbans on every relevant node.
 
+### Audit fixes (2026-11-20): spoofable port-scan evidence
+
+`detector.port_scan` counts `[UFW BLOCK]` lines from `source.firewall`; a bare
+SYN or UDP datagram is enough for such a line, so the source address can be
+forged. Bans that rest only on this evidence are now **unverified**: capped at
+1 h, never escalated to a subnet or a repeat-offence ban, and kept on the node
+that issued them (`scoring.default` `unverified_source_detectors` /
+`unverified_source_max_ban_secs`, see its README; `port_scan` and
+`port_scan_slow` left the default `escalation_detectors`).
+
+- `trust.local_only_detectors` (default `[port_scan, port_scan_slow]`): bans
+  whose source is one of these detectors are never announced, never served in
+  anti-entropy diffs and refused when a peer sends one. `[]` restores
+  replication.
+- `node.protect_infrastructure` (default `true`): the addresses of `node.seeds`
+  (host names resolved once at startup), of connected peers pinned by
+  fingerprint or listed in `founder_nodes`, and the resolvers of
+  `/etc/resolv.conf` and `/run/systemd/resolve/resolv.conf` are never banned,
+  by any detector, remote peer or `hiveguard ban`. Existing bans covering them
+  are revoked. The protection is runtime-only: it is not written to the WAL or
+  snapshot, not listed by `whitelist list`, and is logged at startup
+  (`infrastructure protection: never banning these addresses`). Unpinned
+  `auto-accept` peers are not protected. Other integrations (payment gateways,
+  monitoring) still belong in `whitelist:`.
+
+Both keys are new in the core config, which ignores unknown keys, so older
+binaries simply ignore them; the two `scoring.default` keys are rejected by
+older builds (deploy the binary first). The nftables `input` drop rule still
+drops replies of connections the server opened to a banned address; accepting
+`ct direction reply` traffic needs a matching change in `scripts/upgrade`
+(its table inspection refuses any non-drop rule in the managed chain).
+
 New snapshots use format V4 and read V1–V3. Back up the data directory before
 upgrading; older binaries cannot read V4 or the new revocation WAL entry.
 For syslog, remote collectors without mTLS now require an explicit

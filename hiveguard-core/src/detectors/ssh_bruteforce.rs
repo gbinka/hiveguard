@@ -26,6 +26,15 @@ use crate::models::{Action, DetectionSignal, EventType, NormalizedEvent};
 /// `root`, or a distributed spray where each address tries every ~1.5 h. It
 /// counts every failure (normal and invalid-user) and keeps at most
 /// `long_threshold` timestamps per source (see [`RateTier`]).
+///
+/// A fourth, **pre-auth** tier counts only events with `preauth_close`
+/// metadata ("Connection closed by / Disconnected from authenticating user
+/// ... [preauth]"): on key-only hosts a password spray against an existing
+/// account leaves nothing else in the log. A legitimate client whose agent
+/// offers a wrong key produces the same line, so these events never feed the
+/// other tiers and use their own, laxer threshold (default 10 per hour).
+/// sshd often logs two or three close lines for one connection; they are
+/// counted once per connection (`sshd_pid` + `src_port` metadata).
 pub struct SshBruteforceDetector {
     /// Normal brute-force settings
     threshold: u32,
@@ -45,6 +54,11 @@ pub struct SshBruteforceDetector {
     ipv6_prefix: u8,
     /// Slow brute force: failures within a long window (threshold 0 = off).
     long: RateTier,
+    /// Pre-auth closes of an existing user (threshold 0 = off).
+    preauth: RateTier,
+    /// Recently counted pre-auth connections per source address:
+    /// (unix seconds, connection id).
+    preauth_seen: DashMap<IpAddr, VecDeque<(i64, String)>>,
     events: AtomicU64,
 }
 
@@ -54,6 +68,17 @@ pub const DEFAULT_LONG_WINDOW_SECS: u64 = 86_400;
 pub const DEFAULT_LONG_THRESHOLD: u32 = 8;
 pub const DEFAULT_LONG_BAN_SECS: u64 = 172_800;
 
+/// Pre-auth tier defaults (plugin keys `preauth_threshold`,
+/// `preauth_window_secs`, `preauth_ban_duration_secs`).
+pub const DEFAULT_PREAUTH_THRESHOLD: u32 = 10;
+pub const DEFAULT_PREAUTH_WINDOW_SECS: u64 = 3600;
+pub const DEFAULT_PREAUTH_BAN_SECS: u64 = 86_400;
+
+/// Close messages of one connection arrive within milliseconds; remember a
+/// counted connection this long, and at most this many per source address.
+const PREAUTH_DEDUP_SECS: i64 = 120;
+const PREAUTH_DEDUP_MAX: usize = 32;
+
 /// Sweep idle per-source state every this many failures.
 const SWEEP_EVERY: u64 = 4096;
 
@@ -62,6 +87,14 @@ fn default_long_tier() -> RateTier {
         DEFAULT_LONG_THRESHOLD,
         Duration::from_secs(DEFAULT_LONG_WINDOW_SECS),
         Duration::from_secs(DEFAULT_LONG_BAN_SECS),
+    )
+}
+
+fn default_preauth_tier() -> RateTier {
+    RateTier::new(
+        DEFAULT_PREAUTH_THRESHOLD,
+        Duration::from_secs(DEFAULT_PREAUTH_WINDOW_SECS),
+        Duration::from_secs(DEFAULT_PREAUTH_BAN_SECS),
     )
 }
 
@@ -78,6 +111,8 @@ impl SshBruteforceDetector {
             enum_failures: DashMap::new(),
             ipv6_prefix: DEFAULT_IPV6_PREFIX,
             long: default_long_tier(),
+            preauth: default_preauth_tier(),
+            preauth_seen: DashMap::new(),
             events: AtomicU64::new(0),
         }
     }
@@ -102,6 +137,8 @@ impl SshBruteforceDetector {
             enum_failures: DashMap::new(),
             ipv6_prefix: DEFAULT_IPV6_PREFIX,
             long: default_long_tier(),
+            preauth: default_preauth_tier(),
+            preauth_seen: DashMap::new(),
             events: AtomicU64::new(0),
         }
     }
@@ -123,6 +160,17 @@ impl SshBruteforceDetector {
         self
     }
 
+    /// Configure the pre-auth close tier; `threshold` 0 disables it.
+    pub fn with_preauth_window(
+        mut self,
+        threshold: u32,
+        window: Duration,
+        ban_duration: Duration,
+    ) -> Self {
+        self.preauth = RateTier::new(threshold, window, ban_duration);
+        self
+    }
+
     fn maybe_sweep(&self, now: DateTime<Utc>) {
         if self.events.fetch_add(1, Ordering::Relaxed) % SWEEP_EVERY != SWEEP_EVERY - 1 {
             return;
@@ -135,6 +183,70 @@ impl SshBruteforceDetector {
         self.enum_failures
             .retain(|_, d| d.back().is_some_and(|t| *t >= enum_));
         self.long.sweep(now);
+        self.preauth.sweep(now);
+        let dedup = now.timestamp() - PREAUTH_DEDUP_SECS;
+        self.preauth_seen
+            .retain(|_, d| d.back().is_some_and(|(t, _)| *t >= dedup));
+    }
+
+    /// True if this close message belongs to a connection already counted
+    /// (same address and same `sshd_pid`/`src_port`); records it otherwise.
+    /// Without either identifier every message counts.
+    fn preauth_duplicate(&self, event: &NormalizedEvent) -> bool {
+        let pid = event.metadata.get("sshd_pid");
+        let port = event.metadata.get("src_port");
+        if pid.is_none() && port.is_none() {
+            return false;
+        }
+        let conn = format!(
+            "{}/{}",
+            pid.map_or("-", String::as_str),
+            port.map_or("-", String::as_str)
+        );
+        let now = event.timestamp.timestamp();
+        let mut seen = self.preauth_seen.entry(event.source_ip).or_default();
+        while seen
+            .front()
+            .is_some_and(|(t, _)| *t < now - PREAUTH_DEDUP_SECS)
+        {
+            seen.pop_front();
+        }
+        if seen.iter().any(|(_, c)| *c == conn) {
+            return true;
+        }
+        if seen.len() >= PREAUTH_DEDUP_MAX {
+            seen.pop_front();
+        }
+        seen.push_back((now, conn));
+        false
+    }
+
+    fn process_preauth_close(
+        &self,
+        event: &NormalizedEvent,
+        key: IpNet,
+    ) -> Option<DetectionSignal> {
+        if !self.preauth.is_enabled() || self.preauth_duplicate(event) {
+            return None;
+        }
+        let ip = key.addr();
+        let now = event.timestamp;
+        let count = self.preauth.record(ip, now)?;
+        let reason = format!(
+            "SSH pre-auth spray: {count} connections from {key} closed while authenticating an existing user in {}",
+            fmt_window(self.preauth.window())
+        );
+        let evidence_hash = Self::compute_evidence_hash(&ip, &reason);
+        Some(DetectionSignal {
+            source_ip: key,
+            severity: 150,
+            confidence: 0.9,
+            reason,
+            evidence_hash,
+            suggested_action: Action::Ban(self.preauth.ban_duration()),
+            detector_name: self.name().to_string(),
+            timestamp: now,
+        })
     }
 
     fn compute_evidence_hash(ip: &IpAddr, reason: &str) -> [u8; 32] {
@@ -180,6 +292,15 @@ impl Detector for SshBruteforceDetector {
             .map(|v| v == "true")
             .unwrap_or(false);
         self.maybe_sweep(now);
+
+        // Weak evidence: its own tier only, never the failed-login tiers.
+        if event
+            .metadata
+            .get("preauth_close")
+            .is_some_and(|v| v == "true")
+        {
+            return self.process_preauth_close(event, key);
+        }
 
         // Long tier counts every failure; evaluated after the short tiers so
         // a fast attack is reported (and banned) by the short tier.
@@ -777,6 +898,173 @@ mod tests {
         assert_eq!(
             last.expect("8 in 24h per /64").source_ip.to_string(),
             "2001:db8:7:1::/64"
+        );
+    }
+
+    fn make_preauth_close(
+        ip: &str,
+        ts: DateTime<Utc>,
+        pid: Option<u32>,
+        port: Option<u16>,
+    ) -> NormalizedEvent {
+        let mut event = make_auth_failure(ip, ts, false);
+        event
+            .metadata
+            .insert("preauth_close".to_string(), "true".to_string());
+        if let Some(pid) = pid {
+            event
+                .metadata
+                .insert("sshd_pid".to_string(), pid.to_string());
+        }
+        if let Some(port) = port {
+            event
+                .metadata
+                .insert("src_port".to_string(), port.to_string());
+        }
+        event
+    }
+
+    /// One connection of a sprayer: "Connection closed by" and "Disconnected
+    /// from authenticating user" lines with the same pid and port.
+    fn spray_connection(
+        det: &SshBruteforceDetector,
+        ip: &str,
+        ts: DateTime<Utc>,
+        n: u32,
+    ) -> Option<DetectionSignal> {
+        let (pid, port) = (Some(1000 + n), Some(40000 + n as u16));
+        let first = det.process(&make_preauth_close(ip, ts, pid, port));
+        let second = det.process(&make_preauth_close(ip, ts, pid, port));
+        assert!(second.is_none(), "duplicate close line must not count");
+        first
+    }
+
+    #[test]
+    fn preauth_spray_bans_at_default_threshold() {
+        let det = SshBruteforceDetector::new();
+        let t0 = Utc::now();
+        for n in 0..9 {
+            let ts = t0 + chrono::Duration::seconds(n as i64 * 60);
+            assert!(
+                spray_connection(&det, "100.64.20.1", ts, n).is_none(),
+                "conn {n}"
+            );
+        }
+        let s = spray_connection(&det, "100.64.20.1", t0 + chrono::Duration::minutes(10), 9)
+            .expect("10 connections in 1h");
+        assert_eq!(s.source_ip.to_string(), "100.64.20.1/32");
+        assert_eq!(s.detector_name, "ssh_bruteforce");
+        assert_eq!(
+            s.suggested_action,
+            Action::Ban(Duration::from_secs(DEFAULT_PREAUTH_BAN_SECS))
+        );
+        assert!(s.reason.contains("pre-auth"), "{}", s.reason);
+    }
+
+    #[test]
+    fn preauth_closes_never_feed_failed_login_tiers() {
+        // Normal threshold 2 and long threshold 2 would fire on the second
+        // failed password; pre-auth closes must not count toward either.
+        let det = SshBruteforceDetector::with_config(
+            2,
+            Duration::from_secs(300),
+            Duration::from_secs(86400),
+            2,
+            Duration::from_secs(120),
+            Duration::from_secs(172800),
+        )
+        .with_long_window(2, Duration::from_secs(86400), Duration::from_secs(172800));
+        let t0 = Utc::now();
+        for n in 0..9 {
+            assert!(spray_connection(&det, "100.64.20.2", t0, n).is_none());
+        }
+        // Failed-password path is unchanged: still needs 2 real failures.
+        assert!(det
+            .process(&make_auth_failure("100.64.20.2", t0, false))
+            .is_none());
+        let s = det
+            .process(&make_auth_failure("100.64.20.2", t0, false))
+            .expect("2 failed passwords");
+        assert!(s.reason.starts_with("SSH brute-force"), "{}", s.reason);
+    }
+
+    #[test]
+    fn occasional_wrong_key_is_not_banned() {
+        // A real user whose agent offers a wrong key 9 times in an hour.
+        let det = SshBruteforceDetector::new();
+        let t0 = Utc::now();
+        for n in 0..9 {
+            let ts = t0 + chrono::Duration::minutes(n as i64 * 6);
+            assert!(spray_connection(&det, "100.64.20.3", ts, n).is_none());
+        }
+    }
+
+    #[test]
+    fn preauth_window_expires_old_connections() {
+        let det = SshBruteforceDetector::new();
+        let t0 = Utc::now();
+        // 10 connections spread over 3609 s: never 10 inside 3600 s.
+        for n in 0..10 {
+            let ts = t0 + chrono::Duration::seconds(n as i64 * 401);
+            assert!(
+                spray_connection(&det, "100.64.20.4", ts, n).is_none(),
+                "conn {n}"
+            );
+        }
+    }
+
+    #[test]
+    fn preauth_dedup_falls_back_to_port_and_counts_distinct_connections() {
+        let det = SshBruteforceDetector::new().with_preauth_window(
+            2,
+            Duration::from_secs(3600),
+            Duration::from_secs(600),
+        );
+        let t0 = Utc::now();
+        let close = |ip: &str, ts, pid, port| det.process(&make_preauth_close(ip, ts, pid, port));
+        // Same port, no pid: one connection.
+        assert!(close("100.64.20.5", t0, None, Some(50000)).is_none());
+        assert!(close("100.64.20.5", t0, None, Some(50000)).is_none());
+        // Same pid but another port is another connection (pid reuse).
+        assert!(close("100.64.20.6", t0, Some(7), Some(1)).is_none());
+        let s = close("100.64.20.6", t0, Some(7), Some(2)).expect("two connections");
+        assert_eq!(s.suggested_action, Action::Ban(Duration::from_secs(600)));
+        // A second connection from the first address fires as well.
+        assert!(close("100.64.20.5", t0, None, Some(50001)).is_some());
+        // Same port re-used after the dedup horizon is a new connection.
+        let later = t0 + chrono::Duration::seconds(PREAUTH_DEDUP_SECS + 1);
+        assert!(close("100.64.20.7", t0, None, Some(9)).is_none());
+        assert!(close("100.64.20.7", later, None, Some(9)).is_some());
+        // Without any connection id every message counts.
+        assert!(close("100.64.20.8", t0, None, None).is_none());
+        assert!(close("100.64.20.8", t0, None, None).is_some());
+    }
+
+    #[test]
+    fn preauth_tier_can_be_disabled() {
+        let det = SshBruteforceDetector::new().with_preauth_window(
+            0,
+            Duration::from_secs(3600),
+            Duration::from_secs(600),
+        );
+        let t0 = Utc::now();
+        for n in 0..50 {
+            assert!(spray_connection(&det, "100.64.20.9", t0, n).is_none());
+        }
+    }
+
+    #[test]
+    fn preauth_tier_aggregates_ipv6_per_prefix() {
+        let det = SshBruteforceDetector::new();
+        let t0 = Utc::now();
+        let mut last = None;
+        for n in 0..10u32 {
+            let ip = format!("2001:db8:9:1::{:x}", n + 1);
+            last = spray_connection(&det, &ip, t0, n);
+        }
+        assert_eq!(
+            last.expect("10 per /64").source_ip.to_string(),
+            "2001:db8:9:1::/64"
         );
     }
 }

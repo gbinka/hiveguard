@@ -56,9 +56,14 @@ fn atomic_config_write(path: &std::path::Path, content: &str) -> PluginResult<()
     write().map_err(|e| PluginError::Runtime(format!("config not saved: {e}")))
 }
 
-/// Maximum number of recent threats kept in the ring buffer. Older entries
-/// are evicted on insert.
-const THREATS_BUFFER_CAP: usize = 500;
+/// Default number of recent threats kept in the ring buffer (overridden by
+/// `agent.threat_buffer_size`). Older entries are evicted on insert.
+const THREATS_BUFFER_DEFAULT: usize = 2000;
+
+/// `GET /api/threats` and the WebSocket `threats_snapshot` carry at most this
+/// many (newest) signals, whatever the ring-buffer capacity: the snapshot is
+/// re-sent to every UI client after each batch, so it must stay small.
+const UI_THREATS_SNAPSHOT_CAP: usize = 500;
 
 /// Broadcast channel buffer for [`UiEvent`]. Lagging subscribers drop frames.
 const EVENT_CHANNEL_CAP: usize = 256;
@@ -79,6 +84,8 @@ pub struct DaemonUiApi {
 
     /// Ring buffer of recent detection signals materialised into `ThreatInfo`.
     threats: RwLock<VecDeque<ThreatInfo>>,
+    /// Capacity of `threats` (`agent.threat_buffer_size`).
+    threats_cap: usize,
 
     /// Broadcast channel for live updates. UI plugins call `subscribe()` to
     /// receive snapshot pushes.
@@ -130,7 +137,8 @@ impl DaemonUiApi {
             state,
             enforcer,
             plugins,
-            threats: RwLock::new(VecDeque::with_capacity(THREATS_BUFFER_CAP)),
+            threats: RwLock::new(VecDeque::new()),
+            threats_cap: THREATS_BUFFER_DEFAULT,
             events,
             config_path,
             sigma_rules,
@@ -167,6 +175,23 @@ impl DaemonUiApi {
         self.agent.emit_ban_diff(&bans);
     }
 
+    /// Set the capacity of the recent-threats ring buffer
+    /// (`agent.threat_buffer_size`, clamped to 1..=`AGENT_THREAT_BUFFER_MAX`).
+    pub fn with_threat_buffer(mut self, size: usize) -> Self {
+        let max = hiveguard_core::config::AGENT_THREAT_BUFFER_MAX;
+        if size > max {
+            tracing::warn!(size, max, "agent.threat_buffer_size too large, clamped");
+        }
+        self.threats_cap = size.clamp(1, max);
+        self
+    }
+
+    /// Every buffered threat, newest first (agent endpoints).
+    async fn all_threats(&self) -> Vec<ThreatInfo> {
+        let buf = self.threats.read().await;
+        buf.iter().rev().cloned().collect()
+    }
+
     pub fn with_source_status(mut self, status: crate::plugin_supervisor::SourceStatus) -> Self {
         self.source_status = Some(status);
         self
@@ -180,7 +205,7 @@ impl DaemonUiApi {
         let info = signal_to_threat_info(signal);
         self.agent.emit_signal(&info);
         let mut buf = self.threats.write().await;
-        if buf.len() >= THREATS_BUFFER_CAP {
+        while buf.len() >= self.threats_cap {
             buf.pop_front();
         }
         buf.push_back(info);
@@ -189,8 +214,16 @@ impl DaemonUiApi {
     /// Broadcast a fresh threats snapshot to all subscribers. Called by the
     /// pipeline after a batch of signals has been processed, or every ~1s.
     pub async fn broadcast_threats(&self) {
+        if self.events.receiver_count() == 0 {
+            return;
+        }
         let buf = self.threats.read().await;
-        let snapshot: Vec<ThreatInfo> = buf.iter().rev().cloned().collect();
+        let snapshot: Vec<ThreatInfo> = buf
+            .iter()
+            .rev()
+            .take(UI_THREATS_SNAPSHOT_CAP)
+            .cloned()
+            .collect();
         drop(buf);
         let _ = self.events.send(UiEvent::ThreatsSnapshot(snapshot));
     }
@@ -260,8 +293,12 @@ impl UiApiHandle for DaemonUiApi {
 
     async fn list_threats(&self) -> Vec<ThreatInfo> {
         let buf = self.threats.read().await;
-        // Newest first.
-        buf.iter().rev().cloned().collect()
+        // Newest first; the agent endpoints read the whole buffer instead.
+        buf.iter()
+            .rev()
+            .take(UI_THREATS_SNAPSHOT_CAP)
+            .cloned()
+            .collect()
     }
 
     async fn list_plugins(&self) -> Vec<PluginInfo> {
@@ -281,7 +318,7 @@ impl UiApiHandle for DaemonUiApi {
     }
 
     async fn add_ban(&self, mut req: BanRequest) -> PluginResult<()> {
-        req.subject = req.subject.trunc();
+        req.subject = hiveguard_core::ip::canonical_net(req.subject).trunc();
         hiveguard_core::api::check_mutation_prefix(&req.subject, "ban")
             .map_err(PluginError::ConfigValidation)?;
         let now = Utc::now();
@@ -328,7 +365,7 @@ impl UiApiHandle for DaemonUiApi {
     }
 
     async fn remove_ban(&self, subject: IpNet) -> PluginResult<()> {
-        let subject = subject.trunc();
+        let subject = hiveguard_core::ip::canonical_net(subject).trunc();
         let mut state = self.state.lock().await;
         {
             state.revoke_ban(&subject).map_err(|e| {
@@ -374,7 +411,7 @@ impl UiApiHandle for DaemonUiApi {
     }
 
     async fn add_whitelist(&self, cidr: IpNet) -> PluginResult<()> {
-        let cidr = cidr.trunc();
+        let cidr = hiveguard_core::ip::canonical_net(cidr).trunc();
         hiveguard_core::api::check_mutation_prefix(&cidr, "whitelist")
             .map_err(PluginError::ConfigValidation)?;
         let mut st = self.state.lock().await;
@@ -396,6 +433,7 @@ impl UiApiHandle for DaemonUiApi {
     }
 
     async fn remove_whitelist(&self, cidr: IpNet) -> PluginResult<()> {
+        let cidr = hiveguard_core::ip::canonical_net(cidr);
         let mut st = self.state.lock().await;
         st.remove_whitelist(&cidr)
             .map_err(|e| PluginError::Runtime(format!("failed to remove {cidr} from whitelist: {e}")))?;
@@ -588,7 +626,7 @@ impl UiApiHandle for DaemonUiApi {
         let mut st = self.state.lock().await;
         for ban in bans {
             let ip_addr: IpAddr = match ban.ip.parse() {
-                Ok(addr) => addr,
+                Ok(addr) => hiveguard_core::ip::canonical_ip(addr),
                 Err(e) => {
                     info.errors.push(format!("{}: invalid IP: {e}", ban.ip));
                     info.skipped += 1;
@@ -688,7 +726,7 @@ impl UiApiHandle for DaemonUiApi {
             let records: Vec<BanRecord> = st.ban_store().get_all_bans().into_iter().cloned().collect();
             (records, st.whitelist().entries().len())
         };
-        let threats: Vec<ThreatInfo> = self.list_threats().await;
+        let threats: Vec<ThreatInfo> = self.all_threats().await;
         let metrics_text = self.render_metrics().await;
         let mut counters = metrics_text
             .as_deref()
@@ -736,7 +774,7 @@ impl UiApiHandle for DaemonUiApi {
     }
 
     async fn agent_threats(&self, params: Value) -> PluginResult<Value> {
-        let threats = self.list_threats().await;
+        let threats = self.all_threats().await;
         agent_api::filter_threats(&threats, &params, Utc::now(), self.agent_max_results)
             .map(agent_api::finalize_untrusted)
             .map_err(agent_api::to_plugin_error)
@@ -818,7 +856,7 @@ impl UiApiHandle for DaemonUiApi {
             let ban = st.ban_store().is_banned(&ip).cloned().map(ban_record_to_info);
             (ban, st.whitelist().is_whitelisted(&ip))
         };
-        let threats = self.list_threats().await;
+        let threats = self.all_threats().await;
         let mine: Vec<&ThreatInfo> = threats.iter().filter(|t| t.ip == ip_str).collect();
         let mut by_det: HashMap<String, u64> = HashMap::new();
         for t in &mine {
@@ -850,7 +888,7 @@ impl UiApiHandle for DaemonUiApi {
         engine
             .journal(params)
             .await
-            .map(agent_api::finalize_untrusted)
+            .map(agent_api::finalize_untrusted_journal)
             .map_err(agent_api::to_plugin_error)
     }
 
@@ -865,11 +903,7 @@ impl UiApiHandle for DaemonUiApi {
     }
 
     async fn agent_config_validate(&self, content: String) -> PluginResult<Value> {
-        // Validation resolves plugin schemas and secrets; run it off the
-        // async executor like the config write path does implicitly.
-        tokio::task::spawn_blocking(move || agent_api::validate_config(&content))
-            .await
-            .map_err(|e| PluginError::Runtime(format!("validation task failed: {e}")))
+        run_agent_validation(content).await
     }
 
     fn subscribe_agent(&self) -> Option<broadcast::Receiver<AgentEvent>> {
@@ -1097,8 +1131,82 @@ pub fn plugin_infos_from_loaded(
     out
 }
 
+/// Agent config validations allowed to run at once; more → `Busy` (429).
+/// Validation is CPU-bound (YAML parse + one schema check per plugin entry)
+/// and `POST /api/agent/config/validate` is open to the read-only token.
+const VALIDATE_MAX_CONCURRENT: usize = 2;
+static VALIDATE_SLOTS: tokio::sync::Semaphore = tokio::sync::Semaphore::const_new(VALIDATE_MAX_CONCURRENT);
+
+/// Body of [`DaemonUiApi::agent_config_validate`]: take a slot, then validate
+/// off the async executor. The slot moves into the blocking task, so a client
+/// that disconnects does not free it while the CPU work is still running.
+async fn run_agent_validation(content: String) -> PluginResult<Value> {
+    let slot = VALIDATE_SLOTS.try_acquire().map_err(|_| {
+        PluginError::Busy(format!(
+            "too many concurrent config validations (max {VALIDATE_MAX_CONCURRENT}); retry later"
+        ))
+    })?;
+    tokio::task::spawn_blocking(move || {
+        let _slot = slot;
+        validate_input_limits(&content).unwrap_or_else(|| agent_api::validate_config(&content))
+    })
+    .await
+    .map_err(|e| PluginError::Runtime(format!("validation task failed: {e}")))
+}
+
+/// Most `plugins:` entries `POST /api/agent/config/validate` will check.
+/// Every entry costs a schema lookup + validation; real configs have < 50.
+const VALIDATE_MAX_PLUGIN_ENTRIES: usize = 200;
+
+/// Cheap pre-check for the agent validate endpoint (security audit
+/// 2026-11-20, A-15): a document with more than
+/// [`VALIDATE_MAX_PLUGIN_ENTRIES`] `plugins:` entries is answered with
+/// `valid: false` without running the full validation. `None` = go on with
+/// [`agent_api::validate_config`]. (The size cap and the concurrency cap are
+/// enforced by the HTTP handler in `plugins/ui-rest`.)
+fn validate_input_limits(content: &str) -> Option<serde_json::Value> {
+    let doc: serde_yaml::Value = serde_yaml::from_str(content).ok()?;
+    let n = doc.get("plugins").and_then(|p| p.as_sequence()).map(|s| s.len())?;
+    (n > VALIDATE_MAX_PLUGIN_ENTRIES).then(|| {
+        serde_json::json!({
+            "valid": false,
+            "errors": [format!("too many `plugins:` entries ({n} > {VALIDATE_MAX_PLUGIN_ENTRIES}); not validated")],
+            "warnings": [],
+            "plugins": [],
+        })
+    })
+}
+
 #[cfg(test)]
 mod tests {
+    #[tokio::test]
+    async fn agent_validation_is_concurrency_limited() {
+        use super::{run_agent_validation, VALIDATE_MAX_CONCURRENT, VALIDATE_SLOTS};
+        let held: Vec<_> = (0..VALIDATE_MAX_CONCURRENT).map(|_| VALIDATE_SLOTS.try_acquire().unwrap()).collect();
+        let r = run_agent_validation("node: {}".into()).await;
+        assert!(matches!(r, Err(hiveguard_plugin_api::prelude::PluginError::Busy(_))), "{r:?}");
+        drop(held);
+        let v = run_agent_validation("not: [valid".into()).await.unwrap();
+        assert_eq!(v["valid"], false);
+        assert_eq!(VALIDATE_SLOTS.available_permits(), VALIDATE_MAX_CONCURRENT);
+    }
+
+    #[test]
+    fn validate_input_limits_caps_plugin_entries() {
+        use super::{validate_input_limits, VALIDATE_MAX_PLUGIN_ENTRIES};
+        let doc = |n: usize| format!("node: {{}}\nplugins:\n{}", "  - id: enforcer.observe\n".repeat(n));
+        assert!(validate_input_limits(&doc(VALIDATE_MAX_PLUGIN_ENTRIES)).is_none());
+        let v = validate_input_limits(&doc(VALIDATE_MAX_PLUGIN_ENTRIES + 1)).unwrap();
+        assert_eq!(v["valid"], false);
+        assert!(v["errors"][0].as_str().unwrap().contains("too many `plugins:` entries"), "{v}");
+        // Flow style counts too.
+        let flow = format!("plugins: [{}]", vec!["{id: x}"; VALIDATE_MAX_PLUGIN_ENTRIES + 1].join(","));
+        assert!(validate_input_limits(&flow).is_some());
+        // Unparseable / no plugins → left to the full validator.
+        assert!(validate_input_limits("not: [valid").is_none());
+        assert!(validate_input_limits("node: {}").is_none());
+    }
+
     use super::*;
     use hiveguard_core::models::{Action, BanSource};
 
@@ -1194,6 +1302,40 @@ mod tests {
             other => panic!("expected 400, got {other:?}"),
         }
         assert_eq!(std::fs::read_to_string(&cfg_path).unwrap(), original, "file untouched");
+    }
+
+    #[tokio::test]
+    async fn threat_buffer_capacity_is_configurable_and_ui_snapshot_stays_small() {
+        let dir = tempfile::tempdir().unwrap();
+        let api = test_api(dir.path(), None).with_threat_buffer(700);
+        for i in 0..900u32 {
+            let mut s = make_signal();
+            s.source_ip = format!("100.64.{}.{}/32", i / 256, i % 256)
+                .parse()
+                .unwrap();
+            api.record_signal(&s).await;
+        }
+        let all = api.all_threats().await;
+        assert_eq!(all.len(), 700, "capacity honoured, oldest evicted");
+        assert_eq!(all[0].ip, "100.64.3.131", "newest first");
+        assert_eq!(api.list_threats().await.len(), UI_THREATS_SNAPSHOT_CAP);
+        assert_eq!(api.list_threats().await[0].ip, all[0].ip);
+        let agent = api
+            .agent_threats(serde_json::json!({"since": "1h", "limit": 1}))
+            .await
+            .unwrap();
+        assert_eq!(agent["buffered"], 700);
+
+        let d2 = tempfile::tempdir().unwrap();
+        let api = test_api(d2.path(), None);
+        assert_eq!(api.threats_cap, THREATS_BUFFER_DEFAULT);
+        let api = api.with_threat_buffer(usize::MAX);
+        assert_eq!(
+            api.threats_cap,
+            hiveguard_core::config::AGENT_THREAT_BUFFER_MAX
+        );
+        let api = api.with_threat_buffer(0);
+        assert_eq!(api.threats_cap, 1);
     }
 
     #[test]

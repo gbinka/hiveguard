@@ -258,11 +258,16 @@ fn parse_journal_line(
         let message = obj.get("MESSAGE")?.as_str()?;
         // Existing custom patterns remain an optional message filter, never
         // an alternate source of client identity for SSH.
-        if ip_pattern.is_some_and(|re| !re.is_match(field_value)) { return None; }
+        if ip_pattern.is_some_and(|re| !re.is_match(field_value)) {
+            return None;
+        }
         static SSH: OnceLock<SshPatterns> = OnceLock::new();
-        let event = SSH.get_or_init(SshPatterns::new).parse_message(message)?;
-        metadata.insert("user".into(), event.user);
-        if event.invalid_user { metadata.insert("invalid_user".into(), "true".into()); }
+        let mut event = SSH.get_or_init(SshPatterns::new).parse_message(message)?;
+        event.pid = obj
+            .get("_PID")
+            .and_then(|v| v.as_str())
+            .and_then(|p| p.parse().ok());
+        metadata.extend(event.metadata());
         (event.source_ip, event.event_type)
     } else {
         let source_ip = match ip_pattern {
@@ -402,6 +407,30 @@ mod tests {
         assert!(parse_journal_line(&entry.to_string(), "MESSAGE", None, EventType::AuthFailure).is_none());
         entry = ssh_entry("Connection closed by invalid user 198.51.100.42 127.0.0.1 port 60540 [preauth]");
         assert!(parse_journal_line(&entry.to_string(), "MESSAGE", None, EventType::AuthFailure).is_none());
+    }
+
+    #[test]
+    fn ssh_preauth_close_carries_journal_pid() {
+        let mut entry = ssh_entry(
+            "Disconnected from authenticating user root 2001:db8::7 port 55555 [preauth]",
+        );
+        entry["_PID"] = serde_json::json!("4242");
+        let event = parse_journal_line(&entry.to_string(), "MESSAGE", None, EventType::AuthFailure)
+            .unwrap();
+        assert_eq!(event.event_type, EventType::AuthFailure);
+        assert_eq!(event.source_ip, "2001:db8::7".parse::<IpAddr>().unwrap());
+        assert_eq!(
+            event.metadata.get("preauth_close").map(String::as_str),
+            Some("true")
+        );
+        assert_eq!(
+            event.metadata.get("src_port").map(String::as_str),
+            Some("55555")
+        );
+        assert_eq!(
+            event.metadata.get("sshd_pid").map(String::as_str),
+            Some("4242")
+        );
     }
 
     #[test]

@@ -25,6 +25,10 @@
       "minimum": 0,
       "maximum": 1099511627776,
       "description": "Skip ahead to the file tail when unread backlog exceeds this (default 128 MiB, 0 = never skip)."
+    },
+    "trust_sshd_tag": {
+      "type": "boolean",
+      "description": "A log file cannot prove a line came from sshd: any local user can forge one with logger -t sshd. Unset: parse and warn at startup. true: parse, no warning. false: source disabled (use source.journald)."
     }
   }
 }

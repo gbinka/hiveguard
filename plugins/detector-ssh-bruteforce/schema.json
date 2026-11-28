@@ -12,6 +12,9 @@
     "ipv6_prefix": { "type": "integer", "minimum": 0, "maximum": 128, "description": "IPv6 sources are counted and banned per this prefix (address rotation inside a /64). 0 or 128 = per address; otherwise 48..128. Default 64. IPv4 is always per address." },
     "long_window_secs": { "type": "integer", "minimum": 60, "maximum": 604800, "description": "Slow brute-force tier: window for long_threshold. Default 86400 (24 h)." },
     "long_threshold": { "type": "integer", "minimum": 0, "maximum": 100000, "description": "Failures (normal + invalid user) within long_window_secs that ban a source; 0 disables the tier. Default 8. Memory per source is bounded by this value." },
-    "long_ban_duration_secs": { "type": "integer", "minimum": 1, "maximum": 31536000, "description": "Ban duration for the slow tier. Default 172800 (48 h)." }
+    "long_ban_duration_secs": { "type": "integer", "minimum": 1, "maximum": 31536000, "description": "Ban duration for the slow tier. Default 172800 (48 h)." },
+    "preauth_threshold": { "type": "integer", "minimum": 0, "maximum": 100000, "description": "Pre-auth tier: connections closed while authenticating an existing user ('Connection closed by / Disconnected from authenticating user ... [preauth]', the only trace of a password spray on key-only hosts) within preauth_window_secs that ban a source. Counted once per connection and never toward the failed-login tiers. 0 disables the tier. Default 10." },
+    "preauth_window_secs": { "type": "integer", "minimum": 60, "maximum": 604800, "description": "Window for preauth_threshold. Default 3600 (1 h)." },
+    "preauth_ban_duration_secs": { "type": "integer", "minimum": 1, "maximum": 31536000, "description": "Ban duration for the pre-auth tier. Default 86400 (24 h)." }
   }
 }

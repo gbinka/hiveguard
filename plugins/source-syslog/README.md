@@ -36,6 +36,22 @@ plugins:
 User routes are evaluated in order; built-in defaults still map `sshd`,
 `nginx`, and `postfix` payloads to the legacy normalizers.
 
+The app-name is chosen by the sender. With the default loopback-only ACL that
+still means every local process: a user running `logger -t sshd "Failed
+password for root from <IP> ..."` is relayed by the local rsyslog with
+app-name `sshd`, and anyone can also send a datagram to the listener directly.
+Such messages are parsed as SSH events and can get any address banned.
+**Use `source.journald` for SSH**, which verifies `_COMM` and `_UID=0`. Unless a
+route for `app_name: sshd` (without `hostname_pattern` or `facility`) exists,
+the source logs a WARN at startup. To ignore forged and real sshd messages
+alike:
+
+```yaml
+      routes:
+        - match: { app_name: sshd }
+          parser: drop        # or `parser: ssh` to keep them and silence the WARN
+```
+
 Without `ca_cert`, all transports accept loopback peers only by default.
 Remote UDP/TCP collectors must be explicitly listed in `trusted_senders` as
 CIDRs, including when upgrading an existing configuration. The ACL applies to

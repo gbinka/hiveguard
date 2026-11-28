@@ -62,6 +62,41 @@ pub struct NftablesEnforcer {
     initialized: bool,
     /// Also install the drop rules on a `prerouting` hook chain.
     prerouting_hook: bool,
+    /// Apply single ban/unban changes as one `add element` / `delete element`
+    /// instead of rewriting every set (A-12). Any failure, and every change
+    /// that interacts with an overlapping CIDR, falls back to `sync_full`.
+    incremental: bool,
+    /// Number of incremental operations that fell back to a full sync.
+    incremental_fallbacks: u64,
+    /// Log a WARN when the number of logical bans exceeds this (0 = off).
+    /// Enforcement is never refused: this is an alarm, not a cap.
+    ban_count_warn: usize,
+    /// Latched while above the threshold, so the WARN fires once per crossing.
+    ban_count_warned: bool,
+    /// Accept replies to connections this host opened before the drop rules
+    /// of the `input` chain (A-02): a spoofed-source ban cannot cut the host
+    /// off from a resolver/mirror it talks to. Default off.
+    accept_outbound_replies: bool,
+}
+
+/// Rule placed first in the `input` chain when `accept_outbound_replies` is on.
+/// Only packets in the *reply* direction of a tracked connection match, so a
+/// banned address still cannot open (or continue) a connection it initiated.
+pub const OUTBOUND_REPLY_RULE: &str = "ct state established,related ct direction reply accept";
+
+/// Default for [`NftablesEnforcer::with_ban_count_warn`].
+pub const DEFAULT_BAN_COUNT_WARN: usize = 50_000;
+
+/// How a single ban/unban is applied to the kernel.
+#[derive(Debug, Clone, PartialEq, Eq)]
+enum ChangePlan {
+    /// The effective kernel sets do not change (duplicate ban, unknown unban,
+    /// or a subject hidden by a broader banned CIDR): update the cache only.
+    CacheOnly,
+    /// One small nft transaction touching only the active set.
+    Kernel(String),
+    /// The change interacts with overlapping CIDRs: rewrite the sets.
+    Full,
 }
 
 impl NftablesEnforcer {
@@ -85,6 +120,156 @@ impl NftablesEnforcer {
             command_timeout: Duration::from_secs(10),
             initialized: false,
             prerouting_hook: false,
+            incremental: true,
+            incremental_fallbacks: 0,
+            ban_count_warn: DEFAULT_BAN_COUNT_WARN,
+            ban_count_warned: false,
+            accept_outbound_replies: false,
+        }
+    }
+
+    /// Accept replies to host-initiated connections before the `input` drop
+    /// rules (default: off). The optional `prerouting` chain runs before
+    /// conntrack (priority -300) and keeps dropping such replies.
+    pub fn with_accept_outbound_replies(mut self, enabled: bool) -> Self {
+        self.accept_outbound_replies = enabled;
+        self
+    }
+
+    pub fn accept_outbound_replies(&self) -> bool {
+        self.accept_outbound_replies
+    }
+
+    /// WARN once when the number of logical bans crosses `threshold`
+    /// (re-armed below 90% of it). `0` disables the alarm.
+    pub fn with_ban_count_warn(mut self, threshold: usize) -> Self {
+        self.ban_count_warn = threshold;
+        self
+    }
+
+    /// Update the latched alarm after the applied state changed; returns true
+    /// when a WARN was emitted.
+    fn check_ban_count(&mut self) -> bool {
+        let n = self.desired_bans.len();
+        let limit = self.ban_count_warn;
+        if limit == 0 {
+            return false;
+        }
+        if n > limit && !self.ban_count_warned {
+            self.ban_count_warned = true;
+            warn!(
+                bans = n,
+                threshold = limit,
+                "nftables: number of active bans exceeds ban_count_warn_threshold; \
+                 check for a flood of bans (botnet, IPv6 prefixes) and full-sync duration"
+            );
+            return true;
+        }
+        if self.ban_count_warned && n < limit - limit / 10 {
+            self.ban_count_warned = false;
+        }
+        false
+    }
+
+    /// Enable/disable incremental single-element updates (default: on).
+    ///
+    /// When disabled, every ban/unban rewrites all sets (pre-A-12 behaviour).
+    pub fn with_incremental_updates(mut self, enabled: bool) -> Self {
+        self.incremental = enabled;
+        self
+    }
+
+    pub fn incremental_updates(&self) -> bool {
+        self.incremental
+    }
+
+    /// Incremental operations that had to fall back to a full sync.
+    pub fn incremental_fallbacks(&self) -> u64 {
+        self.incremental_fallbacks
+    }
+
+    /// Plan adding `subject` (already truncated) to the applied state.
+    ///
+    /// Invariant: the active kernel sets hold `dedup_overlapping(desired_bans)`
+    /// (modulo external drift, which the periodic `sync_full` repairs).
+    fn plan_add(&self, subject: &IpNet) -> ChangePlan {
+        if self.desired_bans.iter().any(|d| d.contains(subject)) {
+            // Already enforced, directly or by a broader CIDR.
+            return ChangePlan::CacheOnly;
+        }
+        if self.desired_bans.iter().any(|d| subject.contains(d)) {
+            // Narrower elements are in the kernel; interval sets reject the
+            // overlap, and they must be replaced by the broader one.
+            return ChangePlan::Full;
+        }
+        ChangePlan::Kernel(format!(
+            "add element inet {} {} {{ {} }}\n",
+            self.table_name,
+            self.set_for(subject),
+            format_net(subject)
+        ))
+    }
+
+    /// Plan removing `subject` (already truncated) from the applied state.
+    fn plan_remove(&self, subject: &IpNet) -> ChangePlan {
+        if !self.desired_bans.contains(subject) {
+            return ChangePlan::CacheOnly;
+        }
+        let others = || self.desired_bans.iter().filter(|d| *d != subject);
+        if others().any(|d| d.contains(subject)) {
+            // Hidden by a broader ban: it is not an element in the kernel.
+            return ChangePlan::CacheOnly;
+        }
+        if others().any(|d| subject.contains(d)) {
+            // Narrower bans hidden by `subject` must be restored.
+            return ChangePlan::Full;
+        }
+        ChangePlan::Kernel(format!(
+            "delete element inet {} {} {{ {} }}\n",
+            self.table_name,
+            self.set_for(subject),
+            format_net(subject)
+        ))
+    }
+
+    /// Apply a planned single change; on any kernel error fall back to an
+    /// authoritative full sync of `next`. The cache only advances on success.
+    async fn apply_change(
+        &mut self,
+        op: &str,
+        subject: &IpNet,
+        plan: ChangePlan,
+        next: BTreeSet<IpNet>,
+    ) -> Result<()> {
+        let plan = if self.incremental && self.initialized {
+            plan
+        } else {
+            ChangePlan::Full
+        };
+        match plan {
+            ChangePlan::CacheOnly => {
+                self.desired_bans = next;
+                self.check_ban_count();
+                Ok(())
+            }
+            ChangePlan::Kernel(batch) => match self.execute(&["-f", "-"], Some(&batch)).await {
+                Ok(_) => {
+                    self.desired_bans = next;
+                    self.check_ban_count();
+                    Ok(())
+                }
+                Err(e) => {
+                    self.incremental_fallbacks += 1;
+                    warn!(
+                        op,
+                        %subject,
+                        error = %e,
+                        "nftables: incremental update failed; falling back to full sync"
+                    );
+                    self.sync_full(&next.into_iter().collect::<Vec<_>>()).await
+                }
+            },
+            ChangePlan::Full => self.sync_full(&next.into_iter().collect::<Vec<_>>()).await,
         }
     }
 
@@ -143,7 +328,6 @@ impl NftablesEnforcer {
     }
 
     /// Determine which set name to use based on the IP version.
-    #[cfg(test)]
     fn set_for(&self, net: &IpNet) -> &str {
         match net {
             IpNet::V4(_) => &self.set_name_v4,
@@ -240,6 +424,11 @@ impl NftablesEnforcer {
         // This chain is owned by HiveGuard. Replacing its rules in the same nft
         // transaction removes duplicates without flushing bans or opening a gap.
         batch.push_str(&format!("flush chain inet {table} input\n"));
+        if self.accept_outbound_replies {
+            batch.push_str(&format!(
+                "add rule inet {table} input {OUTBOUND_REPLY_RULE}\n"
+            ));
+        }
         self.drop_rules("input", &mut batch);
 
         // Optional prerouting chain, managed in the same atomic transaction:
@@ -363,6 +552,12 @@ impl Enforcer for NftablesEnforcer {
         };
         self.execute(&["-f", "-"], Some(&self.build_setup_batch(prerouting)))
             .await?;
+        if self.accept_outbound_replies && self.prerouting_hook {
+            warn!(
+                "nftables: accept_outbound_replies has no effect on traffic dropped by the \
+                 prerouting chain (priority -300 runs before conntrack)"
+            );
+        }
         if prerouting != PreroutingState::Absent && !self.prerouting_hook {
             info!(table = %self.table_name, "nftables: removed prerouting chain (prerouting_hook disabled)");
         }
@@ -380,16 +575,20 @@ impl Enforcer for NftablesEnforcer {
     }
 
     async fn apply_ban(&mut self, subject: &IpNet) -> Result<()> {
+        let subject = subject.trunc();
+        let plan = self.plan_add(&subject);
         let mut next = self.desired_bans.clone();
-        next.insert(subject.trunc());
-        self.sync_full(&next.into_iter().collect::<Vec<_>>()).await
+        next.insert(subject);
+        self.apply_change("ban", &subject, plan, next).await
     }
 
     async fn remove_ban(&mut self, subject: &IpNet) -> Result<()> {
+        let subject = subject.trunc();
+        let plan = self.plan_remove(&subject);
         let mut next = self.desired_bans.clone();
-        next.remove(&subject.trunc());
-        // Restores any still-active narrower bans previously hidden by subject.
-        self.sync_full(&next.into_iter().collect::<Vec<_>>()).await
+        next.remove(&subject);
+        // A full sync restores any still-active narrower bans hidden by subject.
+        self.apply_change("unban", &subject, plan, next).await
     }
 
     async fn sync_full(&mut self, banned: &[IpNet]) -> Result<()> {
@@ -398,6 +597,7 @@ impl Enforcer for NftablesEnforcer {
         self.execute(&["-f", "-"], Some(&batch)).await?;
         // Only advance the applied cache after the atomic kernel update succeeds.
         self.desired_bans = desired;
+        self.check_ban_count();
         Ok(())
     }
 
@@ -905,6 +1105,332 @@ mod tests {
             dedup_overlapping(&nets),
             vec!["11.22.33.0/24".parse::<IpNet>().unwrap()]
         );
+    }
+
+    // ── A-12: incremental single-element updates ─────────────────────────
+
+    fn net(s: &str) -> IpNet {
+        s.parse()
+            .unwrap_or_else(|_| IpNet::from(s.parse::<IpAddr>().unwrap()))
+    }
+
+    fn enforcer_with(bans: &[&str]) -> NftablesEnforcer {
+        let mut e = NftablesEnforcer::with_defaults();
+        e.desired_bans = bans.iter().map(|b| net(b).trunc()).collect();
+        e
+    }
+
+    #[test]
+    fn plan_add_single_host_is_one_element_on_the_active_set() {
+        let e = enforcer_with(&["100.64.1.1"]);
+        assert_eq!(
+            e.plan_add(&net("100.64.2.2/32")),
+            ChangePlan::Kernel(
+                "add element inet hiveguard hiveguard_blocklist { 100.64.2.2 }\n".into()
+            )
+        );
+        assert_eq!(
+            e.plan_add(&net("2001:db8::/64")),
+            ChangePlan::Kernel(
+                "add element inet hiveguard hiveguard_blocklist_v6 { 2001:db8::/64 }\n".into()
+            )
+        );
+    }
+
+    #[test]
+    fn plan_add_duplicate_or_covered_touches_only_the_cache() {
+        let e = enforcer_with(&["100.64.1.1", "100.64.9.0/24"]);
+        assert_eq!(e.plan_add(&net("100.64.1.1/32")), ChangePlan::CacheOnly);
+        assert_eq!(e.plan_add(&net("100.64.9.7/32")), ChangePlan::CacheOnly);
+        assert_eq!(e.plan_add(&net("100.64.9.128/25")), ChangePlan::CacheOnly);
+    }
+
+    #[test]
+    fn plan_add_broader_than_existing_falls_back_to_full_sync() {
+        let e = enforcer_with(&["100.64.1.1"]);
+        assert_eq!(e.plan_add(&net("100.64.1.0/24")), ChangePlan::Full);
+        // A v4 ban never interacts with v6 entries and vice versa.
+        let e = enforcer_with(&["2001:db8::1"]);
+        assert!(matches!(
+            e.plan_add(&net("100.64.0.0/16")),
+            ChangePlan::Kernel(_)
+        ));
+    }
+
+    #[test]
+    fn plan_remove_cases() {
+        let e = enforcer_with(&["100.64.1.1", "100.64.9.0/24", "100.64.9.7"]);
+        // Unknown subject: nothing to do.
+        assert_eq!(e.plan_remove(&net("100.64.3.3/32")), ChangePlan::CacheOnly);
+        // Hidden by a broader ban: not an element in the kernel.
+        assert_eq!(e.plan_remove(&net("100.64.9.7/32")), ChangePlan::CacheOnly);
+        // Broader ban hiding a narrower one: must restore it via full sync.
+        assert_eq!(e.plan_remove(&net("100.64.9.0/24")), ChangePlan::Full);
+        assert_eq!(
+            e.plan_remove(&net("100.64.1.1/32")),
+            ChangePlan::Kernel(
+                "delete element inet hiveguard hiveguard_blocklist { 100.64.1.1 }\n".into()
+            )
+        );
+    }
+
+    /// Fake `nft`: logs every stdin batch; full-sync batches (they contain
+    /// `flush set`) succeed, single-element batches exit 1 if `fail_single`.
+    fn fake_nft(fail_single: bool) -> (std::path::PathBuf, std::path::PathBuf) {
+        use std::os::unix::fs::PermissionsExt;
+        static N: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
+        let dir = std::env::temp_dir().join(format!(
+            "hg-fake-nft-{}-{}",
+            std::process::id(),
+            N.fetch_add(1, std::sync::atomic::Ordering::Relaxed)
+        ));
+        std::fs::create_dir_all(&dir).unwrap();
+        let log = dir.join("log");
+        let bin = dir.join("nft");
+        let code = if fail_single { 1 } else { 0 };
+        std::fs::write(
+            &bin,
+            format!(
+                "#!/bin/sh\n[ \"$1\" = --probe ] && exit 0\nin=$(cat)\nprintf '%s\\n---\\n' \"$in\" >> '{}'\ncase \"$in\" in *'flush set'*) exit 0;; esac\nexit {code}\n",
+                log.display()
+            ),
+        )
+        .unwrap();
+        std::fs::set_permissions(&bin, std::fs::Permissions::from_mode(0o755)).unwrap();
+        // Another test thread forking while this file was open for writing
+        // briefly makes exec fail with ETXTBSY; wait until it is executable.
+        for _ in 0..200 {
+            match std::process::Command::new(&bin).arg("--probe").status() {
+                Ok(_) => break,
+                Err(_) => std::thread::sleep(Duration::from_millis(10)),
+            }
+        }
+        (bin, log)
+    }
+
+    fn batches(log: &std::path::Path) -> Vec<String> {
+        std::fs::read_to_string(log)
+            .unwrap_or_default()
+            .split("\n---\n")
+            .filter(|b| !b.trim().is_empty())
+            .map(str::to_string)
+            .collect()
+    }
+
+    #[tokio::test]
+    async fn incremental_ban_and_unban_use_single_element_batches() {
+        let (bin, log) = fake_nft(false);
+        let mut e = enforcer_with(&[]);
+        e.nft_binary = bin;
+        e.initialized = true;
+        e.apply_ban(&net("100.64.5.5/32")).await.unwrap();
+        e.apply_ban(&net("100.64.5.5/32")).await.unwrap(); // duplicate: no nft call
+        e.remove_ban(&net("100.64.5.5/32")).await.unwrap();
+        let b = batches(&log);
+        assert_eq!(b.len(), 2, "{b:?}");
+        assert_eq!(
+            b[0],
+            "add element inet hiveguard hiveguard_blocklist { 100.64.5.5 }"
+        );
+        assert_eq!(
+            b[1],
+            "delete element inet hiveguard hiveguard_blocklist { 100.64.5.5 }"
+        );
+        assert!(e.desired_bans.is_empty());
+        assert_eq!(e.incremental_fallbacks(), 0);
+    }
+
+    #[tokio::test]
+    async fn incremental_failure_falls_back_to_full_sync() {
+        let (bin, log) = fake_nft(true);
+        let mut e = enforcer_with(&["100.64.1.1"]);
+        e.nft_binary = bin;
+        e.initialized = true;
+        // e.g. "element already exists" / "does not exist" after external drift
+        e.apply_ban(&net("100.64.5.5/32")).await.unwrap();
+        e.remove_ban(&net("100.64.1.1/32")).await.unwrap();
+        let b = batches(&log);
+        assert_eq!(b.len(), 4, "{b:?}");
+        assert!(b[0].starts_with("add element"));
+        assert!(b[1].contains("flush set") && b[1].contains("100.64.1.1, 100.64.5.5"));
+        assert!(b[2].starts_with("delete element"));
+        assert!(b[3].contains("flush set") && !b[3].contains("100.64.1.1"));
+        assert_eq!(e.incremental_fallbacks(), 2);
+        assert_eq!(e.desired_bans, [net("100.64.5.5/32")].into_iter().collect());
+    }
+
+    #[tokio::test]
+    async fn failed_fallback_keeps_the_previous_cache() {
+        // `false` fails both the incremental and the full transaction.
+        let mut e = enforcer_with(&["100.64.1.1"]);
+        e.nft_binary = "false".into();
+        e.initialized = true;
+        assert!(e.apply_ban(&net("100.64.5.5/32")).await.is_err());
+        assert!(e.remove_ban(&net("100.64.1.1/32")).await.is_err());
+        assert_eq!(e.desired_bans, [net("100.64.1.1/32")].into_iter().collect());
+    }
+
+    #[tokio::test]
+    async fn disabled_or_uninitialized_uses_full_sync() {
+        for (incremental, initialized) in [(false, true), (true, false)] {
+            let (bin, log) = fake_nft(true);
+            let mut e = enforcer_with(&[]).with_incremental_updates(incremental);
+            e.nft_binary = bin;
+            e.initialized = initialized;
+            e.apply_ban(&net("100.64.5.5/32")).await.unwrap();
+            let b = batches(&log);
+            assert_eq!(b.len(), 1, "{b:?}");
+            assert!(b[0].contains("flush set"));
+            assert_eq!(e.incremental_fallbacks(), 0);
+        }
+    }
+
+    #[tokio::test]
+    async fn overlapping_changes_go_through_full_sync() {
+        let (bin, log) = fake_nft(false);
+        let mut e = enforcer_with(&["100.64.9.7"]);
+        e.nft_binary = bin;
+        e.initialized = true;
+        e.apply_ban(&net("100.64.9.0/24")).await.unwrap();
+        e.remove_ban(&net("100.64.9.0/24")).await.unwrap();
+        let b = batches(&log);
+        assert_eq!(b.len(), 2, "{b:?}");
+        assert!(b[0].contains("{ 100.64.9.0/24 }"));
+        assert!(b[1].contains("{ 100.64.9.7 }"));
+        assert_eq!(e.desired_bans, [net("100.64.9.7/32")].into_iter().collect());
+    }
+
+    #[test]
+    fn setup_batch_outbound_reply_rule_is_opt_in_and_first_in_input_only() {
+        let off = NftablesEnforcer::with_defaults().with_prerouting_hook(true);
+        assert!(!off
+            .build_setup_batch(PreroutingState::Absent)
+            .contains("ct state"));
+        let on = NftablesEnforcer::with_defaults()
+            .with_prerouting_hook(true)
+            .with_accept_outbound_replies(true);
+        let batch = on.build_setup_batch(PreroutingState::Absent);
+        let input = rule_lines(&batch, "input");
+        assert_eq!(input.len(), 7);
+        assert_eq!(
+            input[0],
+            "add rule inet hiveguard input ct state established,related ct direction reply accept"
+        );
+        assert!(input[1..].iter().all(|r| r.ends_with(" drop")));
+        // Re-running setup replaces the chain: no duplicated accept rule.
+        assert_eq!(
+            batch.matches("flush chain inet hiveguard input\n").count(),
+            1
+        );
+        assert!(rule_lines(&batch, PREROUTING_CHAIN)
+            .iter()
+            .all(|r| r.ends_with(" drop")));
+    }
+
+    #[test]
+    fn ban_count_alarm_latches_and_rearms() {
+        let mut e = enforcer_with(&[]).with_ban_count_warn(10);
+        let fill = |e: &mut NftablesEnforcer, n: u32| {
+            e.desired_bans = (0..n)
+                .map(|i| IpNet::from(IpAddr::from([100, 64, 0, i as u8])))
+                .collect();
+        };
+        fill(&mut e, 10);
+        assert!(!e.check_ban_count());
+        fill(&mut e, 11);
+        assert!(e.check_ban_count());
+        fill(&mut e, 12);
+        assert!(!e.check_ban_count(), "latched: one WARN per crossing");
+        fill(&mut e, 9);
+        assert!(!e.check_ban_count()); // 9 >= 90% of 10: still latched
+        fill(&mut e, 8);
+        assert!(!e.check_ban_count()); // re-armed
+        fill(&mut e, 11);
+        assert!(e.check_ban_count());
+        let mut off = enforcer_with(&[]).with_ban_count_warn(0);
+        fill(&mut off, 200);
+        assert!(!off.check_ban_count());
+    }
+
+    /// Real kernel: the reply rule is accepted by nft, never duplicated by a
+    /// repeated setup and removed when the option is turned off. Netns only.
+    #[tokio::test]
+    #[ignore]
+    async fn integration_outbound_reply_rule_toggle() {
+        async fn input_rules(e: &NftablesEnforcer) -> String {
+            e.execute(&["list", "chain", "inet", "hiveguard", "input"], None)
+                .await
+                .unwrap()
+        }
+        let _ = run_nft("delete table inet hiveguard").await;
+        let mut on = NftablesEnforcer::with_defaults().with_accept_outbound_replies(true);
+        on.setup().await.unwrap();
+        on.setup().await.unwrap();
+        let listing = input_rules(&on).await;
+        assert_eq!(
+            listing.matches("ct direction reply accept").count(),
+            1,
+            "{listing}"
+        );
+        assert_eq!(listing.matches(" drop").count(), 6, "{listing}");
+        let mut off = NftablesEnforcer::with_defaults();
+        off.setup().await.unwrap();
+        let listing = input_rules(&off).await;
+        assert!(
+            !listing.contains("accept\n") && !listing.contains("ct state"),
+            "{listing}"
+        );
+        assert_eq!(listing.matches(" drop").count(), 6, "{listing}");
+        let _ = run_nft("delete table inet hiveguard").await;
+    }
+
+    /// Incremental path against a real kernel, including external drift that
+    /// makes the single-element transaction fail (A-12). Run only inside
+    /// `unshare -Urn` (see README).
+    #[tokio::test]
+    #[ignore]
+    async fn integration_incremental_with_drift_fallback() {
+        let _ = run_nft("delete table inet hiveguard").await;
+        let mut e = NftablesEnforcer::with_defaults();
+        e.setup().await.unwrap();
+        e.sync_full(&[]).await.unwrap();
+        let a = net("100.64.1.1/32");
+        let b = net("100.64.2.2/32");
+        let v6 = net("2001:db8:1::/64");
+        for n in [a, b, v6] {
+            e.apply_ban(&n).await.unwrap();
+        }
+        assert_eq!(e.incremental_fallbacks(), 0);
+        assert_eq!(e.get_current_bans().await.unwrap(), vec![a, b, v6]);
+
+        // Drift: the element vanished from the kernel → delete fails → full sync.
+        run_nft("delete element inet hiveguard hiveguard_blocklist { 100.64.1.1 }")
+            .await
+            .unwrap();
+        e.remove_ban(&a).await.unwrap();
+        assert_eq!(e.incremental_fallbacks(), 1);
+        assert_eq!(e.get_current_bans().await.unwrap(), vec![b, v6]);
+
+        // Drift: a foreign overlapping interval → add fails → full sync
+        // replaces the set with exactly the desired state.
+        run_nft("add element inet hiveguard hiveguard_blocklist { 100.64.9.0/24 }")
+            .await
+            .unwrap();
+        let c = net("100.64.9.7/32");
+        e.apply_ban(&c).await.unwrap();
+        assert_eq!(e.incremental_fallbacks(), 2);
+        assert_eq!(e.get_current_bans().await.unwrap(), vec![b, c, v6]);
+
+        // Overlap handled by planning (no failed transaction).
+        let wide = net("100.64.9.0/24");
+        e.apply_ban(&wide).await.unwrap();
+        assert_eq!(e.get_current_bans().await.unwrap(), vec![b, wide, v6]);
+        e.remove_ban(&wide).await.unwrap();
+        e.remove_ban(&v6).await.unwrap();
+        assert_eq!(e.get_current_bans().await.unwrap(), vec![b, c]);
+        assert_eq!(e.incremental_fallbacks(), 2);
+
+        let _ = run_nft("delete table inet hiveguard").await;
     }
 
     fn rule_lines<'a>(batch: &'a str, chain: &str) -> Vec<&'a str> {

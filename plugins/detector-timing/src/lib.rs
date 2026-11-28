@@ -5,6 +5,8 @@ use chrono::Utc;
 use hiveguard_core::Detector;
 use hiveguard_core::detectors::TimingDetector;
 use hiveguard_core::models::{EventType, NormalizedEvent};
+use hiveguard_core::detectors::netkey::{validate_ipv6_prefix, DEFAULT_IPV6_PREFIX};
+use hiveguard_core::detectors::timing::DEFAULT_MAX_TRACKED_IPS;
 use hiveguard_plugin_api::prelude::*;
 use serde::Deserialize;
 
@@ -16,6 +18,10 @@ struct Config {
     window_secs: Option<u64>,
     min_samples: Option<usize>,
     stddev_threshold_ms: Option<f64>,
+    /// Cap of sources tracked at once (memory bound; default 50000).
+    max_tracked_ips: Option<usize>,
+    /// IPv6 counting/ban prefix (default 64; 0/128 = per address).
+    ipv6_prefix: Option<u8>,
 }
 
 pub struct TimingPlugin {
@@ -56,6 +62,8 @@ impl TimingPlugin {
             cfg.min_samples.unwrap_or(10),
             cfg.stddev_threshold_ms.unwrap_or(50.0),
         )
+        .with_ipv6_prefix(cfg.ipv6_prefix.unwrap_or(DEFAULT_IPV6_PREFIX))
+        .with_max_tracked_ips(cfg.max_tracked_ips.unwrap_or(DEFAULT_MAX_TRACKED_IPS))
     }
 }
 
@@ -68,6 +76,8 @@ impl Plugin for TimingPlugin {
     async fn init(&mut self, cfg: serde_json::Value) -> PluginResult<()> {
         let cfg: Config = serde_json::from_value(cfg)
             .map_err(|e| PluginError::ConfigValidation(e.to_string()))?;
+        validate_ipv6_prefix("ipv6_prefix", cfg.ipv6_prefix.unwrap_or(DEFAULT_IPV6_PREFIX))
+            .map_err(PluginError::ConfigValidation)?;
         self.detector = Self::from_config(cfg);
         Ok(())
     }
@@ -158,5 +168,26 @@ mod tests {
             .await
             .unwrap();
         assert!(p.process(&unrelated_event()).is_none());
+    }
+
+    #[tokio::test]
+    async fn memory_bound_keys_are_accepted_and_validated() {
+        let p = TimingPlugin::create(
+            test_ctx(),
+            serde_json::json!({ "max_tracked_ips": 1000, "ipv6_prefix": 64 }),
+        )
+        .await;
+        assert!(p.is_ok());
+        assert!(TimingPlugin::create(test_ctx(), serde_json::json!({ "ipv6_prefix": 0 }))
+            .await
+            .is_ok());
+        assert!(TimingPlugin::create(test_ctx(), serde_json::json!({ "ipv6_prefix": 16 }))
+            .await
+            .is_err());
+        let schema: serde_json::Value =
+            serde_json::from_str(include_str!("../schema.json")).unwrap();
+        for key in ["max_tracked_ips", "ipv6_prefix"] {
+            assert!(schema["properties"].get(key).is_some(), "schema lacks {key}");
+        }
     }
 }

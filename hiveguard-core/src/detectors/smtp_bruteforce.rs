@@ -1,5 +1,6 @@
 use std::collections::VecDeque;
 use std::net::IpAddr;
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::Duration;
 
 use chrono::{DateTime, Utc};
@@ -7,18 +8,37 @@ use dashmap::DashMap;
 use ipnet::IpNet;
 
 use crate::detector::Detector;
+use crate::detectors::netkey::{source_key, FullSweepGate, DEFAULT_IPV6_PREFIX};
 use crate::models::{Action, DetectionSignal, EventType, NormalizedEvent};
+
+/// Default cap of sources tracked at once (plugin key `max_tracked_ips`).
+pub const DEFAULT_MAX_TRACKED_IPS: usize = 50_000;
+
+/// Sweep idle per-source state every this many failures.
+const SWEEP_EVERY: u64 = 4096;
 
 /// SMTP brute-force detector.
 ///
 /// Tracks SMTP authentication failure counts per IP in a sliding window.
 /// Analogous to SSH brute-force detector but operates on `SmtpAuthFailure` events.
+///
+/// IPv6 sources are counted per `/ipv6_prefix` (default /64) and banned as
+/// that prefix. Memory is bounded: sources whose newest failure left the
+/// window are swept every 4096 failures, and at most `max_tracked_ips`
+/// sources are tracked (when full, new sources are not counted until a sweep
+/// frees room: fail-open).
 pub struct SmtpBruteforceDetector {
     threshold: u32,
     window: Duration,
     ban_duration: Duration,
-    /// Sliding window of failure timestamps per IP
+    /// Sliding window of failure timestamps per source key
     failures: DashMap<IpAddr, VecDeque<DateTime<Utc>>>,
+    /// IPv6 aggregation prefix (0/128 = per address).
+    ipv6_prefix: u8,
+    /// Cap of sources tracked at once.
+    max_tracked_ips: usize,
+    events: AtomicU64,
+    full_sweep: FullSweepGate,
 }
 
 impl SmtpBruteforceDetector {
@@ -28,6 +48,10 @@ impl SmtpBruteforceDetector {
             window: Duration::from_secs(300),       // 5 min
             ban_duration: Duration::from_secs(86400), // 24h
             failures: DashMap::new(),
+            ipv6_prefix: DEFAULT_IPV6_PREFIX,
+            max_tracked_ips: DEFAULT_MAX_TRACKED_IPS,
+            events: AtomicU64::new(0),
+            full_sweep: FullSweepGate::default(),
         }
     }
 
@@ -37,14 +61,47 @@ impl SmtpBruteforceDetector {
             window,
             ban_duration,
             failures: DashMap::new(),
+            ipv6_prefix: DEFAULT_IPV6_PREFIX,
+            max_tracked_ips: DEFAULT_MAX_TRACKED_IPS,
+            events: AtomicU64::new(0),
+            full_sweep: FullSweepGate::default(),
         }
     }
 
-    fn ip_to_net(ip: IpAddr) -> IpNet {
-        match ip {
-            IpAddr::V4(v4) => IpNet::V4(ipnet::Ipv4Net::new(v4, 32).unwrap()),
-            IpAddr::V6(v6) => IpNet::V6(ipnet::Ipv6Net::new(v6, 128).unwrap()),
+    /// Count (and ban) IPv6 sources per this prefix; 0 or 128 = per address.
+    pub fn with_ipv6_prefix(mut self, prefix: u8) -> Self {
+        self.ipv6_prefix = prefix;
+        self
+    }
+
+    /// Cap the number of sources tracked at once (min 1).
+    pub fn with_max_tracked_ips(mut self, max: usize) -> Self {
+        self.max_tracked_ips = max.max(1);
+        self
+    }
+
+    fn maybe_sweep(&self, now: DateTime<Utc>) {
+        if self.events.fetch_add(1, Ordering::Relaxed) % SWEEP_EVERY == SWEEP_EVERY - 1 {
+            self.sweep(now);
         }
+    }
+
+    /// Drop sources whose newest failure left the window.
+    fn sweep(&self, now: DateTime<Utc>) {
+        let cutoff = now - chrono::Duration::from_std(self.window).unwrap_or(chrono::Duration::zero());
+        self.failures.retain(|_, d| d.back().is_some_and(|t| *t >= cutoff));
+    }
+
+    /// May `key` be tracked? When full, sweeps (at most once per second);
+    /// fails open if the map is still full of live sources.
+    fn admit(&self, key: &IpAddr, now: DateTime<Utc>) -> bool {
+        if self.failures.len() < self.max_tracked_ips || self.failures.contains_key(key) {
+            return true;
+        }
+        if self.full_sweep.ready() {
+            self.sweep(now);
+        }
+        self.failures.len() < self.max_tracked_ips
     }
 
     fn compute_evidence_hash(ip: &IpAddr, reason: &str) -> [u8; 32] {
@@ -80,8 +137,13 @@ impl Detector for SmtpBruteforceDetector {
             return None;
         }
 
-        let ip = event.source_ip;
+        let key: IpNet = source_key(event.source_ip, self.ipv6_prefix);
+        let ip = key.addr();
         let now = event.timestamp;
+        self.maybe_sweep(now);
+        if !self.admit(&ip, now) {
+            return None;
+        }
 
         let mut deque = self.failures.entry(ip).or_default();
         deque.push_back(now);
@@ -91,12 +153,13 @@ impl Detector for SmtpBruteforceDetector {
             let reason = format!(
                 "SMTP brute-force: {} failed SASL authentications from {} in window",
                 deque.len(),
-                ip
+                key
             );
             let evidence_hash = Self::compute_evidence_hash(&ip, &reason);
-            deque.clear();
+            drop(deque);
+            self.failures.remove(&ip);
             return Some(DetectionSignal {
-                source_ip: Self::ip_to_net(ip),
+                source_ip: key,
                 severity: 150,
                 confidence: 0.9,
                 reason,
@@ -365,5 +428,76 @@ mod tests {
             metadata: HashMap::new(),
         };
         assert!(det.process(&event).is_none());
+    }
+
+    fn nth_ip(i: u32) -> String {
+        std::net::Ipv4Addr::from(u32::from(std::net::Ipv4Addr::new(100, 64, 0, 0)) + i).to_string()
+    }
+
+    #[test]
+    fn flood_of_100k_sources_stays_under_the_cap() {
+        let base = Utc::now();
+        let det = SmtpBruteforceDetector::new().with_max_tracked_ips(1_000);
+        for i in 0..100_000u32 {
+            det.process(&make_smtp_failure(&nth_ip(i), base));
+            assert!(det.failures.len() <= 1_000);
+        }
+        let det = SmtpBruteforceDetector::new();
+        for i in 0..100_000u32 {
+            det.process(&make_smtp_failure(&nth_ip(i), base));
+        }
+        assert!(det.failures.len() <= DEFAULT_MAX_TRACKED_IPS);
+    }
+
+    #[test]
+    fn sweep_drops_sources_that_left_the_window() {
+        let base = Utc::now();
+        let det = SmtpBruteforceDetector::new(); // window 300 s
+        for i in 0..100u32 {
+            det.process(&make_smtp_failure(&nth_ip(i), base));
+        }
+        assert_eq!(det.failures.len(), 100);
+        let later = base + chrono::Duration::seconds(600);
+        let probe: IpAddr = "100.65.0.1".parse().unwrap();
+        for _ in 0..SWEEP_EVERY {
+            det.process(&make_smtp_failure("100.65.0.1", later));
+            det.failures.remove(&probe);
+        }
+        assert_eq!(det.failures.len(), 0, "expired sources swept");
+    }
+
+    #[test]
+    fn full_map_admits_new_source_once_old_ones_expire() {
+        let base = Utc::now();
+        let det = SmtpBruteforceDetector::with_config(2, Duration::from_secs(300), Duration::from_secs(3600))
+            .with_max_tracked_ips(5);
+        for i in 0..5u32 {
+            det.process(&make_smtp_failure(&nth_ip(i), base));
+        }
+        let later = base + chrono::Duration::seconds(600);
+        let fired = (0..2)
+            .filter_map(|_| det.process(&make_smtp_failure("100.65.0.1", later)))
+            .count();
+        assert_eq!(fired, 1);
+        // Full of live sources now: another new one is not counted.
+        for i in 10..20u32 {
+            det.process(&make_smtp_failure(&nth_ip(i), later));
+        }
+        assert!(det.failures.len() <= 5);
+    }
+
+    #[test]
+    fn ipv6_rotation_inside_one_slash64_is_one_source() {
+        let base = Utc::now();
+        let det = SmtpBruteforceDetector::new();
+        let s = (1..=5)
+            .filter_map(|i| det.process(&make_smtp_failure(&format!("2001:db8:5::{i:x}"), base)))
+            .next()
+            .expect("five addresses of one /64 reach the threshold");
+        assert_eq!(s.source_ip.to_string(), "2001:db8:5::/64");
+        let det = SmtpBruteforceDetector::new().with_ipv6_prefix(0);
+        assert!((1..=5).all(|i| det
+            .process(&make_smtp_failure(&format!("2001:db8:5::{i:x}"), base))
+            .is_none()));
     }
 }

@@ -12,6 +12,48 @@ const KEY_FILE: &str = "node.key";
 const CERT_FILE: &str = "node.crt";
 const IDENTITY_DIR: &str = "identity";
 
+/// Write private key material so that it is never readable by anyone but the
+/// owner, not even for an instant.
+///
+/// `fs::write` creates the file with the process umask (typically 0644) and a
+/// later `chmod 0600` leaves a window in which a local user can read the key.
+/// Instead the bytes go to a fresh temporary file opened with
+/// `create_new(true)` + mode `0600` in the same directory, are fsynced, and the
+/// file is renamed over `path` (atomic, keeps the 0600 mode). A stale key file
+/// at `path` (e.g. identity regenerated because the certificate was missing)
+/// is replaced, never opened for writing.
+pub(crate) fn write_private_key(path: &Path, der: &[u8]) -> Result<(), HiveGuardError> {
+    use std::io::Write;
+
+    let file_name = path
+        .file_name()
+        .and_then(|n| n.to_str())
+        .ok_or_else(|| HiveGuardError::Config(format!("invalid key path {}", path.display())))?;
+    let tmp = path.with_file_name(format!(".{file_name}.tmp-{}", std::process::id()));
+    // A leftover from a crashed run of the same PID would make create_new fail.
+    let _ = fs::remove_file(&tmp);
+
+    let mut opts = fs::OpenOptions::new();
+    opts.write(true).create_new(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        opts.mode(0o600);
+    }
+    let result = (|| -> std::io::Result<()> {
+        let mut f = opts.open(&tmp)?;
+        f.write_all(der)?;
+        f.sync_all()?;
+        drop(f);
+        fs::rename(&tmp, path)
+    })();
+    if result.is_err() {
+        let _ = fs::remove_file(&tmp);
+    }
+    result?;
+    Ok(())
+}
+
 /// Node identity: Ed25519 keypair + self-signed X.509 certificate.
 pub struct NodeIdentity {
     node_id: String,
@@ -39,12 +81,7 @@ impl NodeIdentity {
         fs::create_dir_all(&id_dir)?;
 
         let key_path = id_dir.join(KEY_FILE);
-        fs::write(&key_path, key_pair.serialize_der())?;
-        #[cfg(unix)]
-        {
-            use std::os::unix::fs::PermissionsExt;
-            fs::set_permissions(&key_path, fs::Permissions::from_mode(0o600))?;
-        }
+        write_private_key(&key_path, &key_pair.serialize_der())?;
 
         fs::write(id_dir.join(CERT_FILE), &cert_der)?;
 
@@ -107,12 +144,7 @@ impl NodeIdentity {
         fs::create_dir_all(&id_dir)?;
 
         let key_path = id_dir.join(KEY_FILE);
-        fs::write(&key_path, key_pair.serialize_der())?;
-        #[cfg(unix)]
-        {
-            use std::os::unix::fs::PermissionsExt;
-            fs::set_permissions(&key_path, fs::Permissions::from_mode(0o600))?;
-        }
+        write_private_key(&key_path, &key_pair.serialize_der())?;
         fs::write(id_dir.join(CERT_FILE), &cert_der)?;
 
         tracing::info!(fingerprint = %fingerprint, "Generated new CA-signed node identity");
@@ -162,6 +194,38 @@ impl NodeIdentity {
 mod tests {
     use super::*;
     use tempfile::TempDir;
+
+    #[cfg(unix)]
+    fn mode_of(p: &Path) -> u32 {
+        use std::os::unix::fs::PermissionsExt;
+        fs::metadata(p).unwrap().permissions().mode() & 0o777
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn private_key_is_0600_and_replaces_world_readable_stale_file() {
+        use std::os::unix::fs::PermissionsExt;
+        let dir = TempDir::new().unwrap();
+        let path = dir.path().join("node.key");
+        // Stale key left with permissive mode: must be replaced, not reused.
+        fs::write(&path, b"old").unwrap();
+        fs::set_permissions(&path, fs::Permissions::from_mode(0o644)).unwrap();
+
+        write_private_key(&path, b"new-key-bytes").unwrap();
+        assert_eq!(fs::read(&path).unwrap(), b"new-key-bytes");
+        assert_eq!(mode_of(&path), 0o600);
+        // No temporary file left behind.
+        let names: Vec<_> = fs::read_dir(dir.path()).unwrap().map(|e| e.unwrap().file_name()).collect();
+        assert_eq!(names.len(), 1, "{names:?}");
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn generated_node_key_is_0600() {
+        let dir = TempDir::new().unwrap();
+        NodeIdentity::generate(dir.path()).unwrap();
+        assert_eq!(mode_of(&dir.path().join(IDENTITY_DIR).join(KEY_FILE)), 0o600);
+    }
 
     #[test]
     fn generate_creates_identity_files() {

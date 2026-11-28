@@ -16,11 +16,7 @@ pub fn parse_syslog_timestamp(ts: &str) -> Option<DateTime<Utc>> {
 }
 
 pub fn ssh_event_to_normalized(event: SshEvent) -> NormalizedEvent {
-    let mut metadata = HashMap::new();
-    metadata.insert("user".to_string(), event.user);
-    if event.invalid_user {
-        metadata.insert("invalid_user".to_string(), "true".to_string());
-    }
+    let metadata = event.metadata();
     NormalizedEvent {
         timestamp: parse_syslog_timestamp(&event.timestamp_str).unwrap_or_else(Utc::now),
         source_ip: event.source_ip,
@@ -39,6 +35,8 @@ pub struct NginxEvent {
     pub path: String,
     pub status_code: u16,
     pub user_agent: String,
+    /// `$remote_user` as logged (`-` = no credentials).
+    pub remote_user: String,
     pub vhost: Option<String>,
     pub raw_line: String,
 }
@@ -50,7 +48,7 @@ pub struct NginxPattern {
 impl NginxPattern {
     pub fn new() -> Self {
         Self {
-            combined: Regex::new(r#"^([0-9a-fA-F.:]+) - [^\s]+ \[([^\]]+)\] "([^"]*)" (\d{3}) (\d+) "[^"]*" "([^"]*)""#).unwrap(),
+            combined: Regex::new(hiveguard_plugin_utils::nginx::COMBINED_PATTERN).unwrap(),
         }
     }
 }
@@ -62,14 +60,15 @@ fn parse_nginx_timestamp(ts: &str) -> Option<DateTime<Utc>> {
 pub fn parse_nginx_line(line: &str, pattern: &NginxPattern) -> Option<NginxEvent> {
     let caps = pattern.combined.captures(line)?;
     // Malformed request lines still yield an event (method "-", empty path).
-    let (method, path, _) = hiveguard_plugin_utils::nginx::split_request_line(&caps[3]);
+    let (method, path, _) = hiveguard_plugin_utils::nginx::split_request_line(&caps[4]);
     Some(NginxEvent {
         source_ip: caps[1].parse().ok()?,
-        timestamp: parse_nginx_timestamp(&caps[2]).unwrap_or_else(Utc::now),
+        timestamp: parse_nginx_timestamp(&caps[3]).unwrap_or_else(Utc::now),
         method,
         path,
-        status_code: caps[4].parse().ok()?,
-        user_agent: caps[6].to_string(),
+        status_code: caps[5].parse().ok()?,
+        user_agent: caps[7].to_string(),
+        remote_user: caps[2].to_string(),
         vhost: hiveguard_plugin_utils::nginx::trailing_vhost(&line[caps.get(0)?.end()..]),
         raw_line: line.to_string(),
     })
@@ -86,6 +85,7 @@ pub fn nginx_event_to_normalized(event: NginxEvent) -> NormalizedEvent {
     metadata.insert("method".to_string(), event.method);
     metadata.insert("user_agent".to_string(), event.user_agent);
     metadata.insert("status_code".to_string(), event.status_code.to_string());
+    metadata.insert("remote_user".to_string(), event.remote_user);
     if let Some(vhost) = event.vhost {
         metadata.insert("vhost".to_string(), vhost);
     }
@@ -165,6 +165,30 @@ mod tests {
         assert_eq!(nginx_event_to_normalized(event).event_type, EventType::Http4xx);
         let event = parse_nginx_line(r#"9.9.9.9 - - [10/Oct/2026:03:43:27 +0000] "POST /wp-login.php HTTP/1.1" 200 5 "-" "UA" "site-a.example.org""#, &NginxPattern::new()).unwrap();
         assert_eq!(nginx_event_to_normalized(event).metadata.get("vhost").map(String::as_str), Some("site-a.example.org"));
+    }
+
+    #[test]
+    fn nginx_parser_tolerates_odd_remote_users() {
+        for user in ["-", "a b", r"x\x22y", "a]b [c"] {
+            let line = format!(
+                r#"100.64.90.2 - {user} [20/Nov/2026:10:00:00 +0000] "GET /admin/ HTTP/1.1" 401 179 "-" "UA" "panel.node-a.example.org""#
+            );
+            let event =
+                parse_nginx_line(&line, &NginxPattern::new()).unwrap_or_else(|| panic!("{line}"));
+            let event = nginx_event_to_normalized(event);
+            assert_eq!(
+                event.metadata.get("remote_user").map(String::as_str),
+                Some(user)
+            );
+            assert_eq!(
+                event.metadata.get("path").map(String::as_str),
+                Some("/admin/")
+            );
+            assert_eq!(
+                event.metadata.get("vhost").map(String::as_str),
+                Some("panel.node-a.example.org")
+            );
+        }
     }
 
     #[test]

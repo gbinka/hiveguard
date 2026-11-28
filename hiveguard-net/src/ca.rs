@@ -54,12 +54,7 @@ impl ClusterCA {
         fs::create_dir_all(&ca_dir)?;
 
         let key_path = ca_dir.join(CA_KEY_FILE);
-        fs::write(&key_path, keypair.serialize_der())?;
-        #[cfg(unix)]
-        {
-            use std::os::unix::fs::PermissionsExt;
-            fs::set_permissions(&key_path, fs::Permissions::from_mode(0o600))?;
-        }
+        crate::identity::write_private_key(&key_path, &keypair.serialize_der())?;
         fs::write(ca_dir.join(CA_CERT_FILE), &cert_der)?;
 
         tracing::info!("Generated new HiveGuard Cluster CA");

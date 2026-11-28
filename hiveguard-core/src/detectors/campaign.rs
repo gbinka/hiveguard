@@ -24,7 +24,17 @@
 //! Signals are always host-scoped (`/32`, `/128`), never subnets.
 //! Successful WordPress logins answer `302`; with `ignore_redirects` (default)
 //! `3xx` responses neither count nor get banned. Known-good User-Agents
-//! (`ignore_user_agents`, case-insensitive substrings) are skipped entirely.
+//! (`ignore_user_agents`, case-insensitive substrings) are skipped entirely,
+//! but only from a verified source (ASN check, see [`UaIgnore`]).
+//!
+//! A *failed* WordPress login answers `200` like an attack, and a stock
+//! browser User-Agent is shared by many real users. On such a **shared**
+//! fingerprint (a common browser UA, or the vhost key) a participant seen
+//! fewer than `participant_min_requests` times gets `single_hit_ban_duration`
+//! only, its next attempt during the hot period the full `ban_duration`; so a
+//! hot browser fingerprint cannot turn one mistyped password into a 24 h
+//! replicated ban. Tool fingerprints (`Goosee-Audit/1.0`, empty UA, …) keep
+//! the full ban on the first hit.
 //! Memory is bounded by `max_keys`, `max_hits_per_key`, the per-campaign
 //! flagged-set cap and the retro queue cap.
 
@@ -37,6 +47,7 @@ use chrono::{DateTime, Utc};
 use ipnet::IpNet;
 
 use crate::detector::Detector;
+use crate::detectors::ua_ignore::{default_ignore_user_agent_asns, UaIgnore};
 use crate::http_path::normalize_path;
 use crate::models::{Action, DetectionSignal, EventType, NormalizedEvent};
 
@@ -64,8 +75,23 @@ pub struct CampaignConfig {
     pub hot_duration: Duration,
     /// Ban duration suggested for participants.
     pub ban_duration: Duration,
-    /// Case-insensitive User-Agent substrings that are never counted.
+    /// Case-insensitive User-Agent substrings that are never counted —
+    /// only when the source is verified (see [`UaIgnore`]).
     pub ignore_user_agents: Vec<String>,
+    /// ASNs that verify an `ignore_user_agents` match (empty = no check).
+    pub ignore_user_agents_asns: Vec<u32>,
+    /// Honour an `ignore_user_agents` match when the event has no ASN
+    /// (GeoIP disabled), i.e. without verification.
+    pub ignore_user_agents_unverified: bool,
+    /// Hits a participant of a *shared* fingerprint (a common browser
+    /// User-Agent, or the vhost key) needs before the full `ban_duration`.
+    /// Below that it gets `single_hit_ban_duration`. 1 = full ban on the
+    /// first hit for every fingerprint (pre-2026-11 behaviour).
+    pub participant_min_requests: usize,
+    /// Ban for a shared-fingerprint participant seen fewer than
+    /// `participant_min_requests` times (one mistyped WordPress password
+    /// answers `200` too).
+    pub single_hit_ban_duration: Duration,
     /// Hosts (vhost metadata, lower-case, exact) that are never counted.
     pub ignore_vhosts: Vec<String>,
     /// Skip `3xx` responses (successful WordPress logins redirect).
@@ -112,6 +138,10 @@ impl Default for CampaignConfig {
             hot_duration: Duration::from_secs(6 * 3600),
             ban_duration: Duration::from_secs(24 * 3600),
             ignore_user_agents: default_campaign_ignore_user_agents(),
+            ignore_user_agents_asns: default_ignore_user_agent_asns(),
+            ignore_user_agents_unverified: true,
+            participant_min_requests: 2,
+            single_hit_ban_duration: Duration::from_secs(3600),
             ignore_vhosts: Vec::new(),
             ignore_redirects: true,
             vhost_min_distinct_ips: 0,
@@ -122,6 +152,20 @@ impl Default for CampaignConfig {
             max_hits_per_key: 4096,
         }
     }
+}
+
+/// A stock desktop/mobile browser User-Agent (`Mozilla/5.0 (...) ... Chrome/...`,
+/// `Firefox/...`, `Safari/...`). Since Chrome's UA reduction millions of real
+/// users send byte-identical strings, so such a fingerprint is shared with
+/// legitimate visitors who may mistype a password while a campaign using the
+/// same string is hot. Tool fingerprints (`Goosee-Audit/1.0`,
+/// `python-requests/...`, empty UA) are not.
+pub fn is_common_browser_ua(ua: &str) -> bool {
+    let l = ua.trim().to_ascii_lowercase();
+    l.starts_with("mozilla/5.0 (")
+        && ["chrome/", "firefox/", "safari/", "edg/", "opr/"]
+            .iter()
+            .any(|t| l.contains(t))
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -138,12 +182,17 @@ struct KeyState {
     ip_counts: HashMap<IpAddr, u32>,
     last_seen: DateTime<Utc>,
     hot_until: Option<DateTime<Utc>>,
-    /// IPs already signalled during the current hot period.
+    /// IPs given the full ban during the current hot period.
     flagged: HashSet<IpAddr>,
+    /// Shared fingerprint (common browser UA or vhost key): participants
+    /// need `participant_min_requests` hits for the full ban.
+    shared: bool,
+    /// Shared fingerprint: IPs given the short ban so far → hits counted.
+    short: HashMap<IpAddr, u32>,
 }
 
 impl KeyState {
-    fn new(kind: KeyKind, label: String, now: DateTime<Utc>) -> Self {
+    fn new(kind: KeyKind, label: String, shared: bool, now: DateTime<Utc>) -> Self {
         Self {
             kind,
             label,
@@ -152,7 +201,13 @@ impl KeyState {
             last_seen: now,
             hot_until: None,
             flagged: HashSet::new(),
+            shared,
+            short: HashMap::new(),
         }
+    }
+
+    fn signalled(&self) -> usize {
+        self.flagged.len() + self.short.len()
     }
 
     fn pop_front(&mut self) {
@@ -180,6 +235,7 @@ impl KeyState {
 struct Pending {
     ip: IpAddr,
     reason: String,
+    ban: Duration,
 }
 
 #[derive(Default)]
@@ -193,7 +249,7 @@ struct Inner {
 pub struct CampaignDetector {
     cfg: CampaignConfig,
     methods_upper: Vec<String>,
-    ignore_ua_lower: Vec<String>,
+    ua_ignore: UaIgnore,
     inner: Mutex<Inner>,
 }
 
@@ -204,13 +260,13 @@ impl CampaignDetector {
 
     pub fn with_config(cfg: CampaignConfig) -> Self {
         let methods_upper = cfg.methods.iter().map(|m| m.to_ascii_uppercase()).collect();
-        let ignore_ua_lower = cfg
-            .ignore_user_agents
-            .iter()
-            .map(|u| u.to_ascii_lowercase())
-            .filter(|u| !u.is_empty())
-            .collect();
+        let ua_ignore = UaIgnore::new(
+            &cfg.ignore_user_agents,
+            &cfg.ignore_user_agents_asns,
+            cfg.ignore_user_agents_unverified,
+        );
         let mut cfg = cfg;
+        cfg.participant_min_requests = cfg.participant_min_requests.max(1);
         cfg.ignore_vhosts = cfg
             .ignore_vhosts
             .iter()
@@ -222,7 +278,7 @@ impl CampaignDetector {
         Self {
             cfg,
             methods_upper,
-            ignore_ua_lower,
+            ua_ignore,
             inner: Mutex::new(Inner::default()),
         }
     }
@@ -231,7 +287,13 @@ impl CampaignDetector {
         IpNet::from(ip)
     }
 
-    fn signal(&self, ip: IpAddr, reason: &str, ts: DateTime<Utc>) -> DetectionSignal {
+    fn signal(
+        &self,
+        ip: IpAddr,
+        reason: &str,
+        ban: Duration,
+        ts: DateTime<Utc>,
+    ) -> DetectionSignal {
         let evidence = format!("{ip}:campaign:{reason}");
         DetectionSignal {
             source_ip: Self::host_net(ip),
@@ -239,7 +301,7 @@ impl CampaignDetector {
             confidence: 0.9,
             reason: reason.to_string(),
             evidence_hash: *blake3::hash(evidence.as_bytes()).as_bytes(),
-            suggested_action: Action::Ban(self.cfg.ban_duration),
+            suggested_action: Action::Ban(ban),
             detector_name: "campaign".into(),
             timestamp: ts,
         }
@@ -262,16 +324,6 @@ impl CampaignDetector {
         };
         let raw = path.split(['?', '#']).next().unwrap_or(path);
         find(raw).or_else(|| find(&normalize_path(path)))
-    }
-
-    fn ua_ignored(&self, ua: &str) -> bool {
-        if self.ignore_ua_lower.is_empty() {
-            return false;
-        }
-        let lower = ua.to_ascii_lowercase();
-        self.ignore_ua_lower
-            .iter()
-            .any(|u| lower.contains(u.as_str()))
     }
 
     fn truncate(s: &str, max: usize) -> &str {
@@ -312,6 +364,12 @@ impl CampaignDetector {
     }
 
     /// Record one hit for `key` and return the signals it produces.
+    ///
+    /// `shared`: the fingerprint is one many legitimate clients share (a
+    /// common browser User-Agent, the vhost key). A participant of such a
+    /// key seen fewer than `participant_min_requests` times gets only
+    /// `single_hit_ban_duration`; its next attempt during the hot period
+    /// earns the full `ban_duration`.
     #[allow(clippy::too_many_arguments)]
     fn hit(
         &self,
@@ -319,6 +377,7 @@ impl CampaignDetector {
         key: String,
         kind: KeyKind,
         label: String,
+        shared: bool,
         min_ips: usize,
         ip: IpAddr,
         now: DateTime<Utc>,
@@ -332,11 +391,14 @@ impl CampaignDetector {
         let hot =
             chrono::Duration::from_std(self.cfg.hot_duration).unwrap_or(chrono::Duration::hours(6));
         let max_hits = self.cfg.max_hits_per_key;
+        let need = self.cfg.participant_min_requests as u32;
+        let full_ban = self.cfg.ban_duration;
+        let short_ban = self.cfg.single_hit_ban_duration.min(full_ban);
 
         let state = inner
             .keys
             .entry(key)
-            .or_insert_with(|| KeyState::new(kind, label, now));
+            .or_insert_with(|| KeyState::new(kind, label, shared, now));
         state.prune(now - window);
         if state.hits.len() >= max_hits {
             state.pop_front();
@@ -349,21 +411,52 @@ impl CampaignDetector {
             // Previous hot period expired: start fresh.
             state.hot_until = None;
             state.flagged.clear();
+            state.short.clear();
         }
 
         let kind_label = match state.kind {
             KeyKind::UserAgent => "fingerprint",
             KeyKind::Vhost => "vhost",
         };
+        let cautious = state.shared && need > 1;
 
         if state.is_hot(now) {
             state.hot_until = Some(now + hot);
-            if state.flagged.len() < MAX_FLAGGED_PER_KEY && state.flagged.insert(ip) {
+            if state.flagged.contains(&ip) {
+                return;
+            }
+            let window_hits = state.ip_counts.get(&ip).copied().unwrap_or(1);
+            let attempts = match state.short.get_mut(&ip) {
+                Some(c) => {
+                    *c = (*c + 1).max(window_hits);
+                    *c
+                }
+                None => window_hits,
+            };
+            if !cautious || attempts >= need {
+                let was_short = state.short.remove(&ip).is_some();
+                if was_short || state.signalled() < MAX_FLAGGED_PER_KEY {
+                    state.flagged.insert(ip);
+                    let reason = if was_short {
+                        format!(
+                            "Distributed login campaign ({kind_label} {}) — repeat participant ({attempts} attempts)",
+                            state.label
+                        )
+                    } else {
+                        format!(
+                            "Distributed login campaign ({kind_label} {}) — new participant",
+                            state.label
+                        )
+                    };
+                    out.push(self.signal(ip, &reason, full_ban, now));
+                }
+            } else if !state.short.contains_key(&ip) && state.signalled() < MAX_FLAGGED_PER_KEY {
+                state.short.insert(ip, attempts);
                 let reason = format!(
-                    "Distributed login campaign ({kind_label} {}) — new participant",
+                    "Distributed login campaign ({kind_label} {}) — new participant, single attempt on a shared fingerprint",
                     state.label
                 );
-                out.push(self.signal(ip, &reason, now));
+                out.push(self.signal(ip, &reason, short_ban, now));
             }
             return;
         }
@@ -383,25 +476,46 @@ impl CampaignDetector {
             requests,
             self.cfg.window.as_secs()
         );
-        state.flagged.insert(ip);
-        out.push(self.signal(ip, &reason, now));
+        // Ban length for a participant with `n` hits in the window.
+        let ban_for = |n: u32| {
+            if cautious && n < need {
+                (short_ban, true)
+            } else {
+                (full_ban, false)
+            }
+        };
+        let own = state.ip_counts.get(&ip).copied().unwrap_or(1);
+        let (ban, is_short) = ban_for(own);
+        if is_short {
+            state.short.insert(ip, own);
+        } else {
+            state.flagged.insert(ip);
+        }
+        out.push(self.signal(ip, &reason, ban, now));
 
         if self.cfg.retro_ban {
-            let participants: Vec<IpAddr> = state
+            let participants: Vec<(IpAddr, u32)> = state
                 .ip_counts
-                .keys()
-                .copied()
-                .filter(|p| *p != ip)
+                .iter()
+                .map(|(p, c)| (*p, *c))
+                .filter(|(p, _)| *p != ip)
                 .take(self.cfg.max_retro_bans)
                 .collect();
-            for p in participants {
-                if state.flagged.len() >= MAX_FLAGGED_PER_KEY {
+            for (p, n) in participants {
+                if state.signalled() >= MAX_FLAGGED_PER_KEY || inner.pending.len() >= MAX_PENDING {
                     break;
                 }
-                if state.flagged.insert(p) && inner.pending.len() < MAX_PENDING {
+                let (ban, is_short) = ban_for(n);
+                let fresh = if is_short {
+                    state.short.insert(p, n).is_none()
+                } else {
+                    state.flagged.insert(p)
+                };
+                if fresh {
                     inner.pending.push_back(Pending {
                         ip: p,
                         reason: reason.clone(),
+                        ban,
                     });
                 }
             }
@@ -451,7 +565,7 @@ impl Detector for CampaignDetector {
         // Drain queued retro signals on every event (any source), bounded.
         for _ in 0..self.cfg.retro_batch {
             match inner.pending.pop_front() {
-                Some(p) => out.push(self.signal(p.ip, &p.reason, now)),
+                Some(p) => out.push(self.signal(p.ip, &p.reason, p.ban, now)),
                 None => break,
             }
         }
@@ -509,7 +623,7 @@ impl CampaignDetector {
             .get("user_agent")
             .map(String::as_str)
             .unwrap_or("");
-        if self.ua_ignored(ua) {
+        if self.ua_ignore.exempt(ua, event) {
             return;
         }
         let vhost = event.metadata.get("vhost").map(|v| v.to_ascii_lowercase());
@@ -535,6 +649,7 @@ impl CampaignDetector {
             ua_key,
             KeyKind::UserAgent,
             ua_label,
+            is_common_browser_ua(ua_norm),
             self.cfg.min_distinct_ips,
             ip,
             now,
@@ -550,6 +665,7 @@ impl CampaignDetector {
                     key,
                     KeyKind::Vhost,
                     label,
+                    true,
                     self.cfg.vhost_min_distinct_ips,
                     ip,
                     now,
@@ -852,5 +968,238 @@ mod tests {
         let mut e = login(pool_ip(9), base(), GOOSEE, 200, "a.pl");
         e.metadata.insert("path".into(), "/żółć-gęślą-jaźń".into());
         assert!(d.process_multi(&e).is_empty());
+    }
+
+    // --- A-08 (audit 2026-11-20): shared fingerprints, verified UA exemptions ---
+
+    const CHROME: &str = "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 \
+                          (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36";
+
+    fn cgnat(i: u32) -> IpAddr {
+        IpAddr::V4(Ipv4Addr::new(
+            100,
+            64 + (i / 65_536 % 64) as u8,
+            (i / 256 % 256) as u8,
+            (i % 256) as u8,
+        ))
+    }
+
+    fn ban_of(s: &DetectionSignal) -> Duration {
+        match s.suggested_action {
+            Action::Ban(d) => d,
+            _ => panic!("campaign always suggests a ban"),
+        }
+    }
+
+    const DAY: Duration = Duration::from_secs(24 * 3600);
+    const HOUR: Duration = Duration::from_secs(3600);
+
+    #[test]
+    fn browser_ua_detection() {
+        assert!(is_common_browser_ua(CHROME));
+        assert!(is_common_browser_ua(
+            "Mozilla/5.0 (X11; Linux x86_64; rv:133.0) Gecko/20100101 Firefox/133.0"
+        ));
+        assert!(is_common_browser_ua(
+            "Mozilla/5.0 (iPhone; CPU iPhone OS 17_6 like Mac OS X) AppleWebKit/605.1.15 \
+             (KHTML, like Gecko) Version/17.6 Mobile/15E148 Safari/604.1"
+        ));
+        assert!(!is_common_browser_ua(GOOSEE));
+        assert!(!is_common_browser_ua("python-requests/2.32.3"));
+        assert!(!is_common_browser_ua("-"));
+        assert!(!is_common_browser_ua("Mozilla/5.0"));
+    }
+
+    /// A botnet posting with the stock Chrome UA keeps the fingerprint hot; a
+    /// real user with the same Chrome who mistypes the password once (WP
+    /// answers 200) gets only the short ban, a second attempt the full one.
+    #[test]
+    fn poisoned_browser_fingerprint_gives_single_attempt_only_a_short_ban() {
+        let d = CampaignDetector::with_config(CampaignConfig {
+            retro_ban: false,
+            ..Default::default()
+        });
+        for i in 0..30u32 {
+            let ts = base() + chrono::Duration::seconds(i as i64);
+            d.process_multi(&login(cgnat(i), ts, CHROME, 200, "a.pl"));
+        }
+        let user = cgnat(10_000);
+        let t1 = base() + chrono::Duration::minutes(5);
+        let out = d.process_multi(&login(user, t1, CHROME, 200, "a.pl"));
+        assert_eq!(out.len(), 1);
+        assert_eq!(
+            ban_of(&out[0]),
+            HOUR,
+            "single failed login → short ban only"
+        );
+        // Same IP again (e.g. after the short ban expired) → full ban.
+        let t2 = t1 + chrono::Duration::minutes(70);
+        let out = d.process_multi(&login(user, t2, CHROME, 200, "a.pl"));
+        assert_eq!(out.len(), 1);
+        assert_eq!(ban_of(&out[0]), DAY);
+        assert!(out[0].reason.contains("repeat participant"));
+        // And never again during this hot period.
+        assert!(d
+            .process_multi(&login(user, t2, CHROME, 200, "a.pl"))
+            .is_empty());
+        // Successful login (302) of another Chrome user is still ignored.
+        assert!(d
+            .process_multi(&login(cgnat(10_001), t2, CHROME, 302, "a.pl"))
+            .is_empty());
+    }
+
+    /// Retro bans on a browser fingerprint: single-hit IPs short, repeat full.
+    #[test]
+    fn retro_bans_on_browser_fingerprint_are_graded() {
+        let d = CampaignDetector::with_config(CampaignConfig {
+            retro_batch: 1000,
+            ..Default::default()
+        });
+        let mut out = Vec::new();
+        // 15 IPs with two attempts, then single-attempt IPs: the 20th
+        // distinct IP triggers, later ones join while hot.
+        for i in 0..15u32 {
+            for _ in 0..2 {
+                out.extend(d.process_multi(&login(cgnat(i), base(), CHROME, 200, "a.pl")));
+            }
+        }
+        for i in 15..30u32 {
+            out.extend(d.process_multi(&login(cgnat(i), base(), CHROME, 200, "a.pl")));
+        }
+        // Drain retro queue.
+        let mut other = login(cgnat(9999), base(), CHROME, 200, "a.pl");
+        other.metadata.insert("method".into(), "GET".into());
+        out.extend(d.process_multi(&other));
+        let by_ip: HashMap<IpAddr, Duration> = out
+            .iter()
+            .map(|s| (s.source_ip.addr(), ban_of(s)))
+            .collect();
+        assert_eq!(by_ip.len(), 30, "every participant signalled once");
+        for i in 0..15u32 {
+            assert_eq!(by_ip[&cgnat(i)], DAY, "repeat participant {i}");
+        }
+        for i in 15..30u32 {
+            assert_eq!(by_ip[&cgnat(i)], HOUR, "single-attempt participant {i}");
+        }
+    }
+
+    /// Production shape (node-a, ~830 bans/day): distributed WP brute force,
+    /// 1–2 requests per IP, one shared *tool* UA. Every participant must
+    /// still get the full ban on its first request.
+    #[test]
+    fn tool_fingerprint_campaign_one_or_two_requests_per_ip_full_bans() {
+        let d = CampaignDetector::new();
+        let ua = "Mozilla/5.0 (compatible; wp-checker/2.0)";
+        assert!(!is_common_browser_ua(ua));
+        let mut bans: HashMap<IpAddr, Duration> = HashMap::new();
+        let mut t = base();
+        for i in 0..900u32 {
+            let reps = 1 + i % 2;
+            for _ in 0..reps {
+                t += chrono::Duration::seconds(20);
+                for s in d.process_multi(&login(cgnat(i), t, ua, 200, "site-a.example.org")) {
+                    assert!(bans.insert(s.source_ip.addr(), ban_of(&s)).is_none());
+                }
+            }
+        }
+        // Flush the retro queue.
+        for _ in 0..10 {
+            let mut e = login(cgnat(99_999), t, ua, 200, "a.pl");
+            e.metadata.insert("method".into(), "GET".into());
+            for s in d.process_multi(&e) {
+                bans.insert(s.source_ip.addr(), ban_of(&s));
+            }
+        }
+        assert_eq!(bans.len(), 900);
+        assert!(bans.values().all(|b| *b == DAY));
+    }
+
+    /// The same campaign with a stock browser UA: still every IP blocked on
+    /// its first attempt (short ban), escalated to the full ban on the next.
+    #[test]
+    fn browser_fingerprint_campaign_still_blocks_every_participant() {
+        let d = CampaignDetector::new();
+        let mut first: HashMap<IpAddr, Duration> = HashMap::new();
+        let mut t = base();
+        for i in 0..300u32 {
+            t += chrono::Duration::seconds(20);
+            for s in d.process_multi(&login(cgnat(i), t, CHROME, 200, "a.pl")) {
+                first.entry(s.source_ip.addr()).or_insert(ban_of(&s));
+            }
+        }
+        let mut e = login(cgnat(99_999), t, CHROME, 200, "a.pl");
+        e.metadata.insert("method".into(), "GET".into());
+        for s in d.process_multi(&e) {
+            first.entry(s.source_ip.addr()).or_insert(ban_of(&s));
+        }
+        assert_eq!(first.len(), 300);
+        assert!(first.values().all(|b| *b == HOUR));
+        // Second wave, 2 h later (short bans expired): all escalate to 24 h.
+        let mut second = 0;
+        for i in 0..300u32 {
+            let ts = t + chrono::Duration::hours(2) + chrono::Duration::seconds(i as i64);
+            for s in d.process_multi(&login(cgnat(i), ts, CHROME, 200, "a.pl")) {
+                assert_eq!(ban_of(&s), DAY);
+                second += 1;
+            }
+        }
+        assert_eq!(second, 300);
+    }
+
+    #[test]
+    fn participant_min_requests_one_restores_full_ban_on_first_hit() {
+        let d = CampaignDetector::with_config(CampaignConfig {
+            participant_min_requests: 1,
+            retro_ban: false,
+            ..Default::default()
+        });
+        for i in 0..30u32 {
+            d.process_multi(&login(cgnat(i), base(), CHROME, 200, "a.pl"));
+        }
+        let out = d.process_multi(&login(cgnat(500), base(), CHROME, 200, "a.pl"));
+        assert_eq!(out.len(), 1);
+        assert_eq!(ban_of(&out[0]), DAY);
+    }
+
+    /// `ignore_user_agents` is no bypass when the ASN contradicts the UA.
+    #[test]
+    fn spoofed_ignored_ua_is_counted_when_asn_does_not_match() {
+        let ua = "Jetpack by WordPress.com";
+        let with_asn = |ip: IpAddr, asn: &str| {
+            let mut e = login(ip, base(), ua, 200, "a.pl");
+            e.metadata.insert("geo_asn".into(), asn.into());
+            e
+        };
+        // Verified (Automattic AS2635) → ignored.
+        let d = CampaignDetector::new();
+        for i in 0..100u32 {
+            assert!(d.process_multi(&with_asn(cgnat(i), "2635")).is_empty());
+        }
+        assert_eq!(d.tracked_keys(), 0);
+        // Spoofed from a hosting ASN → counted, campaign flagged.
+        let d = CampaignDetector::new();
+        let fired: usize = (0..30u32)
+            .map(|i| d.process_multi(&with_asn(cgnat(i), "64496")).len())
+            .sum();
+        assert!(fired >= 1);
+        // No ASN (GeoIP off): legacy substring match by default …
+        let d = CampaignDetector::new();
+        for i in 0..100u32 {
+            assert!(d
+                .process_multi(&login(cgnat(i), base(), ua, 200, "a.pl"))
+                .is_empty());
+        }
+        // … or counted when unverified matches are disabled.
+        let d = CampaignDetector::with_config(CampaignConfig {
+            ignore_user_agents_unverified: false,
+            ..Default::default()
+        });
+        let fired: usize = (0..30u32)
+            .map(|i| {
+                d.process_multi(&login(cgnat(i), base(), ua, 200, "a.pl"))
+                    .len()
+            })
+            .sum();
+        assert!(fired >= 1);
     }
 }

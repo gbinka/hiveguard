@@ -70,6 +70,14 @@ pub struct BanRecord {
     pub geo_info: Option<GeoIpInfo>,
 }
 
+/// Detectors whose evidence has no verified source address: `port_scan`
+/// counts `[UFW BLOCK]` lines from `source.firewall`, and one bare SYN or UDP
+/// datagram is enough to produce such a line, so the sender can forge `SRC=`.
+/// Bans resting only on this evidence are capped and kept local by default
+/// (scoring-default `unverified_source_detectors`, cluster
+/// `trust.local_only_detectors`).
+pub const UNVERIFIED_SOURCE_DETECTORS: &[&str] = &["port_scan", "port_scan_slow"];
+
 /// Origin of a ban record.
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
 pub enum BanSource {

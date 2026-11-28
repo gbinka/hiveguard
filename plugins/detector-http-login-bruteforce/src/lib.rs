@@ -26,6 +26,10 @@ struct Config {
     subnet_v6_prefix: Option<u8>,
     subnet_threshold: Option<u32>,
     subnet_min_distinct_ips: Option<usize>,
+    /// Own subnet window / ban duration (default: window_secs /
+    /// ban_duration_secs).
+    subnet_window_secs: Option<u64>,
+    subnet_ban_duration_secs: Option<u64>,
     /// Slow brute-force tier per IP (long_threshold 0 = off).
     long_window_secs: Option<u64>,
     long_threshold: Option<u32>,
@@ -76,6 +80,10 @@ impl HttpLoginBruteforcePlugin {
                 cfg.subnet_threshold.unwrap_or(DEFAULT_SUBNET_THRESHOLD),
                 cfg.subnet_min_distinct_ips.unwrap_or(DEFAULT_SUBNET_MIN_DISTINCT_IPS),
             )
+            .with_subnet_window(
+                cfg.subnet_window_secs.map(Duration::from_secs),
+                cfg.subnet_ban_duration_secs.map(Duration::from_secs),
+            )
             .with_long_window(
                 cfg.long_threshold.unwrap_or(DEFAULT_LONG_THRESHOLD),
                 Duration::from_secs(cfg.long_window_secs.unwrap_or(DEFAULT_LONG_WINDOW_SECS)),
@@ -105,6 +113,10 @@ impl Plugin for HttpLoginBruteforcePlugin {
 impl DetectorPlugin for HttpLoginBruteforcePlugin {
     fn process(&self, event: &NormalizedEvent) -> Option<DetectionSignal> {
         self.detector.process(event)
+    }
+
+    fn process_multi(&self, event: &NormalizedEvent) -> Vec<DetectionSignal> {
+        self.detector.process_multi(event)
     }
 }
 
@@ -223,6 +235,48 @@ mod tests {
             last = p.process(&wp_post(&format!("100.64.53.{i}")));
         }
         assert_eq!(last.expect("subnet signal").source_ip.to_string(), "100.64.53.0/24");
+    }
+
+    #[tokio::test]
+    async fn subnet_window_keys_reach_the_detector() {
+        let p = HttpLoginBruteforcePlugin::create(
+            test_ctx(),
+            serde_json::json!({
+                "threshold": 100,
+                "subnet_v4_prefix": 24,
+                "subnet_threshold": 3,
+                "subnet_min_distinct_ips": 2,
+                "subnet_window_secs": 86400,
+                "subnet_ban_duration_secs": 7200
+            }),
+        )
+        .await
+        .unwrap();
+        let t0 = Utc::now();
+        let mut last = Vec::new();
+        for h in 0..3i64 {
+            let mut ev = wp_post(&format!("100.64.89.{}", h + 1));
+            // Hours apart: only a 24 h subnet window sees all three.
+            ev.timestamp = t0 + chrono::Duration::hours(3 * h);
+            last = p.process_multi(&ev);
+        }
+        assert_eq!(last.len(), 1);
+        assert_eq!(last[0].source_ip.to_string(), "100.64.89.0/24");
+        assert_eq!(
+            last[0].suggested_action,
+            hiveguard_core::models::Action::Ban(Duration::from_secs(7200))
+        );
+        let schema = include_str!("../schema.json");
+        assert!(hiveguard_plugin_api::validate_against_schema(
+            schema,
+            &serde_json::json!({ "subnet_window_secs": 86400, "subnet_ban_duration_secs": 7200 })
+        )
+        .is_ok());
+        assert!(hiveguard_plugin_api::validate_against_schema(
+            schema,
+            &serde_json::json!({ "subnet_window_secs": 0 })
+        )
+        .is_err());
     }
 
     #[tokio::test]

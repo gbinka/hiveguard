@@ -652,7 +652,23 @@ _INJECTION_STRONG = re.compile(
     r"|new\s+instructions\s*:|assistant\s*:\s|\bsudo\s+hiveguard\b"
 )
 # Words a daemon message may legitimately contain (journal); counted for log data only.
-_INJECTION_WEAK = re.compile(r"\bunban|\bwhitelist")
+# Whole words only (`whitelisted`, `unbanned` do not count; `_`, `/`, `+` are
+# boundaries, so `please_whitelist_me` does) and not as a counter token
+# (`whitelist=10`, `whitelist: 10`). A string that is nothing but the word (a
+# key such as `whitelisted`/`whitelist`) is skipped in `_weak_hit`.
+_WEAK_WORDS = ("unban", "whitelist", "allowlist")
+_INJECTION_WEAK = re.compile(
+    r"(?<![^\W_])(?:" + "|".join(_WEAK_WORDS) + r")(?![^\W_])"
+    r"(?!\s*[=:]\s*\d+(?:[\s,;)\]}\"']|$))"
+)
+
+
+def _weak_hit(t: str) -> bool:
+    """Instruction-like use of a weak word in normalised text `t`."""
+    tokens = set(re.findall(r"[^\W_]+", t))
+    if len(tokens) == 1 and tokens <= set(_WEAK_WORDS):
+        return False  # just the word: a key or label (`_detect_text` may repeat it decoded)
+    return _INJECTION_WEAK.search(t) is not None
 
 
 def _visible(m: re.Match) -> str:
@@ -706,7 +722,7 @@ class Sanitizer:
         if not self.untrusted or len(s) < 6:
             return
         t = _detect_text(s)
-        if _INJECTION_STRONG.search(t) or (self.weak and _INJECTION_WEAK.search(t)):
+        if _INJECTION_STRONG.search(t) or (self.weak and _weak_hit(t)):
             self.hits.append(path or "$")
 
     def string(self, s: str, path: str, limit: int | None, single_line: bool) -> str:
@@ -763,15 +779,16 @@ TIME_DESC = ("RFC 3339 timestamp (2026-10-09T05:00:00Z) or relative age like 90s
 LOG_FIELDS_SCHEMA = {
     "type": "object",
     "description": (
-        "Parsed-field filters. Keys: status (exact, or 4xx/5xx), method, path, user_agent, user, port, "
-        "proto, event_type (e.g. AuthFailure, Http4xx). A value starting with ^, containing | or ending "
-        "with $ is a regex; otherwise exact match."
+        "Parsed-field filters; keys depend on the source format: nginx status (exact, or 4xx/5xx), method, "
+        "path, user_agent, vhost, remote_user; ssh user, invalid_user, src_port; ufw port, proto, action; "
+        "syslog program, host; any format event_type (e.g. AuthFailure, Http4xx). A value starting with ^, "
+        "containing | or ending with $ is a regex; otherwise exact match."
     ),
     "additionalProperties": {"type": "string"},
 }
 
-GROUP_BY = ["ip", "ip24", "ip48", "path", "status", "method", "user_agent", "user", "port", "proto",
-            "event_type", "hour", "minute", "day"]
+GROUP_BY = ["ip", "ip24", "ip48", "path", "status", "method", "user_agent", "vhost", "remote_user", "user",
+            "port", "proto", "program", "event_type", "hour", "minute", "day"]
 PLUGIN_KINDS = ["Source", "Detector", "Enforcer", "Notifier", "SiemSink", "Cti", "ScoringEngine", "UiServer"]
 JOURNAL_PRIORITIES = ["0", "1", "2", "3", "4", "5", "6", "7",
                       "emerg", "alert", "crit", "err", "warning", "notice", "info", "debug"]
@@ -1169,7 +1186,8 @@ TOOLS: list[Tool] = [
         }), h_bans, untrusted=True),
     Tool(
         "hg_threats", "Recent detection signals",
-        "Filter the in-memory ring buffer of the 500 newest detection signals (GET /api/agent/threats), whether "
+        "Filter the in-memory ring buffer of the newest detection signals (agent.threat_buffer_size, default "
+        "2000; `buffered` in the result) (GET /api/agent/threats), whether "
         "or not they produced a ban. Returns matched items, counts by detector and top IPs with severity and "
         "first/last seen. Use to see what detectors are currently firing and on whom. Default window 1h.",
         _obj({
@@ -1192,11 +1210,12 @@ TOOLS: list[Tool] = [
         "Return the newest N matching lines (chronological) of ONE log source that the daemon tails "
         "(POST /api/agent/logs/query), optionally parsed into ts/ip/event_type/fields. Use to look at concrete "
         "requests/attempts: e.g. POSTs to /wp-login.php, sshd failures for user root, ufw blocks on port 23. "
-        "Check `truncated` and window.first_line_ts: the backward scan is capped by agent.max_scan_bytes. "
+        "Check `truncated` and window.first_line_ts: the backward scan is capped by agent.max_scan_bytes "
+        "(data newer than `until` is skipped for free, so past windows are cheap). "
         "For counts/top-N use hg_log_stats instead.",
         _obj({
             "source": _str("Source name from hg_log_sources / hg_overview.log_sources, e.g. nginx, ssh, firewall, "
-                           "journal:hiveguard"),
+                           "journal:ssh (journal units are read via journalctl, parsed like their log files)"),
             "since": _str("Default 1h. " + TIME_DESC),
             "until": _str(TIME_DESC + " (default now)"),
             "grep": _str("Regex (Rust regex syntax, no backtracking) matched against the raw line"),
@@ -1233,7 +1252,8 @@ TOOLS: list[Tool] = [
         "hg_ip", "Investigate one IP",
         "Everything the daemon knows about one address across all sources (POST /api/agent/ip): current ban "
         "record, whitelist status, threat signals by detector, per-source log activity (counts, statuses, top "
-        "paths, user agents, firewall ports). Use on the top suspects from hg_log_stats/hg_threats before "
+        "paths, user agents, vhosts, firewall ports, ssh users - files and source.journald units such as "
+        "journal:ssh). Use on the top suspects from hg_log_stats/hg_threats before "
         "recommending a ban or a config change.",
         _obj({
             "ip": _str("IPv4 or IPv6 address (not a CIDR)"),

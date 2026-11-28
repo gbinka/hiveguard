@@ -1,4 +1,5 @@
 use std::net::IpAddr;
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::Duration;
 
 use chrono::{DateTime, Utc};
@@ -6,6 +7,7 @@ use dashmap::DashMap;
 use ipnet::IpNet;
 
 use crate::detector::Detector;
+use crate::detectors::netkey::{source_key, FullSweepGate, DEFAULT_IPV6_PREFIX};
 use crate::models::{Action, DetectionSignal, EventType, NormalizedEvent};
 
 /// Request timing detector — identifies bot-like request patterns
@@ -14,6 +16,12 @@ use crate::models::{Action, DetectionSignal, EventType, NormalizedEvent};
 /// Bots tend to have very regular (low stddev) request intervals.
 /// Severity: 40, confidence: 0.5, suggested action: Observe.
 /// Heuristic signal — requires accumulation with other signals.
+///
+/// IPv6 sources are counted per `/ipv6_prefix` (default /64). Memory and
+/// CPU are bounded: each source keeps only its last
+/// `4 × max(min_samples, 2)` timestamps (the stddev is computed over those),
+/// idle sources are swept every 4096 requests, and at most `max_tracked_ips`
+/// sources are tracked (fail-open when full).
 pub struct TimingDetector {
     /// Window size for collecting timestamps.
     window: Duration,
@@ -21,9 +29,21 @@ pub struct TimingDetector {
     min_samples: usize,
     /// Stddev below this threshold (in ms) indicates bot behavior.
     stddev_threshold_ms: f64,
-    /// Per-IP request timestamps.
+    /// Per-source request timestamps (newest last, at most `samples_cap()`).
     timestamps: DashMap<IpAddr, Vec<DateTime<Utc>>>,
+    /// IPv6 aggregation prefix (0/128 = per address).
+    ipv6_prefix: u8,
+    /// Cap of sources tracked at once.
+    max_tracked_ips: usize,
+    events: AtomicU64,
+    full_sweep: FullSweepGate,
 }
+
+/// Default cap of sources tracked at once (plugin key `max_tracked_ips`).
+pub const DEFAULT_MAX_TRACKED_IPS: usize = 50_000;
+
+/// Sweep idle per-source state every this many requests.
+const SWEEP_EVERY: u64 = 4096;
 
 impl TimingDetector {
     pub fn new() -> Self {
@@ -32,6 +52,10 @@ impl TimingDetector {
             min_samples: 10,
             stddev_threshold_ms: 50.0,
             timestamps: DashMap::new(),
+            ipv6_prefix: DEFAULT_IPV6_PREFIX,
+            max_tracked_ips: DEFAULT_MAX_TRACKED_IPS,
+            events: AtomicU64::new(0),
+            full_sweep: FullSweepGate::default(),
         }
     }
 
@@ -41,19 +65,62 @@ impl TimingDetector {
             min_samples,
             stddev_threshold_ms,
             timestamps: DashMap::new(),
+            ipv6_prefix: DEFAULT_IPV6_PREFIX,
+            max_tracked_ips: DEFAULT_MAX_TRACKED_IPS,
+            events: AtomicU64::new(0),
+            full_sweep: FullSweepGate::default(),
         }
     }
 
-    fn ip_to_net(ip: IpAddr) -> IpNet {
-        match ip {
-            IpAddr::V4(v4) => IpNet::V4(ipnet::Ipv4Net::new(v4, 32).unwrap()),
-            IpAddr::V6(v6) => IpNet::V6(ipnet::Ipv6Net::new(v6, 128).unwrap()),
+    /// Count IPv6 sources per this prefix; 0 or 128 = per address.
+    pub fn with_ipv6_prefix(mut self, prefix: u8) -> Self {
+        self.ipv6_prefix = prefix;
+        self
+    }
+
+    /// Cap the number of sources tracked at once (min 1).
+    pub fn with_max_tracked_ips(mut self, max: usize) -> Self {
+        self.max_tracked_ips = max.max(1);
+        self
+    }
+
+    /// Timestamps kept per source: enough for `min_samples` plus history,
+    /// independent of the request rate (the stddev sorts them per event).
+    fn samples_cap(&self) -> usize {
+        self.min_samples.max(2).saturating_mul(4)
+    }
+
+    fn cutoff(&self, now: DateTime<Utc>) -> DateTime<Utc> {
+        now - chrono::Duration::from_std(self.window).unwrap_or(chrono::Duration::seconds(60))
+    }
+
+    fn maybe_sweep(&self, now: DateTime<Utc>) {
+        if self.events.fetch_add(1, Ordering::Relaxed) % SWEEP_EVERY == SWEEP_EVERY - 1 {
+            self.sweep(now);
         }
+    }
+
+    /// Drop sources without a request inside the window.
+    fn sweep(&self, now: DateTime<Utc>) {
+        let cutoff = self.cutoff(now);
+        self.timestamps.retain(|_, v| v.iter().any(|t| *t > cutoff));
+    }
+
+    /// May `key` be tracked? When full, sweeps (at most once per second);
+    /// fails open if the map is still full of live sources.
+    fn admit(&self, key: &IpAddr, now: DateTime<Utc>) -> bool {
+        if self.timestamps.len() < self.max_tracked_ips || self.timestamps.contains_key(key) {
+            return true;
+        }
+        if self.full_sweep.ready() {
+            self.sweep(now);
+        }
+        self.timestamps.len() < self.max_tracked_ips
     }
 
     fn cleanup_old_entries(&self, ip: &IpAddr, now: DateTime<Utc>) {
         if let Some(mut timestamps) = self.timestamps.get_mut(ip) {
-            let cutoff = now - chrono::Duration::from_std(self.window).unwrap_or(chrono::Duration::seconds(60));
+            let cutoff = self.cutoff(now);
             timestamps.retain(|t| *t > cutoff);
             if timestamps.is_empty() {
                 drop(timestamps);
@@ -107,11 +174,21 @@ impl Detector for TimingDetector {
             _ => return None,
         }
 
-        let ip = event.source_ip;
+        let key: IpNet = source_key(event.source_ip, self.ipv6_prefix);
+        let ip = key.addr();
+        self.maybe_sweep(event.timestamp);
         self.cleanup_old_entries(&ip, event.timestamp);
+        if !self.admit(&ip, event.timestamp) {
+            return None;
+        }
 
         let mut timestamps = self.timestamps.entry(ip).or_default();
         timestamps.push(event.timestamp);
+        let cap = self.samples_cap();
+        if timestamps.len() > cap {
+            let excess = timestamps.len() - cap;
+            timestamps.drain(..excess);
+        }
 
         if timestamps.len() < self.min_samples {
             return None;
@@ -120,9 +197,9 @@ impl Detector for TimingDetector {
         let stddev = inter_arrival_stddev(&timestamps)?;
 
         if stddev < self.stddev_threshold_ms {
-            let evidence = format!("{}:timing:stddev={:.1}ms", ip, stddev);
+            let evidence = format!("{}:timing:stddev={:.1}ms", key, stddev);
             Some(DetectionSignal {
-                source_ip: Self::ip_to_net(ip),
+                source_ip: key,
                 severity: 40,
                 confidence: 0.5,
                 reason: format!("Bot-like request timing (stddev={:.1}ms)", stddev),
@@ -396,5 +473,72 @@ mod tests {
             last = d.process(&event);
         }
         assert!(last.is_some());
+    }
+
+    fn nth_ip(i: u32) -> String {
+        std::net::Ipv4Addr::from(u32::from(std::net::Ipv4Addr::new(100, 64, 0, 0)) + i).to_string()
+    }
+
+    #[test]
+    fn flood_of_100k_sources_stays_under_the_cap() {
+        let base = Utc::now();
+        let d = TimingDetector::new().with_max_tracked_ips(1_000);
+        for i in 0..100_000u32 {
+            d.process(&make_http_event_at(&nth_ip(i), base));
+            assert!(d.timestamps.len() <= 1_000);
+        }
+        let d = TimingDetector::new();
+        for i in 0..100_000u32 {
+            d.process(&make_http_event_at(&nth_ip(i), base));
+        }
+        assert!(d.timestamps.len() <= DEFAULT_MAX_TRACKED_IPS);
+    }
+
+    #[test]
+    fn fast_source_keeps_a_bounded_number_of_samples() {
+        let base = Utc::now();
+        let d = TimingDetector::new(); // min_samples 10 -> cap 40
+        for i in 0..10_000 {
+            d.process(&make_http_event_at("100.64.1.1", base + chrono::Duration::milliseconds(i)));
+        }
+        let ip: IpAddr = "100.64.1.1".parse().unwrap();
+        assert_eq!(d.timestamps.get(&ip).unwrap().len(), 40);
+        // Still detects: the cap keeps the newest (regular) samples.
+        assert!(d
+            .process(&make_http_event_at("100.64.1.1", base + chrono::Duration::milliseconds(10_000)))
+            .is_some());
+    }
+
+    #[test]
+    fn sweep_drops_sources_that_left_the_window() {
+        let base = Utc::now();
+        let d = TimingDetector::new(); // window 60 s
+        for i in 0..100u32 {
+            d.process(&make_http_event_at(&nth_ip(i), base));
+        }
+        assert_eq!(d.timestamps.len(), 100);
+        let later = base + chrono::Duration::seconds(120);
+        let probe: IpAddr = "100.65.0.1".parse().unwrap();
+        for _ in 0..SWEEP_EVERY {
+            d.process(&make_http_event_at("100.65.0.1", later));
+            d.timestamps.remove(&probe);
+        }
+        assert_eq!(d.timestamps.len(), 0, "expired sources swept");
+    }
+
+    #[test]
+    fn ipv6_rotation_inside_one_slash64_is_one_source() {
+        let base = Utc::now();
+        let d = TimingDetector::with_config(Duration::from_secs(60), 5, 50.0);
+        let last = (1..=5)
+            .filter_map(|i| {
+                d.process(&make_http_event_at(
+                    &format!("2001:db8:7::{i:x}"),
+                    base + chrono::Duration::milliseconds(i * 100),
+                ))
+            })
+            .last()
+            .expect("regular requests from one /64");
+        assert_eq!(last.source_ip.to_string(), "2001:db8:7::/64");
     }
 }

@@ -25,14 +25,19 @@ SSH_ORIGINAL_COMMAND is ignored (only logged to syslog).
 
 Python >= 3.8, standard library only.
 
-Options / environment (option wins):
-  --token-file PATH   HG_AGENT_TOKEN_FILE   default /etc/hiveguard/agent-token
-  --url URL           HG_AGENT_URL          default http://127.0.0.1:8443
-  --timeout SECS      HG_AGENT_TIMEOUT      default 60 (per request)
-  --no-syslog         HG_AGENT_PROXY_SYSLOG=0
+Options (only from the forced-command line; the environment is ignored, so a
+client cannot redirect the token even if sshd ever passed variables through
+AcceptEnv / PermitUserEnvironment):
+  --token-file PATH   default /etc/hiveguard/agent-token
+  --url URL           default http://127.0.0.1:8443; loopback hosts only
+                      (127.0.0.0/8, ::1, localhost)
+  --timeout SECS      default 60 (per request)
+  --no-syslog
+The request on stdin must arrive within STDIN_TIMEOUT seconds.
 """
 
 import http.client
+import ipaddress
 import json
 import os
 import re
@@ -46,6 +51,7 @@ VERSION = "1.0"
 DEFAULT_TOKEN_FILE = "/etc/hiveguard/agent-token"
 DEFAULT_URL = "http://127.0.0.1:8443"
 DEFAULT_TIMEOUT = 60.0
+STDIN_TIMEOUT = 30                            # seconds to deliver the request
 MAX_REQUEST_BYTES = 1024 * 1024 + 64 * 1024   # whole stdin document
 MAX_BODY_BYTES = 1024 * 1024                  # serialized `body`
 MAX_RESPONSE_BYTES = 64 * 1024 * 1024
@@ -80,12 +86,23 @@ class ProxyError(Exception):
 # --------------------------------------------------------------------------- #
 
 
-def parse_options(argv, env):
+def _is_loopback_host(host):
+    if host.lower() == "localhost":
+        return True
+    try:
+        return ipaddress.ip_address(host).is_loopback
+    except ValueError:
+        return False
+
+
+def parse_options(argv, env=None):
+    # `env` is accepted for backwards compatibility and deliberately ignored:
+    # every option comes from the forced command in authorized_keys.
     opts = {
-        "token_file": env.get("HG_AGENT_TOKEN_FILE") or DEFAULT_TOKEN_FILE,
-        "url": env.get("HG_AGENT_URL") or DEFAULT_URL,
-        "timeout": env.get("HG_AGENT_TIMEOUT") or DEFAULT_TIMEOUT,
-        "syslog": str(env.get("HG_AGENT_PROXY_SYSLOG", "1")).strip().lower() not in ("0", "false", "no", "off"),
+        "token_file": DEFAULT_TOKEN_FILE,
+        "url": DEFAULT_URL,
+        "timeout": DEFAULT_TIMEOUT,
+        "syslog": True,
     }
     i = 0
     while i < len(argv):
@@ -110,6 +127,8 @@ def parse_options(argv, env):
     parts = urllib.parse.urlsplit(str(opts["url"]))
     if parts.scheme not in ("http", "https") or not parts.hostname or parts.query or parts.fragment:
         raise ProxyError(500, "invalid proxy url")
+    if not _is_loopback_host(parts.hostname):
+        raise ProxyError(500, "proxy url must point to a loopback address")
     opts["scheme"] = parts.scheme
     opts["host"] = parts.hostname
     opts["port"] = parts.port or (443 if parts.scheme == "https" else 80)
@@ -352,11 +371,18 @@ def run(argv, stdin, env):
         if original:
             shown = CONTROL_RE.sub("?", original)[:120]
             _syslog(use_syslog, "ignoring SSH_ORIGINAL_COMMAND from %s: %r" % (_client(), shown))
-        req = validate_request(stdin.read(MAX_REQUEST_BYTES + 1))
+        if hasattr(signal, "SIGALRM"):
+            signal.signal(signal.SIGALRM, _alarm)
+            signal.alarm(STDIN_TIMEOUT)  # a client that never sends/closes stdin
+        try:
+            raw = stdin.read(MAX_REQUEST_BYTES + 1)
+        finally:
+            if hasattr(signal, "SIGALRM"):
+                signal.alarm(0)
+        req = validate_request(raw)
         token = read_token(opts["token_file"])
         limit = opts["timeout"] + (req["stream_seconds"] or 0) + 10
         if hasattr(signal, "SIGALRM"):
-            signal.signal(signal.SIGALRM, _alarm)
             signal.alarm(int(limit) + 1)
         try:
             reply = forward(opts, req, token)

@@ -28,6 +28,11 @@ node:
   # default corroboration threshold (2.0) and will NOT be enforced.
   founder_nodes:
     - "REPLACE_WITH_PEER_NODE_FINGERPRINT_HEX_64_CHARS"
+  # Never ban this node's infrastructure: seed addresses (names resolved once
+  # at startup), connected peers pinned by fingerprint or listed above, and
+  # the resolvers of /etc/resolv.conf + /run/systemd/resolve/resolv.conf.
+  # Runtime-only (not stored, not in `whitelist list`); logged at startup.
+  protect_infrastructure: true
 
 whitelist:
   - "127.0.0.0/8"
@@ -123,6 +128,10 @@ trust:
   new_node_threshold_multiplier: 2.0
   max_bans_per_minute: 100
   auto_quarantine_multiplier: 10.0  # >10x median → quarantine
+  # Bans from these detectors stay on this node: never announced to peers
+  # and refused from them. Default: detectors with spoofable evidence
+  # (firewall-logged SYN/UDP); [] replicates them like any other ban.
+  local_only_detectors: [port_scan, port_scan_slow]
 
 enforcement:
   backend: "nftables"           # nftables | ipset | observe_only
@@ -338,11 +347,12 @@ agent:
     - name: nginx_error
       path: /var/log/nginx/error.log
       format: raw                    # nginx | ssh | postfix | ufw | syslog | raw
-  journal_units: [hiveguard]         # readable via GET /api/agent/journal
-  max_scan_bytes: 268435456          # per query, read backwards from EOF (256 MiB)
+  journal_units: [hiveguard]         # readable via GET /api/agent/journal and as source journal:<unit>
+  max_scan_bytes: 268435456          # per query and source (256 MiB); data newer than `until` is skipped, not counted
   max_results: 5000                  # hard cap on items per response
-  journal_timeout_secs: 20
+  journal_timeout_secs: 20           # per journalctl run (journal endpoint and journal:<unit> scans)
   include_rotated: true              # also scan <path>.1 when the window predates the live file
+  threat_buffer_size: 2000           # recent detection signals kept for /api/agent/threats (≈0.4 KiB each, max 50000)
 
 plugins:
   # ── Mandatory: a scoring engine plugin ──────────────────────────────────
@@ -367,11 +377,21 @@ plugins:
       # Cloudflare's published ranges; a list here replaces it, extra_* appends.
       # subnet_escalation_exclude: ["173.245.48.0/20", "104.16.0.0/13", "2606:4700::/32", ...]
       extra_subnet_escalation_exclude: []
+      # Per-detector escalation rules next to the default one (unset fields
+      # inherit the subnet_escalation_* values above), e.g. Basic-Auth stuffing
+      # rotating one address of a /24 every ~2 h:
+      # subnet_escalation_overrides:
+      #   http_auth_failure: { window_secs: 86400, ban_secs: 86400 }
       # Only bans from these detectors count (soft ones such as http_4xx_flood,
       # http_flood and bot_policy are left out). Omit to use the default list.
       # escalation_detectors: [path_probe, scanner_fingerprint, webshell_probe, campaign,
       #   http_login_bruteforce, http_auth_failure, ssh_bruteforce, smtp_bruteforce,
-      #   port_scan, port_scan_slow, honeypot]
+      #   honeypot]
+      # Evidence whose source address may be spoofed (ufw logs a bare SYN):
+      # a ban that needs it is capped, never escalated and kept local
+      # (trust.local_only_detectors). [] = treat every detector as verified.
+      # unverified_source_detectors: [port_scan, port_scan_slow]
+      # unverified_source_max_ban_secs: 3600   # 0 = no ceiling
 
   # ── Mandatory: at least one enforcer plugin ─────────────────────────────
   - id: enforcer.nftables
@@ -381,6 +401,9 @@ plugins:
       batch_interval_secs: 1
 
   # ── At least one log source ─────────────────────────────────────────────
+  # SSH: use source.journald. A file source (source.file.ssh on auth.log)
+  # cannot tell a real sshd line from `logger -t sshd ...` by any local user;
+  # it warns at startup unless `trust_sshd_tag: true` (false = disabled).
   - id: source.journald
     config:
       unit: sshd.service
@@ -394,6 +417,9 @@ plugins:
       long_window_secs: 86400         # slow brute force (1 attempt/h on root)
       long_threshold: 8               # 0 disables the tier
       long_ban_duration_secs: 172800
+      preauth_threshold: 10           # key-only hosts: closes "authenticating user" [preauth]; 0 = off
+      preauth_window_secs: 3600
+      preauth_ban_duration_secs: 86400
   - id: detector.path_probe
     config:
       paths: ["/wp-login.php", "/xmlrpc.php", "/.env", "/phpmyadmin"]   # prefix match
@@ -417,6 +443,8 @@ plugins:
   #     ban_duration_secs: 3600
   #     ignore_statuses: [499]        # client closed the connection
   #     # ignore_paths: ["/apple-touch-icon", "/favicon.ico", ...]   # default list; [] = count all
+  #     max_tracked_ips: 50000        # memory bound (also smtp_bruteforce, timing)
+  #     ipv6_prefix: 64               # IPv6 counted/banned per /64 (0 = per address)
   - id: detector.scanner_fingerprint
     config:
       ban_duration_secs: 259200
@@ -433,6 +461,8 @@ plugins:
   #     subnet_v6_prefix: 64
   #     subnet_threshold: 20
   #     subnet_min_distinct_ips: 5
+  #     subnet_window_secs: 86400     # default window_secs; one burst per address, hours apart
+  #     subnet_ban_duration_secs: 86400
   #     long_window_secs: 86400       # bots staying just below threshold/window
   #     long_threshold: 40            # 0 disables the tier
   #     long_ban_duration_secs: 604800
@@ -445,6 +475,13 @@ plugins:
   #     window_secs: 600
   #     ban_duration_secs: 86400
   #     vhosts: ["panel.node-a.example.org"]
+  #     # Rotating /24 (credentialed 401s only; anonymous browser challenges skipped):
+  #     subnet_threshold: 15          # 0 / absent = off
+  #     subnet_window_secs: 86400
+  #     subnet_min_distinct_ips: 2
+  #     # Many usernames from one source / subnet (nginx $remote_user):
+  #     distinct_users_threshold: 4   # 0 / absent = off
+  #     subnet_distinct_users_threshold: 8
   # Cross-IP login campaign (distributed credential stuffing): one UA hitting
   # POST /wp-login.php|/xmlrpc.php from many IPs → ban every participant.
   # All keys optional; see plugins/detector-campaign/README.md.
@@ -457,6 +494,11 @@ plugins:
       ban_duration_secs: 86400
       extra_ignore_user_agents: []    # added to Googlebot, bingbot, Jetpack, WordPress/, UptimeRobot
       vhost_min_distinct_ips: 0       # >0 also keys by (vhost, endpoint); needs "$host" last in the nginx log
+      # Since 2026-11 (deploy the binary first):
+      # participant_min_requests: 2   # stock-browser UA / vhost key: 1 hit → short ban, 2nd → full ban
+      # single_hit_ban_secs: 3600
+      # ignore_user_agents_asns: [15169, 8075, 13238, 714, 2635]  # UA exemption only from these ASNs (needs GeoIP)
+      # ignore_user_agents_unverified: true                       # no geo_asn → substring alone exempts
   # Webshell/backdoor PHP filename probing, status-code independent (works
   # behind catch-all vhosts). See plugins/detector-webshell-probe/README.md.
   - id: detector.webshell_probe
@@ -469,7 +511,11 @@ plugins:
       ignore_vhosts: []
       shared_path_min_ips: 3          # paths probed by >= 3 other IPs score +1
       shared_path_memory_secs: 259200 # campaign paths / banned probers remembered 72 h
+      # ignore_user_agents_asns: [15169, 8075, 13238, 714, 2635]  # since 2026-11; crawler UA exempt only from these ASNs
+      # ignore_user_agents_unverified: true
   # Port scans from source.firewall; the long tier catches hours-long slow scans.
+  # The source of a blocked SYN is not verified: scoring caps these bans at
+  # 1 h and keeps them off the cluster (unverified_source_detectors).
   - id: detector.port_scan
     config:
       window_secs: 600
@@ -492,6 +538,9 @@ plugins:
   #     fresh_ip_threshold: 30
   #     off_threshold: 10
   #     cooldown_secs: 900
+  #     warmup_secs: 300                   # default = window_secs; no flag right after start
+  #     exclude_networks: []               # e.g. a search engine's crawler CIDRs
+  #     exclude_user_agents: []            # regexes, spoofable — prefer networks
   #     flag_file: /run/hiveguard/under_attack
 
   # ── UI server plugins ───────────────────────────────────────────────────

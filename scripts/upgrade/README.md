@@ -58,6 +58,12 @@ the `input` layout; it refuses to start when the configuration contains
 `prerouting_hook` but the old executable does not know that key (remove the key
 first: such builds reject unknown plugin keys at startup).
 
+The only other rule tolerated is the one created by `enforcer.nftables` with
+`accept_outbound_replies: true`: exactly one `ct state established,related ct
+direction reply accept` as the first rule of `input` (`upgrade.py` and
+`simulate.py`). Anything else in a managed chain is still a "Foreign rule". A
+rollback's restored `input` layout omits it; the old daemon does not create it.
+
 The operator runs, from an SSH shell on the intended host:
 
 ```sh

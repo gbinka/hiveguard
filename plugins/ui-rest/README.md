@@ -62,7 +62,7 @@ plugins:
 | `GET`    | `/api/peers`                  | yes    | `{"peers":[…]}` (empty until PeerManager is wired in).  |
 | `GET`    | `/api/bots`                   | yes    | `{"bots":[…]}` registry stats (503 if disabled).        |
 | `POST`   | `/api/bots/{name}/policy`     | yes    | Set policy — body: `{"policy":"allow\|block\|monitor"}`. |
-| `GET`    | `/api/config`                 | yes    | `{"content":"<yaml>"}` — config file with secrets (`auth_token`, `token`, `password`, `*_key` …) replaced by `"<redacted>"`; `${env:…}`/`${file:…}` placeholders shown as-is. |
+| `GET`    | `/api/config`                 | yes    | `{"content":"<yaml>"}` — config file with secrets (`auth_token`, `token`, `password`, `auth_header`, `webhook_url`, `amqp_url`, `*_key` …, `Bearer …` values, URL `user:pass@`) replaced by `<redacted>`, same number of lines (docs/AGENT_API.md §3.11a); `${env:…}`/`${file:…}` placeholders shown as-is. |
 | `PUT`    | `/api/config`                 | yes    | Replace config — body: `{"content":"<yaml>"}`. Validated **without** expanding placeholders; refused (400) when it contains `<redacted>`, or a `${file:}` outside `/etc/hiveguard/` / `/run/credentials/` or a missing file / unset `${env:}`. |
 | `GET`    | `/api/config/detectors`       | yes    | Effective detector config as JSON.                      |
 | `PUT`    | `/api/config/detectors`       | yes    | Replace the `detectors:` block — body: detectors JSON.  |
@@ -104,8 +104,10 @@ An `Authorization: Bearer` header also works for non-browser clients. A
 strings end up in access and proxy logs.
 
 **Read-only agent token.** When the daemon's `agent.read_token_file` names a
-readable, non-empty file, its content is a second, read-only token: every
-`GET` (except `/api/fail2ban/preview`), the read-only agent `POST`s
+readable, non-empty file, its content is a second, read-only token: the
+`GET` routes listed in `READ_ONLY_GETS` in `src/auth.rs` (all current `GET`
+routes except `/api/fail2ban/preview`; a new route is admin-only until it is
+listed there), the read-only agent `POST`s
 (`/api/agent/logs/query`, `/api/agent/logs/stats`, `/api/agent/ip`,
 `/api/agent/config/validate`) and both streams. Every other request →
 `403 {"error": "read-only token: …"}`. Give AI agents this token, never

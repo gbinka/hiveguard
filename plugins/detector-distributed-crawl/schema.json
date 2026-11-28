@@ -16,6 +16,9 @@
     "require_no_referer": { "type": "boolean", "description": "Count only requests without a Referer. Needs a parser that fills metadata 'referer' (the built-in nginx parser does not yet). Default false." },
     "ipv6_prefix": { "type": "integer", "minimum": 0, "maximum": 128, "description": "IPv6 sources are counted per this prefix (0 = per address, else 48..128). Default 64." },
     "flag_file": { "type": "string", "description": "File created (atomically, mode 0644) while under attack and removed afterwards; empty string = no file. Default /run/hiveguard/under_attack." },
-    "eval_interval_secs": { "type": "integer", "minimum": 1, "maximum": 300, "description": "How often the state is evaluated and the gauge refreshed. Default 5." }
+    "eval_interval_secs": { "type": "integer", "minimum": 1, "maximum": 300, "description": "How often the state is evaluated and the gauge refreshed. Default 5." },
+    "warmup_secs": { "type": "integer", "minimum": 0, "maximum": 2592000, "description": "After start the fresh-IP memory is empty and every client looks fresh: for this long the state cannot switch on (the gauge still counts); candidates first seen during the warm-up are discarded when it ends. 0 = no warm-up. Default window_secs." },
+    "exclude_networks": { "type": "array", "items": { "type": "string", "minLength": 1 }, "description": "Source networks (CIDR or address) never counted as fresh, e.g. a search engine's crawler ranges. The daemon whitelist (incl. private/loopback ranges) is always excluded. Default []." },
+    "exclude_user_agents": { "type": "array", "items": { "type": "string", "minLength": 1 }, "description": "Regexes matched against the User-Agent (metadata user_agent); a match is never counted as fresh. Spoofable: prefer exclude_networks. Default []." }
   }
 }

@@ -6,9 +6,17 @@
     "statuses": { "type": "array", "items": { "type": "integer", "minimum": 100, "maximum": 599 }, "minItems": 1, "uniqueItems": true, "description": "Response statuses counted as failed authentication. Default [401]." },
     "paths": { "type": "array", "items": { "type": "string", "minLength": 1 }, "description": "Count only requests whose path starts with one of these prefixes. Default [] = every path." },
     "vhosts": { "type": "array", "items": { "type": "string", "minLength": 1 }, "description": "Count only these vhosts (nginx $host logged as metadata vhost; case-insensitive exact). Default [] = every vhost. Requests without a vhost never match a non-empty list." },
-    "threshold": { "type": "integer", "minimum": 0, "maximum": 1000000, "description": "Failures from one source within window_secs that ban it; 0 disables the detector. Default 10." },
-    "window_secs": { "type": "integer", "minimum": 1, "maximum": 604800, "description": "Sliding window. Default 600." },
+    "threshold": { "type": "integer", "minimum": 0, "maximum": 1000000, "description": "Failures from one source within window_secs that ban it; 0 disables the per-source count (the detector is inert when every tier is 0). Default 10." },
+    "window_secs": { "type": "integer", "minimum": 1, "maximum": 604800, "description": "Sliding window of threshold and distinct_users_threshold. Default 600." },
     "ban_duration_secs": { "type": "integer", "minimum": 1, "maximum": 31536000, "description": "Ban duration. Default 86400." },
-    "ipv6_prefix": { "type": "integer", "minimum": 0, "maximum": 128, "description": "IPv6 sources are counted and banned per this prefix. 0 or 128 = per address; otherwise 48..128. Default 64." }
+    "ipv6_prefix": { "type": "integer", "minimum": 0, "maximum": 128, "description": "IPv6 sources are counted and banned per this prefix. 0 or 128 = per address; otherwise 48..128. Default 64." },
+    "subnet_threshold": { "type": "integer", "minimum": 0, "maximum": 1000000, "description": "Credentialed failures (remote_user not '-') from one subnet within subnet_window_secs, from at least subnet_min_distinct_ips addresses, that ban the whole subnet. 0 = off (default)." },
+    "subnet_window_secs": { "type": "integer", "minimum": 60, "maximum": 604800, "description": "Window of the subnet tiers. Default 86400 (24 h)." },
+    "subnet_ban_duration_secs": { "type": "integer", "minimum": 1, "maximum": 31536000, "description": "Ban duration of a subnet signal. Default: ban_duration_secs." },
+    "subnet_v4_prefix": { "type": "integer", "minimum": 0, "maximum": 32, "description": "IPv4 subnet of the subnet tiers; 0 = no IPv4 aggregation. Allowed 0 or 16..32. Default 24 (peers replicate at most a /24)." },
+    "subnet_v6_prefix": { "type": "integer", "minimum": 0, "maximum": 128, "description": "IPv6 subnet of the subnet tiers; 0 = no IPv6 aggregation. Allowed 0 or 48..128. Default 64." },
+    "subnet_min_distinct_ips": { "type": "integer", "minimum": 1, "maximum": 65536, "description": "Distinct source addresses a subnet tier needs before it fires (one noisy host never bans its neighbours). Default 3." },
+    "distinct_users_threshold": { "type": "integer", "minimum": 0, "maximum": 65536, "description": "Distinct Basic-Auth usernames (nginx $remote_user) from one source within window_secs that ban it. 0 = off (default)." },
+    "subnet_distinct_users_threshold": { "type": "integer", "minimum": 0, "maximum": 65536, "description": "Distinct usernames from one subnet within subnet_window_secs (from at least subnet_min_distinct_ips addresses) that ban the subnet. 0 = off (default)." }
   }
 }

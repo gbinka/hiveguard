@@ -10,6 +10,19 @@
     "prerouting_hook": {
       "type": "boolean",
       "description": "Also drop banned sources in an inet prerouting chain (priority -300, before DNAT) so Docker-published ports are covered. Default false."
+    },
+    "incremental_updates": {
+      "type": "boolean",
+      "description": "Apply a single ban/unban as one add/delete element transaction instead of rewriting all sets; any error falls back to a full sync. Default true."
+    },
+    "ban_count_warn_threshold": {
+      "type": "integer",
+      "minimum": 0,
+      "description": "Log a WARN once when the number of active bans exceeds this value (re-armed below 90%). Alarm only: bans are never refused. 0 disables. Default 50000."
+    },
+    "accept_outbound_replies": {
+      "type": "boolean",
+      "description": "Put 'ct state established,related ct direction reply accept' before the input drop rules so a (possibly spoofed-source) ban never cuts replies to connections this host opened. Not effective in the prerouting chain. Default false."
     }
   }
 }

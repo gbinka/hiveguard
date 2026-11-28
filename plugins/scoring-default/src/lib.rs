@@ -16,7 +16,13 @@
 //! Subnets overlapping `subnet_escalation_exclude` (default: the published
 //! Cloudflare ranges, plus `extra_subnet_escalation_exclude`) are never
 //! escalated: one /24 of an anycast / proxy network carries traffic of many
-//! unrelated clients. Host bans inside them are unaffected.
+//! unrelated clients. Host bans inside them are unaffected. The same list
+//! drops detector signals that ask for a subnet ban inside such a network
+//! (`http_auth_failure` / `http_login_bruteforce` subnet tiers, `http_flood`).
+//!
+//! `subnet_escalation_overrides` adds per-detector rules (own window, ban,
+//! min hosts) next to the default one, e.g. a 24 h window for
+//! `http_auth_failure` only.
 //!
 //! Both only count decisions with at least one signal from a detector in
 //! `escalation_detectors` (attack detectors by default; volume/heuristic
@@ -29,7 +35,7 @@
 //! is treated as a first offence. Entries are swept once their window has
 //! passed and the maps are capped.
 
-use std::collections::{BTreeSet, HashSet, VecDeque};
+use std::collections::{BTreeMap, BTreeSet, HashSet, VecDeque};
 use std::net::IpAddr;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::Mutex;
@@ -64,10 +70,12 @@ pub const DEFAULT_ESCALATION_DETECTORS: &[&str] = &[
     "http_auth_failure",
     "ssh_bruteforce",
     "smtp_bruteforce",
-    "port_scan",
-    "port_scan_slow",
     "honeypot",
 ];
+
+/// Ceiling of a ban that rests only on unverified-source evidence
+/// (`unverified_source_max_ban_secs`).
+pub const DEFAULT_UNVERIFIED_SOURCE_MAX_BAN_SECS: u64 = 3600;
 
 /// Networks never escalated to a subnet ban by default: the published
 /// Cloudflare IPv4 / IPv6 ranges (<https://www.cloudflare.com/ips/>).
@@ -104,6 +112,12 @@ const HISTORY_MAX: usize = 200_000;
 const SUBNETS_MAX: usize = 100_000;
 /// Housekeeping cadence, in decisions.
 const SWEEP_EVERY: u64 = 1024;
+/// Sweep of stale signal buckets, in evaluations (every recorded signal is
+/// evaluated). Bans prune only their own bucket, so sub-threshold signals of
+/// rotating sources would otherwise stay in memory for good.
+const SIGNAL_SWEEP_EVERY: u64 = 1024;
+/// Hard cap of signal buckets; above it the lowest-scoring buckets go.
+const SIGNALS_MAX: usize = 200_000;
 /// IPv6 hosts are counted per /64 for subnet escalation (one subscriber).
 const V6_HOST_PREFIX: u8 = 64;
 
@@ -148,6 +162,40 @@ struct Config {
     /// Appended to `subnet_escalation_exclude` (or to the defaults).
     #[serde(default)]
     extra_subnet_escalation_exclude: Vec<String>,
+    /// Per-detector escalation rules (window / ban / min hosts) evaluated
+    /// next to the default rule, e.g. a 24 h window for `http_auth_failure`
+    /// only (a 24 h window for every detector would escalate CGNAT pools).
+    #[serde(default)]
+    subnet_escalation_overrides: BTreeMap<String, EscalationOverride>,
+    /// Detectors whose source address is not verified (spoofable). A ban
+    /// that needs their signals to reach the threshold is capped, never
+    /// escalated and named after them (so the cluster keeps it local).
+    #[serde(default = "default_unverified_detectors")]
+    unverified_source_detectors: Vec<String>,
+    /// Ceiling of such a ban (0 = no ceiling).
+    #[serde(default = "default_unverified_max_ban")]
+    unverified_source_max_ban_secs: u64,
+}
+
+/// One entry of `subnet_escalation_overrides`; unset fields inherit the
+/// global `subnet_escalation_*` value.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct EscalationOverride {
+    #[serde(default)]
+    window_secs: Option<u64>,
+    #[serde(default)]
+    ban_secs: Option<u64>,
+    #[serde(default)]
+    min_hosts: Option<u32>,
+}
+
+/// A subnet escalation rule in effect for one detector (or the default).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+struct EscalationRule {
+    window_secs: u64,
+    ban_secs: u64,
+    min_hosts: usize,
 }
 
 fn default_window() -> u64 { 1800 }
@@ -167,6 +215,14 @@ fn default_escalation_detectors() -> Vec<String> {
         .map(|s| s.to_string())
         .collect()
 }
+
+fn default_unverified_detectors() -> Vec<String> {
+    hiveguard_core::models::UNVERIFIED_SOURCE_DETECTORS
+        .iter()
+        .map(|s| s.to_string())
+        .collect()
+}
+fn default_unverified_max_ban() -> u64 { DEFAULT_UNVERIFIED_SOURCE_MAX_BAN_SECS }
 
 fn default_esc_exclude() -> Vec<String> {
     DEFAULT_SUBNET_ESCALATION_EXCLUDE
@@ -235,12 +291,17 @@ pub struct DefaultScoringPlugin {
     manifest: PluginManifest,
     config: Config,
     signals: DashMap<IpAddr, Vec<DetectionSignal>>,
+    /// Evaluations so far (cadence of `maybe_sweep_signals`).
+    evaluations: AtomicU64,
     offences: DashMap<IpNet, Offence>,
     subnets: DashMap<IpNet, VecDeque<SubnetHit>>,
     /// Parsed `subnet_escalation_exclude` + `extra_…`.
     escalation_exclude: Vec<IpNet>,
     followups: Mutex<Vec<BanDecision>>,
     decisions: AtomicU64,
+    /// Detector subnet signals dropped because the subnet overlaps
+    /// `escalation_exclude` (tests / introspection).
+    excluded_subnet_signals: AtomicU64,
 }
 
 fn chrono_dur(d: Duration) -> chrono::Duration {
@@ -287,10 +348,12 @@ impl DefaultScoringPlugin {
             escalation_exclude: parse_exclude(&config).unwrap_or_default(),
             config,
             signals: DashMap::new(),
+            evaluations: AtomicU64::new(0),
             offences: DashMap::new(),
             subnets: DashMap::new(),
             followups: Mutex::new(Vec::new()),
             decisions: AtomicU64::new(0),
+            excluded_subnet_signals: AtomicU64::new(0),
         }
     }
 
@@ -315,6 +378,33 @@ impl DefaultScoringPlugin {
             )));
         }
         parse_exclude(&config).map_err(PluginError::ConfigValidation)?;
+        for (detector, ov) in &config.subnet_escalation_overrides {
+            let err = |msg: String| {
+                PluginError::ConfigValidation(format!(
+                    "subnet_escalation_overrides.{detector}: {msg}"
+                ))
+            };
+            if !config.escalation_detectors.contains(detector) {
+                return Err(err(
+                    "detector is not in escalation_detectors, its bans never count".into(),
+                ));
+            }
+            if let Some(w) = ov.window_secs {
+                if !(60..=604_800).contains(&w) {
+                    return Err(err(format!("window_secs must be 60..=604800, got {w}")));
+                }
+            }
+            if let Some(b) = ov.ban_secs {
+                if !(60..=31_536_000).contains(&b) {
+                    return Err(err(format!("ban_secs must be 60..=31536000, got {b}")));
+                }
+            }
+            if ov.min_hosts == Some(0) {
+                return Err(err(
+                    "min_hosts must be >= 1 (remove the detector from escalation_detectors to exclude it)".into(),
+                ));
+            }
+        }
         Ok(config)
     }
 
@@ -323,6 +413,59 @@ impl DefaultScoringPlugin {
         self.escalation_exclude
             .iter()
             .any(|ex| ex.contains(subnet) || subnet.contains(ex))
+    }
+
+    /// A detector signal scoped wider than one host (IPv4 below /32, IPv6
+    /// below the /64 subscriber prefix) inside an excluded network: such a
+    /// subnet ban would hit unrelated clients of an anycast / proxy range,
+    /// exactly like an escalation (the member hosts are still banned through
+    /// their own host signals).
+    fn excluded_subnet_signal(&self, net: &IpNet) -> bool {
+        let wider_than_host = match net {
+            IpNet::V4(n) => n.prefix_len() < 32,
+            IpNet::V6(n) => n.prefix_len() < V6_HOST_PREFIX,
+        };
+        wider_than_host && self.escalation_excluded(&net.trunc())
+    }
+
+    /// The default escalation rule (`subnet_escalation_*`).
+    fn default_rule(&self) -> EscalationRule {
+        EscalationRule {
+            window_secs: self.config.subnet_escalation_window_secs,
+            ban_secs: self.config.subnet_escalation_ban_secs,
+            min_hosts: self.config.subnet_escalation_min_hosts as usize,
+        }
+    }
+
+    /// The override rule of `detector`, if it has one.
+    fn override_rule(&self, detector: &str) -> Option<EscalationRule> {
+        let ov = self.config.subnet_escalation_overrides.get(detector)?;
+        let d = self.default_rule();
+        Some(EscalationRule {
+            window_secs: ov.window_secs.unwrap_or(d.window_secs),
+            ban_secs: ov.ban_secs.unwrap_or(d.ban_secs),
+            min_hosts: ov.min_hosts.map_or(d.min_hosts, |m| m as usize),
+        })
+    }
+
+    /// How long a subnet hit of `detector` is kept: it counts for the
+    /// default rule for `subnet_escalation_window_secs` and for its own
+    /// override rule for that rule's window.
+    fn hit_retention_secs(&self, detector: &str) -> u64 {
+        let d = self.config.subnet_escalation_window_secs;
+        self.override_rule(detector)
+            .map_or(d, |r| r.window_secs.max(d))
+    }
+
+    /// Longest retention of any hit (sweeping).
+    fn max_retention_secs(&self) -> u64 {
+        self.config
+            .subnet_escalation_overrides
+            .values()
+            .filter_map(|o| o.window_secs)
+            .chain(std::iter::once(self.config.subnet_escalation_window_secs))
+            .max()
+            .unwrap_or(self.config.subnet_escalation_window_secs)
     }
 
     fn prune_signals(&self, ip: IpAddr, now: DateTime<Utc>) {
@@ -353,7 +496,25 @@ impl DefaultScoringPlugin {
             return None;
         }
 
-        let ban_duration = bucket
+        // Unverified-source evidence (spoofable, e.g. firewall-logged SYNs)
+        // counts towards the threshold, but when verified evidence suffices
+        // on its own the decision is built from it alone; otherwise the ban
+        // is "unverified": capped, never escalated, named after the
+        // unverified detector (see `unverified_source_detectors`).
+        let is_unverified =
+            |s: &DetectionSignal| self.config.unverified_source_detectors.contains(&s.detector_name);
+        let verified_severity: u32 = bucket
+            .iter()
+            .filter(|s| !is_unverified(s))
+            .map(weighted_severity)
+            .sum();
+        let unverified = verified_severity < self.config.ban_severity_threshold;
+        let basis: Vec<&DetectionSignal> = bucket
+            .iter()
+            .filter(|s| unverified || !is_unverified(s))
+            .collect();
+
+        let mut ban_duration = basis
             .iter()
             .filter_map(|s| match s.suggested_action {
                 Action::Ban(d) => Some(d),
@@ -363,9 +524,11 @@ impl DefaultScoringPlugin {
             .max()
             .unwrap_or_else(|| Duration::from_secs(self.config.default_ban_duration_secs));
 
-        let best_signal = bucket
+        let best_signal = basis
             .iter()
+            .filter(|s| !unverified || is_unverified(s))
             .max_by_key(|s| s.severity)
+            .copied()
             .cloned()?;
 
         // Preserve the broadest subnet scope requested by any accumulated
@@ -374,23 +537,40 @@ impl DefaultScoringPlugin {
         // ban only the network address and let the rest of the subnet through.
         // Pick the smallest prefix length (widest network) so a subnet ban
         // wins over per-host bans that share the same bucket key.
-        let subject = bucket
+        let subject = basis
             .iter()
             .map(|s| s.source_ip)
             .min_by_key(|net| net.prefix_len())
             .unwrap_or_else(|| ip_to_net(ip));
 
-        // Only attack detectors count as offences (see module docs).
-        let escalating_detector = bucket
-            .iter()
-            .filter(|s| self.config.escalation_detectors.contains(&s.detector_name))
-            .max_by_key(|s| s.severity)
-            .map(|s| s.detector_name.clone());
+        // Only attack detectors count as offences (see module docs); a ban
+        // on spoofable evidence alone never does.
+        let escalating_detector = if unverified {
+            None
+        } else {
+            basis
+                .iter()
+                .filter(|s| self.config.escalation_detectors.contains(&s.detector_name))
+                .max_by_key(|s| s.severity)
+                .map(|s| s.detector_name.clone())
+        };
+        drop(basis);
 
-        let reason = format!(
+        let mut reason = format!(
             "Accumulated severity {} (threshold {}) for {}",
             total_severity, self.config.ban_severity_threshold, subject
         );
+        if unverified {
+            let cap = self.config.unverified_source_max_ban_secs;
+            if cap > 0 && ban_duration.as_secs() > cap {
+                ban_duration = Duration::from_secs(cap);
+            }
+            reason.push_str(&format!(
+                "; unverified source ({}: address may be spoofed), ban {}, no escalation",
+                best_signal.detector_name,
+                fmt_secs(ban_duration.as_secs()),
+            ));
+        }
 
         let source = BanSource::LocalDetector(best_signal.detector_name.clone());
         bucket.clear();
@@ -512,28 +692,65 @@ impl DefaultScoringPlugin {
             }
             _ => host,
         };
-        let cutoff =
-            now - chrono::Duration::seconds(self.config.subnet_escalation_window_secs as i64);
-        let cap = min_hosts * 4 + 16;
+        let max_min_hosts = self
+            .config
+            .subnet_escalation_overrides
+            .keys()
+            .filter_map(|d| self.override_rule(d))
+            .map(|r| r.min_hosts)
+            .chain(std::iter::once(min_hosts))
+            .max()
+            .unwrap_or(min_hosts);
+        let cap = max_min_hosts * 4 + 16;
         let mut window = self.subnets.entry(subnet).or_default();
         window.push_back(SubnetHit {
             at: now,
             host,
             detector,
         });
-        while window.front().is_some_and(|h| h.at < cutoff) || window.len() > cap {
+        window.retain(|h| {
+            now - h.at <= chrono::Duration::seconds(self.hit_retention_secs(&h.detector) as i64)
+        });
+        while window.len() > cap {
             window.pop_front();
         }
-        let hosts: HashSet<IpNet> = window.iter().map(|h| h.host).collect();
-        if hosts.len() < min_hosts {
-            return None;
+
+        // The default rule counts every hit inside the default window (the
+        // behaviour without overrides); each override rule counts only its
+        // detector's hits inside its own window. The longest ban wins.
+        let in_rule = |h: &SubnetHit, rule: &EscalationRule, only: Option<&str>| {
+            only.is_none_or(|d| h.detector == d)
+                && now - h.at <= chrono::Duration::seconds(rule.window_secs as i64)
+        };
+        let default_rule = self.default_rule();
+        let rules = std::iter::once((None, default_rule)).chain(
+            self.config
+                .subnet_escalation_overrides
+                .keys()
+                .filter_map(|d| Some((Some(d.as_str()), self.override_rule(d)?))),
+        );
+        let mut fired: Option<(EscalationRule, usize, BTreeSet<&str>)> = None;
+        for (only, rule) in rules {
+            let hits = window.iter().filter(|h| in_rule(h, &rule, only));
+            let hosts: HashSet<IpNet> = hits.clone().map(|h| h.host).collect();
+            if hosts.len() < rule.min_hosts {
+                continue;
+            }
+            if fired
+                .as_ref()
+                .is_some_and(|(r, _, _)| r.ban_secs >= rule.ban_secs)
+            {
+                continue;
+            }
+            let detectors: BTreeSet<&str> = hits.map(|h| h.detector.as_str()).collect();
+            fired = Some((rule, hosts.len(), detectors));
         }
-        let detectors: BTreeSet<&str> = window.iter().map(|h| h.detector.as_str()).collect();
+        let (rule, host_count, detectors) = fired?;
         let reason = format!(
             "Subnet escalation: {} hosts of {} banned within {} ({})",
-            hosts.len(),
+            host_count,
             subnet,
-            fmt_secs(self.config.subnet_escalation_window_secs),
+            fmt_secs(rule.window_secs),
             detectors.into_iter().collect::<Vec<_>>().join(", "),
         );
         drop(window);
@@ -553,7 +770,7 @@ impl DefaultScoringPlugin {
         }
         let mut subnet_decision = BanDecision {
             subject: subnet,
-            duration: Duration::from_secs(self.config.subnet_escalation_ban_secs),
+            duration: Duration::from_secs(rule.ban_secs),
             reason,
             severity: decision.severity,
             evidence_hash,
@@ -579,8 +796,7 @@ impl DefaultScoringPlugin {
             // Still too many: keep only subjects whose ban is active.
             self.offences.retain(|_, o| o.until >= now);
         }
-        let esc_cutoff =
-            now - chrono::Duration::seconds(self.config.subnet_escalation_window_secs as i64);
+        let esc_cutoff = now - chrono::Duration::seconds(self.max_retention_secs() as i64);
         self.subnets
             .retain(|_, w| w.back().is_some_and(|h| h.at >= esc_cutoff));
         if self.subnets.len() > SUBNETS_MAX {
@@ -590,6 +806,53 @@ impl DefaultScoringPlugin {
             now - chrono::Duration::seconds(self.config.accumulation_window_secs as i64);
         self.signals
             .retain(|_, b| b.iter().any(|s| s.timestamp >= signal_cutoff));
+    }
+
+    /// Every [`SIGNAL_SWEEP_EVERY`] evaluations: [`Self::sweep_signals`].
+    fn maybe_sweep_signals(&self, now: DateTime<Utc>) {
+        let n = self.evaluations.fetch_add(1, Ordering::Relaxed);
+        if n % SIGNAL_SWEEP_EVERY == SIGNAL_SWEEP_EVERY - 1 {
+            self.sweep_signals(now);
+        }
+    }
+
+    /// Drop signals older than the accumulation window and empty buckets;
+    /// if more than [`SIGNALS_MAX`] buckets remain, keep the 3/4 of the cap
+    /// with the highest accumulated score (closest to a ban).
+    fn sweep_signals(&self, now: DateTime<Utc>) {
+        let cutoff = now
+            - chrono::Duration::from_std(Duration::from_secs(self.config.accumulation_window_secs))
+                .unwrap_or(chrono::Duration::zero());
+        self.signals.retain(|_, b| {
+            b.retain(|s| s.timestamp >= cutoff);
+            !b.is_empty()
+        });
+        if self.signals.len() <= SIGNALS_MAX {
+            return;
+        }
+        let keep = SIGNALS_MAX * 3 / 4;
+        let mut scores: Vec<u32> = self
+            .signals
+            .iter()
+            .map(|e| e.value().iter().map(weighted_severity).sum())
+            .collect();
+        let idx = scores.len() - keep;
+        let (_, min_kept, above) = scores.select_nth_unstable(idx);
+        let min_kept = *min_kept;
+        // Ties at `min_kept` (typically many one-signal buckets) are kept
+        // only up to `keep` in total.
+        let mut ties_left = keep - above.iter().filter(|s| **s > min_kept).count();
+        self.signals.retain(|_, b| {
+            let score: u32 = b.iter().map(weighted_severity).sum();
+            if score > min_kept {
+                return true;
+            }
+            if score == min_kept && ties_left > 0 {
+                ties_left -= 1;
+                return true;
+            }
+            false
+        });
     }
 }
 
@@ -613,12 +876,20 @@ impl Plugin for DefaultScoringPlugin {
 #[async_trait]
 impl ScoringEnginePlugin for DefaultScoringPlugin {
     fn record(&self, signal: DetectionSignal) {
+        // A detector asking for a subnet ban inside an excluded network
+        // (default: Cloudflare) is ignored, like a subnet escalation there.
+        if self.excluded_subnet_signal(&signal.source_ip) {
+            self.excluded_subnet_signals.fetch_add(1, Ordering::Relaxed);
+            return;
+        }
         let ip = signal.source_ip.addr();
         self.signals.entry(ip).or_default().push(signal);
     }
 
     fn evaluate(&self, ip: IpAddr) -> Option<BanDecision> {
-        self.evaluate_at(ip, Utc::now())
+        let now = Utc::now();
+        self.maybe_sweep_signals(now);
+        self.evaluate_at(ip, now)
     }
 
     fn take_followup_decisions(&self) -> Vec<BanDecision> {
@@ -1176,7 +1447,7 @@ mod tests {
         assert!(e.take_followup_decisions().is_empty());
         // Three more /64s of the same /48 (four in total).
         for n in 2..=4u8 {
-            ban(&e, &format!("2001:db8:5:{n:x}::/64"), "port_scan", 3600, t0);
+            ban(&e, &format!("2001:db8:5:{n:x}::/64"), "scanner_fingerprint", 3600, t0);
         }
         let f = e.take_followup_decisions();
         assert_eq!(f.len(), 1);
@@ -1355,6 +1626,208 @@ mod tests {
         .is_err());
     }
 
+    /// Production 2026-11: Basic-Auth stuffing sent the next address of a
+    /// /24 about every 2 h; the 1 h escalation window never saw 4 hosts. An
+    /// override gives http_auth_failure a 24 h window without touching the
+    /// other detectors (CGNAT pools collect unrelated path_probe bans over a
+    /// day).
+    #[test]
+    fn override_window_and_ban_apply_only_to_their_detector() {
+        let e = engine(serde_json::json!({
+            "subnet_escalation_overrides": {
+                "http_auth_failure": { "window_secs": 86400, "ban_secs": 86400 }
+            }
+        }));
+        let t0 = Utc::now();
+        let every_2h = |i: u8| t0 + chrono::Duration::hours(2 * i as i64);
+        for i in 1..=3u8 {
+            ban(
+                &e,
+                &format!("100.64.91.{i}"),
+                "http_auth_failure",
+                86_400,
+                every_2h(i),
+            );
+            ban(
+                &e,
+                &format!("100.64.92.{i}"),
+                "path_probe",
+                86_400,
+                every_2h(i),
+            );
+            assert!(e.take_followup_decisions().is_empty(), "host {i}");
+        }
+        ban(&e, "100.64.92.4", "path_probe", 86_400, every_2h(4));
+        assert!(
+            e.take_followup_decisions().is_empty(),
+            "path_probe keeps the 1 h window"
+        );
+        ban(&e, "100.64.91.4", "http_auth_failure", 86_400, every_2h(4));
+        let f = e.take_followup_decisions();
+        assert_eq!(f.len(), 1);
+        assert_eq!(f[0].subject.to_string(), "100.64.91.0/24");
+        assert_eq!(f[0].duration, Duration::from_secs(86_400));
+        assert!(
+            f[0].reason.contains("4 hosts")
+                && f[0].reason.contains("within 1d (http_auth_failure)"),
+            "{}",
+            f[0].reason
+        );
+    }
+
+    #[test]
+    fn override_min_hosts_and_the_default_rule_coexist() {
+        let e = engine(serde_json::json!({
+            "subnet_escalation_overrides": {
+                "http_auth_failure": { "min_hosts": 2, "window_secs": 86400 }
+            }
+        }));
+        let t0 = Utc::now();
+        ban(&e, "100.64.93.1", "http_auth_failure", 86_400, t0);
+        assert!(e.take_followup_decisions().is_empty());
+        // Another detector's ban in the same /24 does not satisfy the
+        // override rule (it counts only http_auth_failure hosts) …
+        ban(
+            &e,
+            "100.64.93.2",
+            "path_probe",
+            86_400,
+            t0 + chrono::Duration::hours(5),
+        );
+        assert!(e.take_followup_decisions().is_empty());
+        // … a second http_auth_failure host 10 h later does; the ban
+        // inherits the default 6 h.
+        ban(
+            &e,
+            "100.64.93.3",
+            "http_auth_failure",
+            86_400,
+            t0 + chrono::Duration::hours(10),
+        );
+        let f = e.take_followup_decisions();
+        assert_eq!(f.len(), 1);
+        assert_eq!(f[0].duration, Duration::from_secs(21_600));
+        // The default rule still mixes detectors inside 1 h, 4 hosts.
+        for (i, d) in [
+            "http_auth_failure",
+            "path_probe",
+            "webshell_probe",
+            "ssh_bruteforce",
+        ]
+        .iter()
+        .enumerate()
+        {
+            ban(
+                &e,
+                &format!("100.64.94.{}", i + 1),
+                d,
+                3600,
+                t0 + chrono::Duration::minutes(i as i64),
+            );
+        }
+        let f = e.take_followup_decisions();
+        assert_eq!(f.len(), 1);
+        assert!(f[0].reason.contains("within 1h"), "{}", f[0].reason);
+    }
+
+    #[test]
+    fn longest_ban_wins_when_several_rules_fire() {
+        let e = engine(serde_json::json!({
+            "subnet_escalation_overrides": {
+                "http_login_bruteforce": { "ban_secs": 172800 }
+            }
+        }));
+        let t0 = Utc::now();
+        for i in 1..=4u8 {
+            ban(
+                &e,
+                &format!("100.64.95.{i}"),
+                "http_login_bruteforce",
+                86_400,
+                t0,
+            );
+        }
+        let f = e.take_followup_decisions();
+        assert_eq!(f[0].duration, Duration::from_secs(172_800));
+    }
+
+    #[test]
+    fn override_config_validation() {
+        let ok = serde_json::json!({
+            "subnet_escalation_overrides": {
+                "http_auth_failure": { "window_secs": 86400, "ban_secs": 86400, "min_hosts": 3 },
+                "http_login_bruteforce": {}
+            }
+        });
+        assert!(DefaultScoringPlugin::parse_config(ok.clone()).is_ok());
+        let schema = include_str!("../schema.json");
+        assert!(hiveguard_plugin_api::validate_against_schema(schema, &ok).is_ok());
+        for bad in [
+            // Not an escalation detector (http_4xx_flood) / not in a custom list.
+            serde_json::json!({ "subnet_escalation_overrides": { "http_4xx_flood": {} } }),
+            serde_json::json!({
+                "escalation_detectors": ["path_probe"],
+                "subnet_escalation_overrides": { "http_auth_failure": {} }
+            }),
+            serde_json::json!({ "subnet_escalation_overrides": { "http_auth_failure": { "window_secs": 5 } } }),
+            serde_json::json!({ "subnet_escalation_overrides": { "http_auth_failure": { "ban_secs": 1 } } }),
+            serde_json::json!({ "subnet_escalation_overrides": { "http_auth_failure": { "min_hosts": 0 } } }),
+            serde_json::json!({ "subnet_escalation_overrides": { "http_auth_failure": { "window": 60 } } }),
+        ] {
+            assert!(
+                DefaultScoringPlugin::parse_config(bad.clone()).is_err(),
+                "{bad}"
+            );
+        }
+        for bad in [
+            serde_json::json!({ "subnet_escalation_overrides": { "http_auth_failure": { "window_secs": 5 } } }),
+            serde_json::json!({ "subnet_escalation_overrides": { "http_auth_failure": { "window": 60 } } }),
+            serde_json::json!({ "subnet_escalation_overrides": { "http_auth_failure": 3 } }),
+        ] {
+            assert!(
+                hiveguard_plugin_api::validate_against_schema(schema, &bad).is_err(),
+                "{bad}"
+            );
+        }
+    }
+
+    /// A detector subnet signal (http_auth_failure / http_login_bruteforce
+    /// subnet tier, http_flood) inside a Cloudflare range must not ban the
+    /// anycast /24 — the same rule as for escalation. Host-scoped signals
+    /// (/32, IPv6 /64) are unaffected.
+    #[test]
+    fn detector_subnet_signals_in_excluded_ranges_are_dropped() {
+        let e = engine(serde_json::json!({}));
+        let t0 = Utc::now();
+        for net in ["104.16.9.0/24", "172.70.0.0/16", "2606:4700:10::/48"] {
+            let sig = attack(net, "http_auth_failure", 86_400, t0);
+            let ip = sig.source_ip.addr();
+            e.record(sig);
+            assert!(e.evaluate_at(ip, t0).is_none(), "{net}");
+        }
+        assert_eq!(e.excluded_subnet_signals.load(Ordering::Relaxed), 3);
+        // Hosts inside the ranges are still banned.
+        for (host, prefix) in [("104.16.9.7", 32u8), ("2606:4700:10:1::/64", 64)] {
+            let d = ban(&e, host, "http_auth_failure", 86_400, t0);
+            assert_eq!(d.subject.prefix_len(), prefix, "{host}");
+        }
+        // Outside the ranges the subnet ban goes through.
+        assert_eq!(
+            ban(&e, "100.64.96.0/24", "http_auth_failure", 86_400, t0)
+                .subject
+                .to_string(),
+            "100.64.96.0/24"
+        );
+        // `subnet_escalation_exclude: []` turns the protection off.
+        let open = engine(serde_json::json!({ "subnet_escalation_exclude": [] }));
+        assert_eq!(
+            ban(&open, "104.16.9.0/24", "http_flood", 3600, t0)
+                .subject
+                .to_string(),
+            "104.16.9.0/24"
+        );
+    }
+
     #[test]
     fn history_is_swept() {
         // 250 hosts per /24 also escalate each /24 (5 subnet offences).
@@ -1376,5 +1849,182 @@ mod tests {
         // Expired host offences are gone; the 5 subnet bans (6 h) are active.
         assert_eq!(e.offences.len(), 1 + 5);
         assert_eq!(e.subnets.len(), 1, "quiet subnet windows dropped");
+    }
+
+    // --- Unverified-source evidence (audit A-02: spoofed SYN -> port_scan) ---
+
+    /// `[UFW BLOCK]` line as `source.firewall` turns it into an event.
+    fn firewall_event(ip: &str, port: u16, at: DateTime<Utc>) -> hiveguard_core::NormalizedEvent {
+        hiveguard_core::NormalizedEvent {
+            timestamp: at,
+            source_ip: ip.parse().unwrap(),
+            event_type: hiveguard_core::models::EventType::PortAccess,
+            source_name: "firewall".into(),
+            raw_line: format!("[UFW BLOCK] SRC={ip} PROTO=TCP DPT={port} SYN"),
+            metadata: [("port".to_string(), port.to_string())].into_iter().collect(),
+        }
+    }
+
+    /// Production `detector.port_scan` defaults: 6 ports in 600 s, ban 48 h.
+    fn port_scan_detector() -> hiveguard_core::detectors::PortScanDetector {
+        hiveguard_core::detectors::PortScanDetector::with_config(
+            Duration::from_secs(600),
+            6,
+            Duration::from_secs(172_800),
+        )
+    }
+
+    /// Six spoofable firewall events -> detector -> scoring, as the pipeline
+    /// does it; returns the decision for `ip`.
+    fn spoofed_scan(
+        e: &DefaultScoringPlugin,
+        det: &hiveguard_core::detectors::PortScanDetector,
+        ip: &str,
+        at: DateTime<Utc>,
+    ) -> Option<BanDecision> {
+        use hiveguard_core::Detector;
+        let mut decision = None;
+        for (i, port) in [22u16, 23, 25, 445, 3389, 8080].into_iter().enumerate() {
+            let t = at + chrono::Duration::seconds(i as i64 * 60);
+            if let Some(sig) = det.process(&firewall_event(ip, port, t)) {
+                let key = sig.source_ip.addr();
+                e.record(sig);
+                decision = e.evaluate_at(key, t);
+            }
+        }
+        decision
+    }
+
+    #[test]
+    fn six_firewall_events_give_a_short_local_only_ban() {
+        let e = engine(serde_json::json!({}));
+        let det = port_scan_detector();
+        let d = spoofed_scan(&e, &det, "100.64.70.9", Utc::now()).expect("6 ports ban");
+        assert_eq!(d.subject.to_string(), "100.64.70.9/32");
+        assert_eq!(d.duration, Duration::from_secs(3600), "48 h capped at 1 h");
+        assert_eq!(d.source, BanSource::LocalDetector("port_scan".into()));
+        assert!(
+            d.reason.contains("unverified source (port_scan"),
+            "{}",
+            d.reason
+        );
+        // The source name is what the cluster keys its local-only list on.
+        assert!(hiveguard_core::config::TrustConfig::default()
+            .local_only_detectors
+            .iter()
+            .any(|n| n == "port_scan"));
+        assert!(e.offences.is_empty(), "not an offence");
+    }
+
+    #[test]
+    fn four_spoofed_hosts_of_one_slash24_do_not_escalate() {
+        let t0 = Utc::now();
+        // Defaults, and an operator who put port_scan back on the list.
+        for cfg in [
+            serde_json::json!({}),
+            serde_json::json!({ "escalation_detectors": ["port_scan", "port_scan_slow"] }),
+        ] {
+            let e = engine(cfg);
+            let det = port_scan_detector();
+            for h in 1..=8u8 {
+                let d = spoofed_scan(&e, &det, &format!("100.64.71.{h}"), t0)
+                    .expect("host ban");
+                assert_eq!(d.subject.prefix_len(), 32);
+            }
+            assert!(e.take_followup_decisions().is_empty(), "no /24 ban");
+            assert!(e.subnets.is_empty() && e.offences.is_empty());
+        }
+    }
+
+    #[test]
+    fn verified_evidence_keeps_full_ban_and_escalation() {
+        let e = engine(serde_json::json!({}));
+        let t0 = Utc::now();
+        // Port-scan signal plus SSH brute force that bans on its own.
+        e.record(attack("100.64.72.1", "port_scan", 172_800, t0));
+        e.record(attack("100.64.72.1", "ssh_bruteforce", 86_400, t0));
+        let d = e.evaluate_at("100.64.72.1".parse().unwrap(), t0).unwrap();
+        assert_eq!(d.source, BanSource::LocalDetector("ssh_bruteforce".into()));
+        assert_eq!(d.duration, Duration::from_secs(86_400), "from verified evidence");
+        assert!(!d.reason.contains("unverified"), "{}", d.reason);
+        assert_eq!(e.offences.len(), 1, "counts as an offence");
+
+        // Verified evidence below the threshold: the ban is unverified.
+        let mut weak = attack("100.64.72.2", "ssh_bruteforce", 86_400, t0);
+        weak.severity = 50;
+        e.record(weak);
+        e.record(attack("100.64.72.2", "port_scan", 172_800, t0));
+        let d = e.evaluate_at("100.64.72.2".parse().unwrap(), t0).unwrap();
+        assert_eq!(d.source, BanSource::LocalDetector("port_scan".into()));
+        assert_eq!(d.duration, Duration::from_secs(3600));
+    }
+
+    #[test]
+    fn unverified_handling_is_configurable() {
+        let t0 = Utc::now();
+        let off = engine(serde_json::json!({ "unverified_source_detectors": [] }));
+        let d = spoofed_scan(&off, &port_scan_detector(), "100.64.73.1", t0).unwrap();
+        assert_eq!(d.duration, Duration::from_secs(172_800), "older behaviour");
+        assert!(!d.reason.contains("unverified"));
+
+        let uncapped = engine(serde_json::json!({ "unverified_source_max_ban_secs": 0 }));
+        let d = spoofed_scan(&uncapped, &port_scan_detector(), "100.64.73.2", t0).unwrap();
+        assert_eq!(d.duration, Duration::from_secs(172_800));
+        assert!(d.reason.contains("unverified"), "still never escalated");
+
+        let schema = include_str!("../schema.json");
+        for ok in [
+            serde_json::json!({ "unverified_source_detectors": ["port_scan"] }),
+            serde_json::json!({ "unverified_source_max_ban_secs": 0 }),
+        ] {
+            assert!(hiveguard_plugin_api::validate_against_schema(schema, &ok).is_ok(), "{ok}");
+        }
+        for bad in [
+            serde_json::json!({ "unverified_source_detectors": "port_scan" }),
+            serde_json::json!({ "unverified_source_max_ban_secs": -1 }),
+        ] {
+            assert!(hiveguard_plugin_api::validate_against_schema(schema, &bad).is_err(), "{bad}");
+        }
+        assert!(!DEFAULT_ESCALATION_DETECTORS.contains(&"port_scan"));
+        assert!(!DEFAULT_ESCALATION_DETECTORS.contains(&"port_scan_slow"));
+    }
+
+    #[test]
+    fn sub_threshold_signals_of_rotating_sources_are_swept() {
+        let e = engine(serde_json::json!({}));
+        let t0 = Utc::now() - chrono::Duration::seconds(7200);
+        // 100k sources with one sub-threshold signal each (window 1800 s).
+        for i in 0..100_000u32 {
+            let ip = std::net::Ipv4Addr::from(u32::from(std::net::Ipv4Addr::new(100, 64, 0, 0)) + i);
+            let mut sig = make_signal(&ip.to_string(), 20);
+            sig.timestamp = t0;
+            e.record(sig);
+        }
+        assert_eq!(e.signals.len(), 100_000);
+        // The periodic sweep in `evaluate` removes the stale buckets.
+        for _ in 0..SIGNAL_SWEEP_EVERY {
+            assert!(e.evaluate("100.66.0.1".parse().unwrap()).is_none());
+        }
+        assert_eq!(e.signals.len(), 0);
+
+        // Live signals stay.
+        e.record(make_signal("100.66.0.2", 20));
+        e.sweep_signals(Utc::now());
+        assert_eq!(e.signals.len(), 1);
+    }
+
+    #[test]
+    fn signal_buckets_are_capped_keeping_the_highest_scores() {
+        let e = engine(serde_json::json!({}));
+        let now = Utc::now();
+        for i in 0..(SIGNALS_MAX as u32 + 10) {
+            let ip = std::net::Ipv4Addr::from(u32::from(std::net::Ipv4Addr::new(100, 64, 0, 0)) + i);
+            // One bucket near the threshold, the rest low.
+            let sev = if i == 7 { 90 } else { 10 };
+            e.record(make_signal(&ip.to_string(), sev));
+        }
+        e.sweep_signals(now);
+        assert!(e.signals.len() <= SIGNALS_MAX);
+        assert!(e.signals.contains_key(&"100.64.0.7".parse::<IpAddr>().unwrap()));
     }
 }

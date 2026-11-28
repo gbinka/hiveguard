@@ -5,6 +5,7 @@ pub mod cli;
 #[cfg(feature = "cluster")]
 pub mod cluster;
 pub mod fail2ban_import;
+pub mod journal_log;
 pub mod metrics;
 pub mod pipeline;
 pub mod plugin_bridge;

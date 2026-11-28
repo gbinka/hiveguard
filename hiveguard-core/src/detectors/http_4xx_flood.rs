@@ -1,5 +1,6 @@
 use std::collections::VecDeque;
 use std::net::IpAddr;
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::Duration;
 
 use chrono::{DateTime, Utc};
@@ -7,6 +8,7 @@ use dashmap::DashMap;
 use ipnet::IpNet;
 
 use crate::detector::Detector;
+use crate::detectors::netkey::{source_key, FullSweepGate, DEFAULT_IPV6_PREFIX};
 use crate::http_path::normalize_path;
 use crate::models::{Action, DetectionSignal, EventType, NormalizedEvent};
 
@@ -41,10 +43,23 @@ pub fn default_ignore_paths() -> Vec<String> {
     .collect()
 }
 
+/// Default cap of sources tracked at once (plugin key `max_tracked_ips`).
+pub const DEFAULT_MAX_TRACKED_IPS: usize = 50_000;
+
+/// Sweep idle per-source state every this many counted events.
+const SWEEP_EVERY: u64 = 4096;
+
 /// HTTP 4xx flood detector.
 ///
 /// Tracks 4xx error counts per IP in a sliding window.
 /// Triggers when an IP exceeds the threshold within the window.
+///
+/// IPv6 sources are counted per `/ipv6_prefix` (default /64) and banned as
+/// that prefix, so rotating addresses inside one /64 does not reset the
+/// count. Memory is bounded: sources whose newest hit left the window are
+/// swept every 4096 counted events, and at most `max_tracked_ips` sources are
+/// tracked; when full (after a sweep) new sources are not counted (fail-open)
+/// until room frees up.
 pub struct Http4xxFloodDetector {
     threshold: u32,
     window: Duration,
@@ -53,8 +68,15 @@ pub struct Http4xxFloodDetector {
     ignore_statuses: Vec<u16>,
     /// Lower-cased prefixes of the normalised path that are not counted.
     ignore_paths: Vec<String>,
-    /// Sliding window of 4xx timestamps per IP
+    /// Sliding window of 4xx timestamps per source key (at most
+    /// `threshold` entries: the deque is dropped when the detector fires).
     hits: DashMap<IpAddr, VecDeque<DateTime<Utc>>>,
+    /// IPv6 aggregation prefix (0/128 = per address).
+    ipv6_prefix: u8,
+    /// Cap of sources tracked at once.
+    max_tracked_ips: usize,
+    events: AtomicU64,
+    full_sweep: FullSweepGate,
 }
 
 impl Http4xxFloodDetector {
@@ -66,6 +88,10 @@ impl Http4xxFloodDetector {
             ignore_statuses: default_ignore_statuses(),
             ignore_paths: default_ignore_paths(),
             hits: DashMap::new(),
+            ipv6_prefix: DEFAULT_IPV6_PREFIX,
+            max_tracked_ips: DEFAULT_MAX_TRACKED_IPS,
+            events: AtomicU64::new(0),
+            full_sweep: FullSweepGate::default(),
         }
     }
 
@@ -77,7 +103,52 @@ impl Http4xxFloodDetector {
             ignore_statuses: default_ignore_statuses(),
             ignore_paths: default_ignore_paths(),
             hits: DashMap::new(),
+            ipv6_prefix: DEFAULT_IPV6_PREFIX,
+            max_tracked_ips: DEFAULT_MAX_TRACKED_IPS,
+            events: AtomicU64::new(0),
+            full_sweep: FullSweepGate::default(),
         }
+    }
+
+    /// Count (and ban) IPv6 sources per this prefix; 0 or 128 = per address.
+    pub fn with_ipv6_prefix(mut self, prefix: u8) -> Self {
+        self.ipv6_prefix = prefix;
+        self
+    }
+
+    /// Cap the number of sources tracked at once (min 1).
+    pub fn with_max_tracked_ips(mut self, max: usize) -> Self {
+        self.max_tracked_ips = max.max(1);
+        self
+    }
+
+    fn cutoff(&self, now: DateTime<Utc>) -> DateTime<Utc> {
+        now - chrono::Duration::from_std(self.window).unwrap_or(chrono::Duration::zero())
+    }
+
+    fn maybe_sweep(&self, now: DateTime<Utc>) {
+        if self.events.fetch_add(1, Ordering::Relaxed) % SWEEP_EVERY == SWEEP_EVERY - 1 {
+            self.sweep(now);
+        }
+    }
+
+    /// Drop sources whose newest hit left the window.
+    fn sweep(&self, now: DateTime<Utc>) {
+        let cutoff = self.cutoff(now);
+        self.hits.retain(|_, d| d.back().is_some_and(|t| *t >= cutoff));
+    }
+
+    /// May `key` be tracked? When the map is full, sweeps (at most once per
+    /// second, see [`FullSweepGate`]); fails open (source not counted) if it
+    /// is still full of live sources.
+    fn admit(&self, key: &IpAddr, now: DateTime<Utc>) -> bool {
+        if self.hits.len() < self.max_tracked_ips || self.hits.contains_key(key) {
+            return true;
+        }
+        if self.full_sweep.ready() {
+            self.sweep(now);
+        }
+        self.hits.len() < self.max_tracked_ips
     }
 
     /// Replace the list of status codes that are not counted
@@ -122,13 +193,6 @@ impl Http4xxFloodDetector {
                 .is_some_and(|code| self.ignore_statuses.contains(&code))
     }
 
-    fn ip_to_net(ip: IpAddr) -> IpNet {
-        match ip {
-            IpAddr::V4(v4) => IpNet::V4(ipnet::Ipv4Net::new(v4, 32).unwrap()),
-            IpAddr::V6(v6) => IpNet::V6(ipnet::Ipv6Net::new(v6, 128).unwrap()),
-        }
-    }
-
     fn compute_evidence_hash(ip: &IpAddr, reason: &str) -> [u8; 32] {
         let input = format!("{ip}:{reason}");
         *blake3::hash(input.as_bytes()).as_bytes()
@@ -165,8 +229,14 @@ impl Detector for Http4xxFloodDetector {
             return None;
         }
 
-        let ip = event.source_ip;
+        // IPv6: one key per /ipv6_prefix (address rotation inside a /64).
+        let key: IpNet = source_key(event.source_ip, self.ipv6_prefix);
+        let ip = key.addr();
         let now = event.timestamp;
+        self.maybe_sweep(now);
+        if !self.admit(&ip, now) {
+            return None;
+        }
 
         let mut deque = self.hits.entry(ip).or_default();
         deque.push_back(now);
@@ -176,12 +246,13 @@ impl Detector for Http4xxFloodDetector {
             let reason = format!(
                 "HTTP 4xx flood: {} errors from {} in window",
                 deque.len(),
-                ip
+                key
             );
             let evidence_hash = Self::compute_evidence_hash(&ip, &reason);
-            deque.clear();
+            drop(deque);
+            self.hits.remove(&ip);
             return Some(DetectionSignal {
-                source_ip: Self::ip_to_net(ip),
+                source_ip: key,
                 // 120 × 0.85 = 102 ≥ the default ban threshold (100): one
                 // flood signal must ban on its own. With 0.8 it scored 96 and
                 // needed a second signal inside the scoring window.
@@ -639,5 +710,100 @@ mod tests {
                 base + chrono::Duration::milliseconds(i)
             ))
             .is_some()));
+    }
+
+    /// `i`-th address of 100.64.0.0/10 (100k addresses fit).
+    fn nth_ip(i: u32) -> String {
+        std::net::Ipv4Addr::from(u32::from(std::net::Ipv4Addr::new(100, 64, 0, 0)) + i).to_string()
+    }
+
+    #[test]
+    fn flood_of_100k_sources_stays_under_the_cap() {
+        let base = Utc::now();
+        let det = Http4xxFloodDetector::new().with_max_tracked_ips(1_000);
+        for i in 0..100_000u32 {
+            let ts = base + chrono::Duration::milliseconds(i as i64 / 100);
+            det.process(&make_4xx_event(&nth_ip(i), ts));
+            assert!(det.hits.len() <= 1_000);
+        }
+        // Default cap.
+        let det = Http4xxFloodDetector::new();
+        for i in 0..100_000u32 {
+            det.process(&make_4xx_event(&nth_ip(i), base));
+        }
+        assert!(det.hits.len() <= DEFAULT_MAX_TRACKED_IPS);
+    }
+
+    #[test]
+    fn sweep_drops_sources_that_left_the_window() {
+        let base = Utc::now();
+        let det = Http4xxFloodDetector::new(); // window 60 s
+        for i in 0..100u32 {
+            det.process(&make_4xx_event(&nth_ip(i), base));
+        }
+        assert_eq!(det.hits.len(), 100);
+        // The periodic sweep (every SWEEP_EVERY counted events) runs two
+        // minutes later and removes all of them; one live source stays.
+        let later = base + chrono::Duration::seconds(120);
+        for _ in 0..SWEEP_EVERY {
+            det.process(&make_4xx_event("100.65.0.1", later));
+            det.hits.remove(&"100.65.0.1".parse::<IpAddr>().unwrap());
+        }
+        assert_eq!(det.hits.len(), 0, "expired sources swept");
+    }
+
+    #[test]
+    fn full_map_admits_new_source_once_old_ones_expire() {
+        let base = Utc::now();
+        let det = Http4xxFloodDetector::with_config(3, Duration::from_secs(60), Duration::from_secs(3600))
+            .with_max_tracked_ips(10);
+        for i in 0..10u32 {
+            det.process(&make_4xx_event(&nth_ip(i), base));
+        }
+        assert_eq!(det.hits.len(), 10);
+        // Two minutes later the full map is swept, the old sources are gone
+        // and the new one counts.
+        let later = base + chrono::Duration::seconds(120);
+        let fired = (0..3)
+            .filter_map(|_| det.process(&make_4xx_event("100.65.0.1", later)))
+            .count();
+        assert_eq!(fired, 1);
+    }
+
+    #[test]
+    fn full_map_of_live_sources_fails_open() {
+        let base = Utc::now();
+        let det = Http4xxFloodDetector::with_config(3, Duration::from_secs(60), Duration::from_secs(3600))
+            .with_max_tracked_ips(10);
+        for i in 0..10u32 {
+            det.process(&make_4xx_event(&nth_ip(i), base));
+        }
+        assert!((0..3).all(|_| det.process(&make_4xx_event("100.65.0.1", base)).is_none()));
+        assert_eq!(det.hits.len(), 10);
+    }
+
+    #[test]
+    fn ipv6_rotation_inside_one_slash64_is_one_source() {
+        let base = Utc::now();
+        let det = Http4xxFloodDetector::with_config(5, Duration::from_secs(60), Duration::from_secs(3600));
+        let signal = (1..=5)
+            .filter_map(|i| det.process(&make_4xx_event(&format!("2001:db8:1:2::{i:x}"), base)))
+            .next()
+            .expect("five addresses of one /64 reach the threshold");
+        assert_eq!(signal.source_ip.to_string(), "2001:db8:1:2::/64");
+        assert!(signal.reason.contains("2001:db8:1:2::/64"));
+
+        // ipv6_prefix 128: per address, no signal.
+        let det = Http4xxFloodDetector::with_config(5, Duration::from_secs(60), Duration::from_secs(3600))
+            .with_ipv6_prefix(128);
+        assert!((1..=5).all(|i| det
+            .process(&make_4xx_event(&format!("2001:db8:1:2::{i:x}"), base))
+            .is_none()));
+        // IPv4 stays per address.
+        let s = (0..5)
+            .filter_map(|_| det.process(&make_4xx_event("100.64.9.9", base)))
+            .next()
+            .unwrap();
+        assert_eq!(s.source_ip.to_string(), "100.64.9.9/32");
     }
 }

@@ -98,6 +98,13 @@ pub fn finalize_untrusted(v: Value) -> Value {
     hiveguard_plugin_api::sanitize::finalize_untrusted_response(v)
 }
 
+/// [`finalize_untrusted`] for journal entries: the daemon's own messages use
+/// "unban"/"whitelist", so only the strong prompt-injection patterns flag
+/// `instruction_like` there (the MCP server does the same for `hg_journal`).
+pub fn finalize_untrusted_journal(v: Value) -> Value {
+    hiveguard_plugin_api::sanitize::finalize_untrusted_journal_response(v)
+}
+
 // ---------------------------------------------------------------------------
 // Parameter helpers (query params arrive as a JSON object of strings; bodies
 // may carry real JSON types — accept both).
@@ -699,7 +706,7 @@ const LEGACY_SECTIONS: &[&str] = &["sources", "detectors", "enforcement", "scori
 const PLUGIN_ENTRY_KEYS: &[&str] = &["id", "name", "config", "optional"];
 const AGENT_KEYS: &[&str] = &[
     "log_sources", "journal_units", "max_scan_bytes", "max_results", "journal_timeout_secs",
-    "include_rotated", "read_token_file", "max_concurrent_scans", "max_streams",
+    "include_rotated", "read_token_file", "max_concurrent_scans", "max_streams", "threat_buffer_size",
 ];
 
 /// Marker that replaces secret values in `GET /api/config`. A `PUT` carrying
@@ -710,89 +717,224 @@ pub const REDACTED: &str = "<redacted>";
 /// written through `PUT /api/config`.
 pub const ALLOWED_SECRET_FILE_DIRS: &[&str] = &["/etc/hiveguard", "/run/credentials"];
 
-/// Config keys (case-insensitive) whose values are secrets.
+/// Config keys (case-insensitive, `-` counts as `_`) whose values are secrets.
 const SECRET_KEYS: &[&str] = &[
     "auth_token", "token", "password", "passwd", "secret", "api_key", "apikey", "access_token",
     "refresh_token", "client_secret", "private_key", "secret_key", "bearer_token", "bot_token",
     "webhook_secret", "routing_key", "integration_key", "license_key", "hmac_key", "shared_secret",
     "sasl_password",
+    // Whole value is, or carries, a credential: an `Authorization` header
+    // (`Bearer …`), a webhook URL with the token in its path, a broker URL
+    // with `user:password@`, a DSN.
+    "auth_header", "authorization", "proxy_authorization", "webhook_url", "amqp_url", "dsn",
+    "connection_string", "credentials", "cookie", "passphrase",
 ];
-/// Key suffixes that mark a secret (`*_token`, `*_key`, `*_secret`, `*_password`).
-const SECRET_SUFFIXES: &[&str] = &["_token", "_key", "_secret", "_password"];
+/// Key suffixes that mark a secret (`*_token`, `*_key`, `*_secret`, `*_password` …).
+const SECRET_SUFFIXES: &[&str] = &[
+    "_token", "_key", "_secret", "_password", "_passwd", "_passphrase", "_dsn", "_webhook_url",
+    "_auth_header",
+];
+/// Keys that are never secrets even when they end like one: limits
+/// (`max_hits_per_key`) and keys naming a file, path or directory.
+const NON_SECRET_PREFIXES: &[&str] = &["max_", "min_"];
+const NON_SECRET_SUFFIXES: &[&str] = &["_file", "_path", "_dir"];
+/// Auth schemes a credential value may start with (`Bearer xyz`).
+const AUTH_SCHEMES: &[&str] = &["bearer", "basic", "token"];
+/// Query parameters that carry a credential besides [`is_secret_key`] ones
+/// (`?key=` Google style, `&sig=` signed Azure/Teams workflow URLs).
+const SECRET_QUERY_PARAMS: &[&str] = &["key", "sig", "signature", "auth", "apikey"];
 
 /// `true` for config keys whose values must not be shown (`auth_token`,
-/// `token`, `password`, `*_key` …). Keys naming a *file* that holds the
-/// secret (`read_token_file`, `credentials_file`) are not secrets.
+/// `token`, `password`, `auth_header`, `webhook_url`, `amqp_url`, `*_key` …).
+/// Keys naming a *file* that holds the secret (`read_token_file`,
+/// `credentials_file`) and limits (`max_hits_per_key`) are not secrets.
 pub fn is_secret_key(key: &str) -> bool {
-    let k = key.trim().to_ascii_lowercase();
+    let k = key.trim().to_ascii_lowercase().replace('-', "_");
+    if NON_SECRET_PREFIXES.iter().any(|p| k.starts_with(p))
+        || NON_SECRET_SUFFIXES.iter().any(|s| k.ends_with(s))
+    {
+        return false;
+    }
     SECRET_KEYS.contains(&k.as_str()) || SECRET_SUFFIXES.iter().any(|s| k.ends_with(s))
 }
 
-/// A value that is (only) a `${…}` placeholder is a reference, not a secret.
-fn is_placeholder_value(v: &str) -> bool {
-    let v = v.trim();
-    v.starts_with("${") && v.ends_with('}')
+/// `v` without its `${env:…}` / `${file:…}` placeholders, or `None` when it
+/// has none. Other `${…}` forms are literal text for the resolver, so they
+/// stay (and count as secret material).
+fn strip_placeholders(v: &str) -> Option<String> {
+    let mut out = String::with_capacity(v.len());
+    let mut rest = v;
+    let mut found = false;
+    while let Some(start) = rest.find("${") {
+        let after = &rest[start + 2..];
+        let Some(end) = after.find('}') else { break };
+        out.push_str(&rest[..start]);
+        let inner = &after[..end];
+        if inner.starts_with("env:") || inner.starts_with("file:") {
+            found = true;
+        } else {
+            out.push_str(&rest[start..start + 2 + end + 1]);
+        }
+        rest = &after[end + 1..];
+    }
+    out.push_str(rest);
+    found.then_some(out)
+}
+
+/// A value whose only secret material is `${env:…}` / `${file:…}`
+/// placeholders, optionally behind an auth scheme (`Bearer ${file:…}`), is
+/// a reference, not a secret.
+fn is_reference_only(v: &str) -> bool {
+    let Some(rest) = strip_placeholders(v) else { return false };
+    let r = rest.trim().to_ascii_lowercase();
+    let r = r.strip_prefix("authorization:").map(str::trim).unwrap_or(&r);
+    r.is_empty() || AUTH_SCHEMES.contains(&r)
+}
+
+fn auth_value_regex() -> &'static regex::Regex {
+    static RE: std::sync::OnceLock<regex::Regex> = std::sync::OnceLock::new();
+    RE.get_or_init(|| {
+        regex::Regex::new(r"(?i)^\s*(?:(?:proxy-)?authorization\s*:\s*)?(?:bearer|basic|token)\s+\S+\s*$")
+            .expect("static regex")
+    })
+}
+
+/// Must the scalar `value` (already unquoted) be hidden as a whole? Yes when
+/// it sits under a secret key or is itself a credential (`Bearer xyz`,
+/// `Basic …`, `Token …`, also as `Authorization: Bearer xyz`). Empty
+/// values, the marker itself and placeholder references are kept.
+fn scalar_is_secret(secret_key: bool, value: &str) -> bool {
+    let v = value.trim();
+    if v.is_empty() || v == REDACTED || is_reference_only(v) {
+        return false;
+    }
+    secret_key || auth_value_regex().is_match(v)
+}
+
+/// Secrets embedded in any text: URL userinfo (`amqp://user:pw@host` →
+/// `amqp://<redacted>@host`), credential query parameters (`?token=…`,
+/// `&sig=…`) and the token path of well-known webhook URLs (Slack, Discord,
+/// Teams, Telegram). Placeholders and an empty password are kept.
+fn redact_inline(s: &str) -> std::borrow::Cow<'_, str> {
+    use std::borrow::Cow;
+    static USERINFO: std::sync::OnceLock<regex::Regex> = std::sync::OnceLock::new();
+    static QUERY: std::sync::OnceLock<regex::Regex> = std::sync::OnceLock::new();
+    static WEBHOOK: std::sync::OnceLock<regex::Regex> = std::sync::OnceLock::new();
+    if !s.contains("://") && !s.contains('=') {
+        return Cow::Borrowed(s);
+    }
+    let userinfo = USERINFO.get_or_init(|| {
+        regex::Regex::new(r#"(?i)\b(?P<scheme>[a-z][a-z0-9+.\-]*://)(?P<ui>[^\s/"'<>@?#]+)@"#).expect("static regex")
+    });
+    let query = QUERY.get_or_init(|| {
+        regex::Regex::new(r#"(?P<sep>[?&;])(?P<name>[A-Za-z0-9_.\-]+)=(?P<val>[^&#\s"'<>]+)"#).expect("static regex")
+    });
+    let webhook = WEBHOOK.get_or_init(|| {
+        regex::Regex::new(
+            r#"(?i)(?P<base>https?://(?:hooks\.slack\.com|(?:[a-z0-9-]+\.)*discord(?:app)?\.com/api/webhooks|[a-z0-9-]+\.webhook\.office\.com|outlook\.office\.com/webhook|api\.telegram\.org))/(?P<path>[^\s"'<>#?]+)"#,
+        )
+        .expect("static regex")
+    });
+    let mut out: Cow<'_, str> = Cow::Borrowed(s);
+    let r = userinfo.replace_all(&out, |c: &regex::Captures| {
+        let ui = &c["ui"];
+        let bare = strip_placeholders(ui).unwrap_or_else(|| ui.to_string());
+        let keep = ui == REDACTED
+            || match bare.split_once(':') {
+                Some((_, pass)) => pass.is_empty(),
+                None => bare.is_empty(),
+            };
+        if keep { c[0].to_string() } else { format!("{}{REDACTED}@", &c["scheme"]) }
+    });
+    if let Cow::Owned(o) = r {
+        out = Cow::Owned(o);
+    }
+    let r = query.replace_all(&out, |c: &regex::Captures| {
+        let name = c["name"].to_ascii_lowercase();
+        let val = &c["val"];
+        let secret = is_secret_key(&name) || SECRET_QUERY_PARAMS.contains(&name.as_str());
+        if secret && val != REDACTED && !is_reference_only(val) {
+            format!("{}{}={REDACTED}", &c["sep"], &c["name"])
+        } else {
+            c[0].to_string()
+        }
+    });
+    if let Cow::Owned(o) = r {
+        out = Cow::Owned(o);
+    }
+    let r = webhook.replace_all(&out, |c: &regex::Captures| {
+        let path = &c["path"];
+        if path == REDACTED || is_reference_only(path) {
+            c[0].to_string()
+        } else {
+            format!("{}/{REDACTED}", &c["base"])
+        }
+    });
+    if let Cow::Owned(o) = r {
+        out = Cow::Owned(o);
+    }
+    out
 }
 
 /// Replace secret values in a JSON config fragment (plugin `config:` blocks).
 pub fn redacted_json(v: &Value) -> Value {
+    redact_json_value(v, false)
+}
+
+fn redact_json_value(v: &Value, secret_key: bool) -> Value {
     match v {
         Value::Object(m) => Value::Object(
             m.iter()
-                .map(|(k, val)| {
-                    let out = match val {
-                        Value::String(s) if is_secret_key(k) && !s.is_empty() && !is_placeholder_value(s) => {
-                            Value::String(REDACTED.into())
-                        }
-                        Value::Number(_) if is_secret_key(k) => Value::String(REDACTED.into()),
-                        other => redacted_json(other),
-                    };
-                    (k.clone(), out)
-                })
+                .map(|(k, val)| (k.clone(), redact_json_value(val, is_secret_key(k))))
                 .collect(),
         ),
-        Value::Array(a) => Value::Array(a.iter().map(redacted_json).collect()),
+        Value::Array(a) => Value::Array(a.iter().map(|x| redact_json_value(x, secret_key)).collect()),
+        Value::String(s) if scalar_is_secret(secret_key, s) => Value::String(REDACTED.into()),
+        Value::String(s) => Value::String(redact_inline(s).into_owned()),
+        Value::Number(_) if secret_key => Value::String(REDACTED.into()),
         other => other.clone(),
     }
 }
 
-/// Split `key: value  # comment` after the key. Returns (value, rest-after-value).
-fn split_scalar(after_colon: &str) -> (&str, &str) {
+/// Split `key: value  # comment` after the key. Returns (value,
+/// rest-after-value, closed) — `closed` is `false` for a quoted scalar whose
+/// closing quote is not on this line (it continues below).
+fn split_scalar(after_colon: &str) -> (&str, &str, bool) {
     let t = after_colon;
-    let bytes = t.as_bytes();
-    match bytes.first() {
-        Some(b'"') => {
-            let mut i = 1;
-            while i < bytes.len() {
-                match bytes[i] {
-                    b'\\' => i += 2,
-                    b'"' => return (&t[..=i], &t[i + 1..]),
-                    _ => i += 1,
-                }
-            }
-            (t, "")
-        }
-        Some(b'\'') => {
-            let mut i = 1;
-            while i < bytes.len() {
-                if bytes[i] == b'\'' {
-                    if bytes.get(i + 1) == Some(&b'\'') {
-                        i += 2;
-                        continue;
-                    }
-                    return (&t[..=i], &t[i + 1..]);
-                }
-                i += 1;
-            }
-            (t, "")
-        }
+    match t.as_bytes().first() {
+        Some(&q @ (b'"' | b'\'')) => match closing_quote(&t[1..], q) {
+            Some(i) => (&t[..i + 2], &t[i + 2..], true),
+            None => (t, "", false),
+        },
         _ => {
             // Plain scalar: ends at ` #` (comment) or end of line.
             let end = t.find(" #").or_else(|| t.find("\t#")).unwrap_or(t.len());
             let v = t[..end].trim_end();
-            (v, &t[v.len()..])
+            (v, &t[v.len()..], true)
         }
     }
+}
+
+/// Byte offset of the quote closing a `q`-quoted scalar in `s` (which starts
+/// right after the opening quote, or is a continuation line). Handles `\"`
+/// escapes in double quotes and `''` in single quotes.
+fn closing_quote(s: &str, q: u8) -> Option<usize> {
+    let b = s.as_bytes();
+    let mut i = 0;
+    while i < b.len() {
+        match b[i] {
+            b'\\' if q == b'"' => i += 2,
+            c if c == q => {
+                if q == b'\'' && b.get(i + 1) == Some(&b'\'') {
+                    i += 2;
+                    continue;
+                }
+                return Some(i);
+            }
+            _ => i += 1,
+        }
+    }
+    None
 }
 
 /// Parse a block-style `[- ]key: rest` line. Returns (indent, key, rest).
@@ -828,6 +970,17 @@ fn yaml_key_line(line: &str) -> Option<(usize, &str, &str)> {
     Some((item_indent, key, rest))
 }
 
+/// A key-less sequence item `- value`. Returns (dash indent, value).
+fn yaml_seq_scalar(line: &str) -> Option<(usize, &str)> {
+    let indent = line.len() - line.trim_start_matches(' ').len();
+    let mut t = line[indent..].strip_prefix("- ")?;
+    while let Some(after) = t.trim_start_matches(' ').strip_prefix("- ") {
+        t = after;
+    }
+    let t = t.trim_start_matches(' ');
+    (!t.is_empty() && !t.starts_with('#')).then_some((indent, t))
+}
+
 fn flow_secret_regex() -> &'static regex::Regex {
     static RE: std::sync::OnceLock<regex::Regex> = std::sync::OnceLock::new();
     RE.get_or_init(|| {
@@ -836,18 +989,102 @@ fn flow_secret_regex() -> &'static regex::Regex {
     })
 }
 
-/// Redact secret values in a YAML document **line by line**, keeping
-/// everything else byte-for-byte (comments, indentation, `plugins:` at
-/// column 0, key order). Handles `key: value`, quoted values, trailing
-/// comments, list items (`- token: x`), block scalars (`key: |` + indented
-/// lines), a plain scalar on the next line, and flow mappings
-/// (`{token: x}`). Values that are only a `${env:…}`/`${file:…}`
-/// placeholder, empty strings and `null` are kept.
+/// How the lines after a value are read.
+#[derive(Clone, Copy, Debug)]
+enum Continuation {
+    /// Block scalar (`|` / `>`): blank lines and lines deeper than `base`
+    /// are content.
+    Block { base: usize, hide: bool },
+    /// Multi-line plain scalar (hidden): deeper lines are content, comment
+    /// lines stay.
+    Plain(usize),
+    /// Quoted scalar left open: content up to the closing quote.
+    Quoted { quote: u8, hide: bool },
+}
+
+/// What to do with one scalar value.
+enum ScalarAction {
+    /// Write this text instead of the value; read the following lines as `Continuation`.
+    Redact(String, Continuation),
+    /// Keep the value; `Some` when it continues on the following lines.
+    Keep(Option<Continuation>),
+}
+
+/// Decide for a scalar written as `after` (the text following `key:` and its
+/// spaces, or a `- ` item). `base` is the indentation its continuation lines
+/// must exceed.
+fn redact_scalar(secret_key: bool, after: &str, base: usize) -> ScalarAction {
+    if after.starts_with('|') || after.starts_with('>') {
+        if !secret_key {
+            return ScalarAction::Keep(Some(Continuation::Block { base, hide: false }));
+        }
+        let (_, tail, _) = split_scalar(after);
+        return ScalarAction::Redact(format!("\"{REDACTED}\"{tail}"), Continuation::Block { base, hide: true });
+    }
+    if after.starts_with('{') || after.starts_with('[') {
+        // Flow collections: per-key regex below, then the tree check.
+        return ScalarAction::Keep(None);
+    }
+    let (value, tail, closed) = split_scalar(after);
+    if matches!(value, "~" | "null" | "Null" | "NULL") {
+        return ScalarAction::Keep(None);
+    }
+    let unquoted = value.trim_matches(['"', '\'']);
+    if !closed {
+        let quote = value.as_bytes()[0];
+        // Hide a quoted value spanning lines when its key or its first line
+        // says it is a secret; the rest of it is not looked at.
+        let hide = secret_key || scalar_is_secret(false, unquoted);
+        if hide {
+            return ScalarAction::Redact(format!("\"{REDACTED}\""), Continuation::Quoted { quote, hide: true });
+        }
+        return ScalarAction::Keep(Some(Continuation::Quoted { quote, hide: false }));
+    }
+    if scalar_is_secret(secret_key, unquoted) {
+        return ScalarAction::Redact(format!("\"{REDACTED}\"{tail}"), Continuation::Plain(base));
+    }
+    ScalarAction::Keep(None)
+}
+
+/// Stand-in for a line of hidden content: keeps the line count.
+fn filler_line(line: &str) -> String {
+    if line.trim().is_empty() {
+        return line.to_string();
+    }
+    let indent = line.len() - line.trim_start_matches(' ').len();
+    format!("{}# {REDACTED}", &line[..indent])
+}
+
+/// Redact secret values in a YAML document, keeping everything else
+/// byte-for-byte (comments, indentation, `plugins:` at column 0, key order)
+/// and the **number of lines** (hidden continuation lines become
+/// `# <redacted>` comments).
+///
+/// Hidden: values of secret keys ([`is_secret_key`]), values that are a
+/// credential (`Bearer …`, `Basic …`, `Token …`), and inside any text URL
+/// userinfo, credential query parameters and webhook token paths. Handles
+/// `key: value`, quoted values (also spanning lines), trailing comments,
+/// list items (`- token: x`, `- Bearer x`), block scalars (`key: |` +
+/// indented lines), plain scalars on following lines and flow mappings
+/// (`{token: x}`). Values that are only `${env:…}`/`${file:…}`
+/// placeholders (also `Bearer ${file:…}`), empty strings and `null` are kept.
+///
+/// The line pass is then checked on the parsed YAML tree. If a secret is
+/// still visible (YAML anchors/aliases, a layout the line pass does not
+/// understand), the result is a re-serialised, tree-redacted copy instead:
+/// comments and layout are lost in that case, never a secret.
 pub fn redact_config_text(content: &str) -> String {
+    let lines = redact_config_lines(content);
+    match redaction_fallback(content, &lines) {
+        Some(tree_copy) => tree_copy,
+        None => lines,
+    }
+}
+
+fn redact_config_lines(content: &str) -> String {
     let mut out = String::with_capacity(content.len());
-    // Some(indent): drop continuation lines indented deeper than `indent`.
-    let mut skip_deeper_than: Option<usize> = None;
-    // Some(indent): secret key with an empty value; inspect the next line.
+    let mut cont: Option<Continuation> = None;
+    // Some(indent): secret key with an empty value; the value may follow.
     let mut pending: Option<usize> = None;
     for raw in content.split_inclusive('\n') {
         let (line, eol) = match raw.strip_suffix('\n') {
@@ -858,64 +1095,93 @@ pub fn redact_config_text(content: &str) -> String {
             None => (raw, ""),
         };
         let indent = line.len() - line.trim_start_matches(' ').len();
-        let blank = line.trim().is_empty();
+        let trimmed = line.trim_start();
+        let blank = trimmed.is_empty();
 
-        if let Some(base) = skip_deeper_than {
-            if blank || indent > base {
-                continue; // drop secret block-scalar continuation
-            }
-            skip_deeper_than = None;
-        }
-        if let Some(base) = pending.take() {
-            if !blank && indent > base && !line.trim_start().starts_with('#') {
-                let trimmed = line.trim_start();
-                if yaml_key_line(line).is_none() && !trimmed.starts_with("- ") && trimmed != "-" {
-                    // Plain/quoted scalar continuing the secret on the next line.
-                    out.push_str(&line[..indent]);
-                    out.push('"');
-                    out.push_str(REDACTED);
-                    out.push('"');
+        if let Some(c) = cont {
+            let inside = match c {
+                Continuation::Block { base, hide } => (blank || indent > base).then(|| {
+                    if hide { filler_line(line) } else { redact_inline(line).into_owned() }
+                }),
+                Continuation::Plain(base) => (blank || indent > base).then(|| {
+                    if trimmed.starts_with('#') { redact_inline(line).into_owned() } else { filler_line(line) }
+                }),
+                Continuation::Quoted { quote, hide } => {
+                    if closing_quote(line, quote).is_some() {
+                        cont = None;
+                    }
+                    Some(if hide { filler_line(line) } else { redact_inline(line).into_owned() })
+                }
+            };
+            match inside {
+                Some(l) => {
+                    out.push_str(&l);
                     out.push_str(eol);
-                    skip_deeper_than = Some(base);
                     continue;
                 }
-            } else if blank {
-                pending = Some(base);
+                None => cont = None,
             }
         }
 
-        let mut redacted_line: Option<String> = None;
-        if let Some((key_indent, key, rest)) = yaml_key_line(line) {
-            if is_secret_key(key) {
-                let after = rest.trim_start_matches([' ', '\t']);
-                let lead = &rest[..rest.len() - after.len()];
-                let head = &line[..line.len() - rest.len()];
-                if after.is_empty() || after.starts_with('#') {
-                    pending = Some(key_indent);
-                } else if after.starts_with('|') || after.starts_with('>') {
-                    let (_, tail) = split_scalar(after);
-                    redacted_line = Some(format!("{head}{lead}\"{REDACTED}\"{tail}"));
-                    skip_deeper_than = Some(key_indent);
-                } else {
-                    let (value, tail) = split_scalar(after);
-                    let unquoted = value.trim_matches(['"', '\'']);
-                    let keep = unquoted.is_empty()
-                        || is_placeholder_value(unquoted)
-                        || matches!(value, "~" | "null" | "Null" | "NULL");
-                    if !keep {
-                        redacted_line = Some(format!("{head}{lead}\"{REDACTED}\"{tail}"));
+        if let Some(base) = pending {
+            if blank || trimmed.starts_with('#') {
+                out.push_str(&redact_inline(line));
+                out.push_str(eol);
+                continue;
+            }
+            pending = None;
+            if indent > base && yaml_key_line(line).is_none() && yaml_seq_scalar(line).is_none() && trimmed != "-" {
+                // The secret's value on the next line.
+                match redact_scalar(true, trimmed, base) {
+                    ScalarAction::Redact(rep, c) => {
+                        out.push_str(&line[..indent]);
+                        out.push_str(&rep);
+                        out.push_str(eol);
+                        cont = Some(c);
+                        continue;
                     }
+                    ScalarAction::Keep(c) => cont = c,
                 }
             }
         }
-        let line_out = redacted_line.unwrap_or_else(|| line.to_string());
+
+        let mut line_out: Option<String> = None;
+        if cont.is_none() {
+            if let Some((key_indent, key, rest)) = yaml_key_line(line) {
+                let after = rest.trim_start_matches([' ', '\t']);
+                let head = &line[..line.len() - after.len()];
+                let secret = is_secret_key(key);
+                if after.is_empty() || after.starts_with('#') {
+                    if secret {
+                        pending = Some(key_indent);
+                    }
+                } else {
+                    match redact_scalar(secret, after, key_indent) {
+                        ScalarAction::Redact(rep, c) => {
+                            line_out = Some(format!("{head}{rep}"));
+                            cont = Some(c);
+                        }
+                        ScalarAction::Keep(c) => cont = c,
+                    }
+                }
+            } else if let Some((dash_indent, after)) = yaml_seq_scalar(line) {
+                let head = &line[..line.len() - after.len()];
+                match redact_scalar(false, after, dash_indent) {
+                    ScalarAction::Redact(rep, c) => {
+                        line_out = Some(format!("{head}{rep}"));
+                        cont = Some(c);
+                    }
+                    ScalarAction::Keep(c) => cont = c,
+                }
+            }
+        }
+        let line_out = line_out.unwrap_or_else(|| line.to_string());
         // Flow mappings on the same line: `{enabled: true, token: abc}`.
         let line_out = if line_out.contains('{') {
             flow_secret_regex()
                 .replace_all(&line_out, |c: &regex::Captures| {
-                    let val = &c["val"];
-                    let unq = val.trim().trim_matches(['"', '\'']);
-                    if is_secret_key(&c["key"]) && !unq.is_empty() && !is_placeholder_value(unq) && unq != REDACTED {
+                    let unq = c["val"].trim().trim_matches(['"', '\'']);
+                    if scalar_is_secret(is_secret_key(&c["key"]), unq) {
                         format!("{}{}{}\"{REDACTED}\"", &c["pre"], &c["key"], &c["mid"])
                     } else {
                         c[0].to_string()
@@ -925,10 +1191,402 @@ pub fn redact_config_text(content: &str) -> String {
         } else {
             line_out
         };
-        out.push_str(&line_out);
+        out.push_str(&redact_inline(&line_out));
         out.push_str(eol);
     }
     out
+}
+
+/// Shortest secret value looked for elsewhere in the tree (anchors/aliases);
+/// shorter ones would match unrelated values.
+const MIN_CROSS_CHECK_LEN: usize = 4;
+
+fn yaml_key_str(k: &serde_yaml::Value) -> &str {
+    k.as_str().unwrap_or("")
+}
+
+/// Values that must be hidden, collected from the original tree.
+fn collect_tree_secrets(v: &serde_yaml::Value, secret_key: bool, out: &mut HashSet<String>) {
+    use serde_yaml::Value as Y;
+    match v {
+        Y::String(s) if scalar_is_secret(secret_key, s) => {
+            if s.trim().len() >= MIN_CROSS_CHECK_LEN {
+                out.insert(s.trim().to_string());
+            }
+        }
+        Y::Mapping(m) => {
+            for (k, val) in m {
+                collect_tree_secrets(val, is_secret_key(yaml_key_str(k)), out);
+            }
+        }
+        Y::Sequence(a) => a.iter().for_each(|x| collect_tree_secrets(x, secret_key, out)),
+        Y::Tagged(t) => collect_tree_secrets(&t.value, secret_key, out),
+        _ => {}
+    }
+}
+
+/// `true` when the (parsed) redacted tree still shows a secret.
+fn tree_shows_secret(v: &serde_yaml::Value, secret_key: bool, secrets: &HashSet<String>) -> bool {
+    use serde_yaml::Value as Y;
+    match v {
+        Y::String(s) => {
+            scalar_is_secret(secret_key, s) || redact_inline(s) != s.as_str() || secrets.contains(s.trim())
+        }
+        Y::Number(_) => secret_key,
+        Y::Mapping(m) => m.iter().any(|(k, val)| tree_shows_secret(val, is_secret_key(yaml_key_str(k)), secrets)),
+        Y::Sequence(a) => a.iter().any(|x| tree_shows_secret(x, secret_key, secrets)),
+        Y::Tagged(t) => tree_shows_secret(&t.value, secret_key, secrets),
+        _ => false,
+    }
+}
+
+fn redact_tree(v: &mut serde_yaml::Value, secret_key: bool, secrets: &HashSet<String>) {
+    use serde_yaml::Value as Y;
+    match v {
+        Y::String(s) => {
+            if scalar_is_secret(secret_key, s) || secrets.contains(s.trim()) {
+                *s = REDACTED.to_string();
+            } else if let std::borrow::Cow::Owned(r) = redact_inline(s) {
+                *s = r;
+            }
+        }
+        Y::Number(_) if secret_key => *v = Y::String(REDACTED.to_string()),
+        Y::Mapping(m) => {
+            for (k, val) in m.iter_mut() {
+                let sk = is_secret_key(yaml_key_str(k));
+                redact_tree(val, sk, secrets);
+            }
+        }
+        Y::Sequence(a) => a.iter_mut().for_each(|x| redact_tree(x, secret_key, secrets)),
+        Y::Tagged(t) => redact_tree(&mut t.value, secret_key, secrets),
+        _ => {}
+    }
+}
+
+/// Check the line-redacted text on the parsed tree. `None` when it holds no
+/// visible secret (or the original is not parseable YAML, so there is no
+/// tree to check); otherwise a tree-redacted re-serialisation to use instead.
+fn redaction_fallback(original: &str, line_redacted: &str) -> Option<String> {
+    let Ok(mut tree) = serde_yaml::from_str::<serde_yaml::Value>(original) else {
+        return None;
+    };
+    let mut secrets = HashSet::new();
+    collect_tree_secrets(&tree, false, &mut secrets);
+    if let Ok(shown) = serde_yaml::from_str::<serde_yaml::Value>(line_redacted) {
+        if !tree_shows_secret(&shown, false, &secrets) {
+            return None;
+        }
+    }
+    redact_tree(&mut tree, false, &secrets);
+    let body = serde_yaml::to_string(&tree).unwrap_or_default();
+    Some(format!(
+        "# HiveGuard: secrets could not be hidden in place (YAML anchors/aliases or an unusual\n\
+         # layout), so this is a re-serialised copy of the config: comments and layout are lost.\n{body}"
+    ))
+}
+
+#[cfg(test)]
+mod redaction_tests {
+    use super::*;
+
+    fn lines(s: &str) -> usize {
+        s.split_inclusive('\n').count()
+    }
+
+    /// Redact, then check what every redaction must keep: line count,
+    /// valid YAML, idempotence, no fallback.
+    fn redact_checked(cfg: &str) -> String {
+        let out = redact_config_text(cfg);
+        assert!(!out.starts_with("# HiveGuard: secrets could not"), "unexpected tree fallback:\n{out}");
+        assert_eq!(lines(&out), lines(cfg), "line count changed:\n{out}");
+        serde_yaml::from_str::<serde_yaml::Value>(&out).unwrap_or_else(|e| panic!("invalid YAML ({e}):\n{out}"));
+        assert_eq!(redact_config_text(&out), out, "not idempotent");
+        out
+    }
+
+    #[test]
+    fn audit_a05_secret_values() {
+        let cfg = "\
+plugins:
+- id: notifier.webhook
+  config:
+    url: https://u:p4ss-W0rd@node-b.example.org/x
+    auth_header: \"Bearer x\"
+- id: source.rabbitmq
+  config:
+    amqp_url: amqp://u:p@h
+    queue: logs
+- id: notifier.slack
+  config:
+    webhook_url: https://hooks.example.org/services/T0/B0/slack-S3CRET
+    username: hiveguard
+alerting:
+  destinations:
+  - destination_type: webhook
+    url: https://node-b.example.org/api/bans
+    headers: {Authorization: Bearer flow-T0KEN, X-Api-Key: xk-123456}
+    extra: Bearer hdr-T0KEN-2
+";
+        let out = redact_checked(cfg);
+        for leaked in ["p4ss-W0rd", "\"Bearer x\"", "amqp://u:p@h", "slack-S3CRET", "flow-T0KEN", "xk-123456", "hdr-T0KEN-2"] {
+            assert!(!out.contains(leaked), "{leaked} leaked:\n{out}");
+        }
+        assert!(out.contains("    url: https://<redacted>@node-b.example.org/x\n"), "{out}");
+        assert!(out.contains("    auth_header: \"<redacted>\"\n"), "{out}");
+        assert!(out.contains("    amqp_url: \"<redacted>\"\n    queue: logs\n"), "{out}");
+        assert!(out.contains("    username: hiveguard\n"), "{out}");
+        assert!(out.contains("    url: https://node-b.example.org/api/bans\n"), "{out}");
+        assert!(out.contains("headers: {Authorization: \"<redacted>\", X-Api-Key: \"<redacted>\"}"), "{out}");
+        assert!(out.contains("    extra: \"<redacted>\"\n"), "{out}");
+    }
+
+    #[test]
+    fn placeholders_stay_visible() {
+        let cfg = "\
+plugins:
+- id: notifier.webhook
+  config:
+    auth_header: \"Bearer ${file:/etc/hiveguard/peer-token}\"
+    url: https://hg:${file:/etc/hiveguard/hook-pw}@node-b.example.org/hook?token=${env:HOOK_TOKEN}
+- id: sink.splunk
+  config:
+    token: ${file:/etc/hiveguard/splunk-token}
+    password: ${env:HG_PW}
+    api_key: \"${env:A}${env:B}\"
+    secret: ${not-a-placeholder}
+    amqp_url: amqp://hg:${file:/etc/hiveguard/amqp-pw}@mq.example.org/
+";
+        let out = redact_checked(cfg);
+        assert!(out.contains("auth_header: \"Bearer ${file:/etc/hiveguard/peer-token}\"\n"), "{out}");
+        assert!(out.contains(
+            "url: https://hg:${file:/etc/hiveguard/hook-pw}@node-b.example.org/hook?token=${env:HOOK_TOKEN}\n"
+        ), "{out}");
+        assert!(out.contains("token: ${file:/etc/hiveguard/splunk-token}\n"), "{out}");
+        assert!(out.contains("password: ${env:HG_PW}\n"), "{out}");
+        assert!(out.contains("api_key: \"${env:A}${env:B}\"\n"), "{out}");
+        // Unknown `${…}` forms are literal text for the resolver.
+        assert!(out.contains("secret: \"<redacted>\"\n"), "{out}");
+        // A secret key whose value mixes literal text and a placeholder is hidden as a whole.
+        assert!(out.contains("amqp_url: \"<redacted>\"\n"), "{out}");
+    }
+
+    #[test]
+    fn multiline_values_keep_line_count() {
+        let cfg = "\
+plugins:
+- id: sink.elastic
+  config:
+    password: \"first-part
+      second-part\"   # quoted, two lines
+    token: plain-one
+      plain-two
+    api_key: >-
+      folded-one
+
+      folded-two
+    # a comment between
+    routing_key:
+      # the key is on the next line
+      next-line-secret
+    description: \"not a secret
+      token: still-description\"
+    notes: |
+      token: inside-a-block-scalar
+      see https://ops:blk-PW@node-c.example.org/
+    after: kept
+";
+        let out = redact_checked(cfg);
+        for leaked in ["first-part", "second-part", "plain-one", "plain-two", "folded-one", "folded-two", "next-line-secret", "blk-PW"] {
+            assert!(!out.contains(leaked), "{leaked} leaked:\n{out}");
+        }
+        assert!(out.contains("    password: \"<redacted>\"\n      # <redacted>\n    token:"), "{out}");
+        assert!(out.contains("    token: \"<redacted>\"\n      # <redacted>\n"), "{out}");
+        assert!(out.contains("    api_key: \"<redacted>\"\n      # <redacted>\n\n      # <redacted>\n"), "{out}");
+        assert!(out.contains("    # a comment between\n"), "{out}");
+        assert!(out.contains("      # the key is on the next line\n      \"<redacted>\"\n"), "{out}");
+        // Non-secret quoted / block values are not parsed as keys.
+        assert!(out.contains("      token: still-description\"\n"), "{out}");
+        assert!(out.contains("      token: inside-a-block-scalar\n"), "{out}");
+        assert!(out.contains("      see https://<redacted>@node-c.example.org/\n"), "{out}");
+        assert!(out.ends_with("    after: kept\n"), "{out}");
+    }
+
+    #[test]
+    fn inline_secrets_in_urls_and_comments() {
+        let cfg = "\
+# old broker: amqps://admin:c0mment-PW@mq.example.org:5671/
+node:
+  name: node-a
+seeds:
+- https://node-b.example.org:7946
+- Bearer seq-T0KEN
+- https://sentry-K3Y@sentry.example.org/1
+plugins:
+- id: notifier.webhook
+  config:
+    url: https://hooks.slack.com/services/T000/B000/slack-path-T0K
+    url2: https://discord.com/api/webhooks/123/discord-T0K
+    url3: https://api.telegram.org/bot123:tg-T0K/sendMessage
+    url4: https://flow.example.org/invoke?api-version=1&sig=sig-T0K&x=1
+    url5: https://example.org/hook?token=q-T0K
+    url6: amqp://guest:@mq.example.org/
+    url7: https://example.org/a/b?page=2
+    reason: token bucket limits
+";
+        let out = redact_checked(cfg);
+        for leaked in ["c0mment-PW", "seq-T0KEN", "sentry-K3Y", "slack-path-T0K", "discord-T0K", "tg-T0K", "sig-T0K", "q-T0K"] {
+            assert!(!out.contains(leaked), "{leaked} leaked:\n{out}");
+        }
+        assert!(out.starts_with("# old broker: amqps://<redacted>@mq.example.org:5671/\n"), "{out}");
+        assert!(out.contains("- https://node-b.example.org:7946\n- \"<redacted>\"\n- https://<redacted>@sentry.example.org/1\n"), "{out}");
+        assert!(out.contains("url: https://hooks.slack.com/<redacted>\n"), "{out}");
+        assert!(out.contains("url2: https://discord.com/api/webhooks/<redacted>\n"), "{out}");
+        assert!(out.contains("url3: https://api.telegram.org/<redacted>\n"), "{out}");
+        assert!(out.contains("url4: https://flow.example.org/invoke?api-version=1&sig=<redacted>&x=1\n"), "{out}");
+        assert!(out.contains("url5: https://example.org/hook?token=<redacted>\n"), "{out}");
+        assert!(out.contains("url6: amqp://guest:@mq.example.org/\n"), "{out}");
+        assert!(out.contains("url7: https://example.org/a/b?page=2\n"), "{out}");
+        assert!(out.contains("reason: token bucket limits\n"), "{out}");
+    }
+
+    #[test]
+    fn anchors_and_aliases_fall_back_to_tree() {
+        // An alias carries the secret to a non-secret key, and the anchor sits on the secret.
+        for cfg in [
+            "defaults:\n  shared: &tok alias-S3CRET  # comment\nplugins:\n- id: ui.rest\n  config:\n    auth_token: *tok\n",
+            "plugins:\n- id: ui.rest\n  config:\n    auth_token: &tok alias-S3CRET\n    name: *tok\n",
+        ] {
+            let out = redact_config_text(cfg);
+            assert!(!out.contains("alias-S3CRET"), "leaked:\n{out}");
+            assert!(out.starts_with("# HiveGuard: secrets could not be hidden in place"), "{out}");
+            let v: serde_yaml::Value = serde_yaml::from_str(&out).unwrap();
+            assert_eq!(v["plugins"][0]["config"]["auth_token"].as_str(), Some(REDACTED), "{out}");
+            assert!(out.contains(REDACTED), "PUT of the copy must stay refused");
+        }
+        // Unparseable YAML: no tree to check, line pass result is kept.
+        let broken = "token: abc\n  : [\n";
+        assert!(!redact_config_text(broken).contains("abc"));
+    }
+
+    #[test]
+    fn shipped_example_configs_redact_in_place() {
+        let root = Path::new(env!("CARGO_MANIFEST_DIR")).join("..");
+        for f in ["config.example.yaml", "hiveguard-migrate-config/tests/fixtures/legacy_minimal.yaml"] {
+            let cfg = std::fs::read_to_string(root.join(f)).unwrap();
+            redact_checked(&cfg);
+        }
+    }
+
+    #[test]
+    fn key_classification_after_a05() {
+        for k in ["auth_header", "Authorization", "webhook_url", "slack_webhook_url", "amqp_url", "dsn", "sentry_dsn",
+                  "X-Api-Key", "x-auth-token", "Proxy-Authorization", "passphrase", "cookie", "connection_string"] {
+            assert!(is_secret_key(k), "{k}");
+        }
+        for k in ["max_hits_per_key", "max_keys", "url", "username", "token_file", "private_key_path", "key_dir",
+                  "ignore_user_agents", "ban_scope"] {
+            assert!(!is_secret_key(k), "{k}");
+        }
+    }
+
+    #[test]
+    fn json_view_uses_the_same_rules() {
+        let j = redacted_json(&json!({
+            "auth_header": "Bearer j-T0K",
+            "url": "https://u:j-PW@node-b.example.org/x",
+            "headers": {"X-Custom": "Basic YWxhZGRpbjpvcGVu"},
+            "tokens_list": ["Bearer list-T0K", "plain"],
+            "api_key": ["k1-SECRET"],
+            "max_hits_per_key": 5,
+            "auth_token": "${file:/etc/hiveguard/t}",
+        }));
+        assert_eq!(j, json!({
+            "auth_header": "<redacted>",
+            "url": "https://<redacted>@node-b.example.org/x",
+            "headers": {"X-Custom": "<redacted>"},
+            "tokens_list": ["<redacted>", "plain"],
+            "api_key": ["<redacted>"],
+            "max_hits_per_key": 5,
+            "auth_token": "${file:/etc/hiveguard/t}",
+        }));
+    }
+
+    /// Every plugin schema property that looks like a credential (by name,
+    /// description or a `x-secret` / `writeOnly` / `format: password`
+    /// annotation) must be redacted by [`is_secret_key`], or be listed in
+    /// `REVIEWED_NOT_SECRET` with the reason. A new secret key in a schema
+    /// without redaction fails here.
+    #[test]
+    fn plugin_schema_secret_keys_are_redacted() {
+        // (key, why it is not redacted as a whole)
+        const REVIEWED_NOT_SECRET: &[(&str, &str)] = &[
+            ("url", "endpoint URL; userinfo, credential query params and webhook token paths are redacted inline"),
+            ("preauth_threshold", "ssh pre-auth tier: a count, `auth` is part of `preauth`"),
+            ("preauth_window_secs", "ssh pre-auth tier: a duration"),
+            ("preauth_ban_duration_secs", "ssh pre-auth tier: a duration"),
+        ];
+        const NAME_HINTS: &[&str] = &[
+            "token", "secret", "passw", "apikey", "api_key", "auth", "credential", "dsn", "webhook", "cookie",
+            "private", "hmac", "signature", "sasl", "bearer", "session", "passphrase", "url", "uri",
+        ];
+        const DESC_HINTS: &[&str] = &[
+            "password", "secret", "api key", "token", "credential", "authorization", "bearer", "webhook", "dsn",
+        ];
+        fn is_string(schema: &Value) -> bool {
+            match schema.get("type") {
+                Some(Value::String(t)) => t == "string",
+                Some(Value::Array(a)) => a.iter().any(|t| t == "string"),
+                _ => false,
+            }
+        }
+        fn walk(v: &Value, plugin: &str, found: &mut Vec<(String, String, String)>) {
+            match v {
+                Value::Object(m) => {
+                    if let Some(Value::Object(props)) = m.get("properties") {
+                        for (k, p) in props {
+                            let desc = p.get("description").and_then(Value::as_str).unwrap_or("").to_ascii_lowercase();
+                            let annotated = p.get("x-secret") == Some(&json!(true))
+                                || p.get("writeOnly") == Some(&json!(true))
+                                || p.get("format") == Some(&json!("password"));
+                            let lk = k.to_ascii_lowercase();
+                            let by_name = NAME_HINTS.iter().any(|h| lk.contains(h));
+                            let by_desc = is_string(p) && DESC_HINTS.iter().any(|h| desc.contains(h));
+                            if annotated || by_name || by_desc {
+                                found.push((plugin.to_string(), k.clone(), desc));
+                            }
+                        }
+                    }
+                    m.values().for_each(|x| walk(x, plugin, found));
+                }
+                Value::Array(a) => a.iter().for_each(|x| walk(x, plugin, found)),
+                _ => {}
+            }
+        }
+        let dir = Path::new(env!("CARGO_MANIFEST_DIR")).join("../plugins");
+        let mut found = Vec::new();
+        let mut schemas = 0;
+        for entry in std::fs::read_dir(&dir).unwrap() {
+            let path = entry.unwrap().path().join("schema.json");
+            let Ok(text) = std::fs::read_to_string(&path) else { continue };
+            let schema: Value = serde_json::from_str(&text).unwrap_or_else(|e| panic!("{}: {e}", path.display()));
+            let plugin = path.parent().unwrap().file_name().unwrap().to_string_lossy().into_owned();
+            walk(&schema, &plugin, &mut found);
+            schemas += 1;
+        }
+        assert!(schemas >= 30, "only {schemas} schemas found under {}", dir.display());
+        let mut problems = Vec::new();
+        for (plugin, key, desc) in &found {
+            if !is_secret_key(key) && !REVIEWED_NOT_SECRET.iter().any(|(k, _)| k == key) {
+                problems.push(format!("{plugin}: `{key}` ({desc})"));
+            }
+        }
+        assert!(problems.is_empty(), "schema keys that look secret but are not redacted:\n{}", problems.join("\n"));
+        // The walker really sees the known credentials (A-05).
+        for k in ["auth_header", "webhook_url", "amqp_url", "api_key", "api_token", "bot_token", "password", "token", "auth_token"] {
+            assert!(found.iter().any(|(_, fk, _)| fk == k), "`{k}` not found in any schema");
+            assert!(is_secret_key(k), "{k}");
+        }
+    }
 }
 
 /// `true` when `path` is absolute, has no `..` and lies under one of
@@ -1123,6 +1781,7 @@ pub fn validate_config(content: &str) -> Value {
                     }
                 }
                 agent_warnings(&cfg, &mut warnings);
+                default_list_warnings(&cfg, &mut warnings);
                 match check_config_document(content) {
                     Ok((_, found)) => {
                         // Placeholder problems only matter for PUT (a config
@@ -1147,6 +1806,130 @@ pub fn validate_config(content: &str) -> Value {
         "warnings": warnings,
         "plugins": plugin_ids,
     })
+}
+
+/// Plugin list keys whose explicit value REPLACES a built-in default list,
+/// with the `extra_*` key that extends the defaults instead:
+/// `(plugin id, list key, extra key, defaults, case-insensitive)`.
+type DefaultList = (
+    &'static str,
+    &'static str,
+    &'static str,
+    fn() -> Vec<String>,
+    bool,
+);
+
+const DEFAULT_LISTS: &[DefaultList] = &[
+    (
+        "detector.scanner_fingerprint",
+        "scanners",
+        "extra_scanners",
+        hiveguard_core::detectors::scanner_fingerprint::default_scanner_signatures,
+        true,
+    ),
+    (
+        "detector.path_probe",
+        "paths",
+        "extra_paths",
+        hiveguard_core::detectors::path_probe::default_probe_paths,
+        false,
+    ),
+    (
+        "detector.path_probe",
+        "segment_paths",
+        "extra_segment_paths",
+        hiveguard_core::detectors::path_probe::default_segment_paths,
+        true,
+    ),
+    (
+        "detector.path_probe",
+        "query_patterns",
+        "extra_query_patterns",
+        hiveguard_core::detectors::path_probe::default_query_patterns,
+        true,
+    ),
+    (
+        "detector.webshell_probe",
+        "legit_paths",
+        "extra_legit_paths",
+        hiveguard_core::detectors::webshell_probe::default_legit_php_paths,
+        false,
+    ),
+    (
+        "detector.webshell_probe",
+        "ignore_user_agents",
+        "extra_ignore_user_agents",
+        hiveguard_core::detectors::webshell_probe::default_webshell_ignore_user_agents,
+        true,
+    ),
+    (
+        "detector.campaign",
+        "ignore_user_agents",
+        "extra_ignore_user_agents",
+        hiveguard_core::detectors::campaign::default_campaign_ignore_user_agents,
+        true,
+    ),
+];
+
+/// How many missing defaults a warning names before summarising.
+const MISSING_DEFAULTS_SHOWN: usize = 15;
+
+/// Warn when a plugin sets an explicit list that replaces built-in defaults
+/// and leaves some of them out: defaults added by later releases (e.g. a new
+/// scanner signature) then never reach that host. An empty list is a
+/// deliberate "off" and is not reported.
+fn default_list_warnings(cfg: &HiveGuardConfig, warnings: &mut Vec<String>) {
+    for (i, p) in cfg.plugins.iter().enumerate() {
+        for (id, key, extra_key, defaults, ci) in DEFAULT_LISTS {
+            if p.id != *id {
+                continue;
+            }
+            let Some(Value::Array(items)) = p.config.get(*key) else {
+                continue;
+            };
+            if items.is_empty() {
+                continue;
+            }
+            let norm = |s: &str| if *ci { s.to_lowercase() } else { s.to_string() };
+            let configured: HashSet<String> = items
+                .iter()
+                .chain(
+                    p.config
+                        .get(*extra_key)
+                        .and_then(Value::as_array)
+                        .into_iter()
+                        .flatten(),
+                )
+                .filter_map(Value::as_str)
+                .map(norm)
+                .collect();
+            let missing: Vec<String> = defaults()
+                .into_iter()
+                .filter(|d| !configured.contains(&norm(d)))
+                .collect();
+            if missing.is_empty() {
+                continue;
+            }
+            let mut shown = missing
+                .iter()
+                .take(MISSING_DEFAULTS_SHOWN)
+                .map(|m| format!("`{m}`"))
+                .collect::<Vec<_>>()
+                .join(", ");
+            if missing.len() > MISSING_DEFAULTS_SHOWN {
+                shown.push_str(&format!(
+                    " … (+{} more)",
+                    missing.len() - MISSING_DEFAULTS_SHOWN
+                ));
+            }
+            warnings.push(format!(
+                "plugins[{i}] (`{id}`): explicit `{key}` replaces the built-in default list, so {n} default(s) are not active \
+                 and defaults added by future releases will not apply: {shown}. Recommended: drop `{key}` and put only \
+                 your additions in `{extra_key}` (it extends the defaults)",
+                n = missing.len(),
+            ));
+        }
+    }
 }
 
 /// Warnings about the `agent:` section (read-only token, limits).
@@ -1399,6 +2182,105 @@ mod tests {
         assert_eq!(v["plugins"][0], "enforcer.observe");
     }
 
+    #[test]
+    fn validate_warns_about_lists_that_drop_builtin_defaults() {
+        use hiveguard_core::detectors::path_probe::default_query_patterns;
+        use hiveguard_core::detectors::scanner_fingerprint::default_scanner_signatures;
+
+        let defaults = default_scanner_signatures();
+        assert!(
+            defaults.iter().any(|s| s == "mozlila"),
+            "test premise: mozlila is a default"
+        );
+        // An old copy of the defaults (without `mozlila`) plus one addition.
+        let old: Vec<String> = defaults
+            .iter()
+            .filter(|s| *s != "mozlila")
+            .cloned()
+            .collect();
+        let quote = |s: &str| serde_json::to_string(s).unwrap();
+        let list = old.iter().map(|s| quote(s)).collect::<Vec<_>>().join(", ");
+        let yaml = format!(
+            "{BASE}  - id: detector.scanner_fingerprint\n    config:\n      scanners: [{list}, \"L9Scan\"]\n\
+             \x20 - id: detector.path_probe\n    config:\n      paths: [\"/wp-login.php\"]\n      segment_paths: []\n\
+             \x20     extra_paths: [\"/xmlrpc.php\"]\n      query_patterns: [{qp}]\n",
+            BASE = "node:\n  name: t\n  data_dir: /tmp/hg-validate-test\nplugins:\n  - id: enforcer.observe\n  - id: scoring.default\n",
+            qp = default_query_patterns().iter().map(|s| quote(&s.to_uppercase())).collect::<Vec<_>>().join(", "),
+        );
+        let v = validate_config(&yaml);
+        let warnings: Vec<String> = v["warnings"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|w| w.as_str().unwrap().to_string())
+            .collect();
+        let scan: Vec<&String> = warnings
+            .iter()
+            .filter(|w| w.contains("`detector.scanner_fingerprint`"))
+            .collect();
+        assert_eq!(scan.len(), 1, "{v}");
+        assert!(scan[0].contains("explicit `scanners`"), "{}", scan[0]);
+        assert!(
+            scan[0].contains("1 default(s)") && scan[0].contains("`mozlila`"),
+            "{}",
+            scan[0]
+        );
+        assert!(scan[0].contains("`extra_scanners`"), "{}", scan[0]);
+
+        let probe: Vec<&String> = warnings
+            .iter()
+            .filter(|w| w.contains("`detector.path_probe`"))
+            .collect();
+        assert_eq!(probe.len(), 1, "only `paths`: {probe:?}");
+        assert!(
+            probe[0].contains("explicit `paths`") && probe[0].contains("`extra_paths`"),
+            "{}",
+            probe[0]
+        );
+        // Covered by extra_paths → not reported as missing.
+        assert!(!probe[0].contains("`/xmlrpc.php`"), "{}", probe[0]);
+        assert!(probe[0].contains("`/.env`"), "{}", probe[0]);
+        // segment_paths: [] is a deliberate "off"; query_patterns hold every
+        // default (case-insensitive key) → no warning for either.
+        assert!(
+            !warnings
+                .iter()
+                .any(|w| w.contains("segment_paths") || w.contains("query_patterns")),
+            "{warnings:?}"
+        );
+
+        // Defaults untouched (no list, or only extra_*) → no warning.
+        let yaml = "node:\n  name: t\n  data_dir: /tmp/hg-validate-test\nplugins:\n  - id: enforcer.observe\n  - id: scoring.default\n\
+                    \x20 - id: detector.scanner_fingerprint\n    config:\n      extra_scanners: [\"L9Scan\"]\n\
+                    \x20 - id: detector.path_probe\n";
+        let v = validate_config(yaml);
+        assert!(
+            !v["warnings"].to_string().contains("built-in default list"),
+            "{}",
+            v["warnings"]
+        );
+    }
+
+    #[test]
+    fn missing_defaults_list_is_capped() {
+        let cfg: HiveGuardConfig = serde_yaml::from_str(
+            "node:\n  name: t\n  data_dir: /tmp/hg-validate-test\nplugins:\n  - id: detector.scanner_fingerprint\n    config:\n      scanners: [\"only-mine\"]\n",
+        )
+        .unwrap();
+        let mut w = Vec::new();
+        default_list_warnings(&cfg, &mut w);
+        assert_eq!(w.len(), 1);
+        let n = hiveguard_core::detectors::scanner_fingerprint::default_scanner_signatures().len();
+        if n > MISSING_DEFAULTS_SHOWN {
+            assert!(
+                w[0].contains(&format!("(+{} more)", n - MISSING_DEFAULTS_SHOWN)),
+                "{}",
+                w[0]
+            );
+        }
+        assert!(w[0].contains(&format!("{n} default(s)")), "{}", w[0]);
+    }
+
     // Lib unit tests do not include `plugin_links.rs` (binary only): link the
     // plugins the validation tests need so their descriptors are registered.
     #[cfg(feature = "detector-ssh-bruteforce")]
@@ -1503,7 +2385,7 @@ agent:
         assert!(out.contains("ingest: {enabled: true, token: \"<redacted>\", parser: auto}"), "{out}");
         assert!(out.contains("password: ${env:HG_PW}\n"), "{out}");
         assert!(out.contains("empty_token: \"\"\n"), "{out}");
-        assert!(out.contains("    private_key: \"<redacted>\"\n    after: kept\n"), "{out}");
+        assert!(out.contains("    private_key: \"<redacted>\"\n      # <redacted>\n      # <redacted>\n    after: kept\n"), "{out}");
         assert!(out.contains("read_token_file: /etc/hiveguard/agent-token"), "{out}");
         assert!(out.starts_with("# HiveGuard production config\nnode:\n"), "{out}");
         assert!(out.contains("\nplugins:\n- id: ui.rest\n"), "{out}");

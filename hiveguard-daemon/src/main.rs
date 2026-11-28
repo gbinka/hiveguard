@@ -8,6 +8,7 @@ mod cluster;
 // `obsolete/daemon-src/alert_manager.rs`.
 mod fail2ban_import;
 mod agent_api;
+mod journal_log;
 mod metrics;
 mod agent_logs;
 mod pipeline;
@@ -234,7 +235,19 @@ async fn main() {
             std::io::stdout().is_terminal(),
             std::env::var_os("JOURNAL_STREAM").as_deref(),
         );
-        tracing_subscriber::fmt().with_ansi(ansi).init();
+        let journal_stream = std::env::var_os("JOURNAL_STREAM");
+        if journal_log::stdout_is_journal(journal_stream.as_deref()) {
+            // Under systemd: prefix each line with its sd-daemon priority so
+            // journald stores WARN/ERROR as priority 4/3 instead of 6.
+            tracing_subscriber::fmt()
+                .with_ansi(false)
+                .event_format(journal_log::JournalPrefixed(
+                    tracing_subscriber::fmt::format().with_ansi(false),
+                ))
+                .init();
+        } else {
+            tracing_subscriber::fmt().with_ansi(ansi).init();
+        }
     }
 
     let cli = Cli::parse();
@@ -380,6 +393,13 @@ async fn run_daemon(config_path: Option<PathBuf>, socket_path: PathBuf) {
         tracing::warn!("Failed to parse whitelist from config: {e}");
         Vec::new()
     });
+    // Seeds and DNS resolvers are never banned (audit A-02: a spoofed scan
+    // must not cut the node off its peers or its resolver). Runtime-only;
+    // the init below revokes the bans they cover before the sync.
+    if config.node.protect_infrastructure {
+        let infra = whitelist_sync::infrastructure_nets(&config).await;
+        whitelist_sync::protect_infrastructure(&state, None, infra, "seeds/resolvers").await;
+    }
     if let Err(e) = whitelist_sync::init_whitelist_and_sync(&state, config_whitelist, &mut *enforcer).await {
         tracing::error!("Failed to initialize whitelist/firewall: {e}");
         std::process::exit(1);
@@ -613,6 +633,7 @@ async fn run_daemon(config_path: Option<PathBuf>, socket_path: PathBuf) {
         Some(event_tx.clone()),
     )
     .with_source_status(source_status)
+    .with_threat_buffer(config.agent.threat_buffer_size)
     .with_agent(
         agent_api::AgentSupport::new(
             config.plugins.clone(),

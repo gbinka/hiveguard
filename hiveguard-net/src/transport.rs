@@ -50,13 +50,73 @@ pub fn extract_fingerprint_from_cert_der(cert_der: &CertificateDer<'_>) -> Optio
     Some(hex::encode(blake3::hash(&public_key_raw).as_bytes()))
 }
 
+/// Maximum not-yet-accepted inbound connection attempts quinn queues (A-06;
+/// quinn's default is 65 536). A cluster has a handful of peers.
+pub const MAX_INCOMING: usize = 64;
+/// Bytes buffered per queued inbound attempt / across all of them
+/// (quinn defaults: 10 MiB / 100 MiB).
+const INCOMING_BUFFER_SIZE: u64 = 64 * 1024;
+const INCOMING_BUFFER_SIZE_TOTAL: u64 = 4 * 1024 * 1024;
+/// Parallel inbound TLS handshakes in progress (see [`accept_incoming`]).
+pub const MAX_PARALLEL_HANDSHAKES: usize = 16;
+/// An inbound handshake that does not finish within this time is dropped.
+const HANDSHAKE_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(10);
+
+static HANDSHAKE_SLOTS: tokio::sync::Semaphore =
+    tokio::sync::Semaphore::const_new(MAX_PARALLEL_HANDSHAKES);
+
+/// Bound quinn's queue of unaccepted inbound attempts and its buffers.
+fn harden_server_config(mut cfg: quinn::ServerConfig) -> quinn::ServerConfig {
+    cfg.max_incoming(MAX_INCOMING)
+        .incoming_buffer_size(INCOMING_BUFFER_SIZE)
+        .incoming_buffer_size_total(INCOMING_BUFFER_SIZE_TOTAL);
+    cfg
+}
+
+/// Admission control for one inbound QUIC attempt (A-06):
+/// - an address not yet validated gets a stateless Retry first (spoofed
+///   sources cannot make us run TLS handshakes or amplify traffic);
+/// - at most [`MAX_PARALLEL_HANDSHAKES`] handshakes run at once per process,
+///   further attempts are refused instead of queued;
+/// - a handshake must finish within 10 s.
+///
+/// Returns the established connection, or `None` if it was retried, refused,
+/// timed out or failed (all logged at DEBUG only, so floods stay quiet).
+pub async fn accept_incoming(incoming: quinn::Incoming) -> Option<quinn::Connection> {
+    if !incoming.remote_address_validated() && incoming.may_retry() {
+        let _ = incoming.retry();
+        return None;
+    }
+    let Ok(_slot) = HANDSHAKE_SLOTS.try_acquire() else {
+        tracing::debug!(remote = %incoming.remote_address(), "cluster: too many parallel handshakes — refusing");
+        incoming.refuse();
+        return None;
+    };
+    match tokio::time::timeout(HANDSHAKE_TIMEOUT, incoming).await {
+        Ok(Ok(conn)) => Some(conn),
+        Ok(Err(e)) => {
+            tracing::debug!(error = %e, "cluster: inbound handshake failed");
+            None
+        }
+        Err(_) => {
+            tracing::debug!("cluster: inbound handshake timed out");
+            None
+        }
+    }
+}
+
 /// QUIC transport layer with mutual TLS using self-signed certificates.
 pub struct QuicTransport {
     listen_addr: SocketAddr,
     server_config: quinn::ServerConfig,
     client_config: quinn::ClientConfig,
     endpoint: Mutex<Option<quinn::Endpoint>>,
+    /// Inbound client-certificate fingerprint allowlist (permissive mode only).
+    client_allowlist: PeerAllowlist,
 }
+
+/// Shared, runtime-updatable set of allowed client fingerprints. `None` = any.
+type PeerAllowlist = Arc<std::sync::RwLock<Option<std::collections::HashSet<String>>>>;
 
 impl QuicTransport {
     /// Create a new QUIC transport from a node identity and listen address.
@@ -65,9 +125,11 @@ impl QuicTransport {
     /// mode where peers are authenticated at the application layer via fingerprints.
     /// For production cluster mode use [`QuicTransport::new_with_ca`].
     pub fn new(listen_addr: SocketAddr, identity: &NodeIdentity) -> Result<Self, HiveGuardError> {
+        let client_allowlist: PeerAllowlist = Arc::default();
         let server_config = Self::build_server_config(
             CertificateDer::from(identity.certificate_der().to_vec()),
             identity.private_key_der(),
+            client_allowlist.clone(),
         )?;
 
         let client_config = Self::build_client_config(
@@ -80,7 +142,21 @@ impl QuicTransport {
             server_config,
             client_config,
             endpoint: Mutex::new(None),
+            client_allowlist,
         })
+    }
+
+    /// Restrict inbound connections to clients whose certificate fingerprint
+    /// (blake3 of the SPKI, as [`extract_peer_fingerprint`]) is in `allowed`;
+    /// `None` accepts any key (the default). Unknown keys are then refused in
+    /// the TLS handshake itself, before the application sees a connection
+    /// (A-06, intended for `cluster_mode: strict`). Can be changed at runtime;
+    /// it has no effect on a transport built with [`QuicTransport::new_with_ca`].
+    pub fn set_client_allowlist(&self, allowed: Option<std::collections::HashSet<String>>) {
+        *self
+            .client_allowlist
+            .write()
+            .unwrap_or_else(|e| e.into_inner()) = allowed;
     }
 
     /// Create a QUIC transport with CA-chain enforcement (production cluster mode).
@@ -113,6 +189,7 @@ impl QuicTransport {
             server_config,
             client_config,
             endpoint: Mutex::new(None),
+            client_allowlist: Arc::default(),
         })
     }
 
@@ -131,6 +208,15 @@ impl QuicTransport {
         }
 
         tracing::info!(addr = %self.listen_addr, "QUIC server started");
+        if self.listen_addr.ip().is_unspecified() {
+            // A-06: the gossip port is then reachable on every interface and
+            // only a host firewall limits who can start handshakes.
+            tracing::warn!(
+                addr = %self.listen_addr,
+                "cluster: gossip listens on all interfaces — restrict the UDP port \
+                 with a firewall or set node.listen_gossip to a specific address"
+            );
+        }
         Ok(ret)
     }
 
@@ -163,6 +249,7 @@ impl QuicTransport {
     fn build_server_config(
         cert: CertificateDer<'static>,
         key_bytes: Vec<u8>,
+        allow: PeerAllowlist,
     ) -> Result<quinn::ServerConfig, HiveGuardError> {
         let provider = Arc::new(rustls::crypto::ring::default_provider());
         let key = PrivateKeyDer::Pkcs8(key_bytes.into());
@@ -171,7 +258,7 @@ impl QuicTransport {
         let mut server_crypto = rustls::ServerConfig::builder_with_provider(provider.clone())
             .with_protocol_versions(&[&rustls::version::TLS13])
             .map_err(|e| HiveGuardError::Config(format!("TLS version config error: {e}")))?
-            .with_client_cert_verifier(Arc::new(PermissiveCertVerifier { algs }))
+            .with_client_cert_verifier(Arc::new(PermissiveCertVerifier { algs, allow }))
             .with_single_cert(vec![cert], key)
             .map_err(|e| HiveGuardError::Config(format!("TLS server cert error: {e}")))?;
 
@@ -180,7 +267,7 @@ impl QuicTransport {
         let quic_config = quinn::crypto::rustls::QuicServerConfig::try_from(server_crypto)
             .map_err(|e| HiveGuardError::Config(format!("QUIC server config error: {e}")))?;
 
-        Ok(quinn::ServerConfig::with_crypto(Arc::new(quic_config)))
+        Ok(harden_server_config(quinn::ServerConfig::with_crypto(Arc::new(quic_config))))
     }
 
     fn build_client_config(
@@ -241,7 +328,7 @@ impl QuicTransport {
         let quic_config = quinn::crypto::rustls::QuicServerConfig::try_from(server_crypto)
             .map_err(|e| HiveGuardError::Config(format!("QUIC server config error: {e}")))?;
 
-        Ok(quinn::ServerConfig::with_crypto(Arc::new(quic_config)))
+        Ok(harden_server_config(quinn::ServerConfig::with_crypto(Arc::new(quic_config))))
     }
 
     /// Build a client config that verifies the remote server's certificate against
@@ -368,6 +455,7 @@ pub fn decode_message<T: for<'de> Deserialize<'de>>(
 #[derive(Debug)]
 struct PermissiveCertVerifier {
     algs: WebPkiSupportedAlgorithms,
+    allow: PeerAllowlist,
 }
 
 impl ClientCertVerifier for PermissiveCertVerifier {
@@ -377,13 +465,24 @@ impl ClientCertVerifier for PermissiveCertVerifier {
 
     fn verify_client_cert(
         &self,
-        _end_entity: &CertificateDer<'_>,
+        end_entity: &CertificateDer<'_>,
         _intermediates: &[CertificateDer<'_>],
         _now: UnixTime,
     ) -> Result<ClientCertVerified, rustls::Error> {
         // Self-signed chain accepted; the peer's identity is pinned by
         // fingerprint at the application layer, and key possession is proved
-        // by `verify_tls13_signature` below.
+        // by `verify_tls13_signature` below. With an allowlist set, unknown
+        // keys are refused here already (A-06).
+        let allow = self.allow.read().unwrap_or_else(|e| e.into_inner());
+        if let Some(allowed) = allow.as_ref() {
+            let known = extract_fingerprint_from_cert_der(end_entity)
+                .is_some_and(|fp| allowed.contains(&fp));
+            if !known {
+                return Err(rustls::Error::InvalidCertificate(
+                    rustls::CertificateError::ApplicationVerificationFailure,
+                ));
+            }
+        }
         Ok(ClientCertVerified::assertion())
     }
 
@@ -542,6 +641,82 @@ mod tests {
         assert_eq!(client_fp, client_identity.fingerprint());
 
         client_conn.close(0u32.into(), b"bye");
+    }
+
+    /// Server with `accept_incoming` (Retry + handshake gate) and an optional
+    /// client allowlist; returns whether the client's connection was accepted.
+    async fn connect_with_allowlist(allow_client: Option<bool>) -> (bool, usize) {
+        let server_dir = TempDir::new().unwrap();
+        let client_dir = TempDir::new().unwrap();
+        let server_identity = NodeIdentity::generate(server_dir.path()).unwrap();
+        let client_identity = NodeIdentity::generate(client_dir.path()).unwrap();
+
+        let server_transport =
+            QuicTransport::new("127.0.0.1:0".parse().unwrap(), &server_identity).unwrap();
+        match allow_client {
+            None => {}
+            Some(true) => server_transport.set_client_allowlist(Some(
+                [client_identity.fingerprint().to_string()].into_iter().collect(),
+            )),
+            Some(false) => server_transport.set_client_allowlist(Some(
+                ["0".repeat(64)].into_iter().collect(),
+            )),
+        }
+        let server_endpoint = server_transport.start_server().await.unwrap();
+        let server_addr = server_endpoint.local_addr().unwrap();
+
+        let accept_handle = tokio::spawn(async move {
+            // The first attempt from an unvalidated address is answered with
+            // a Retry; the client's retried Initial arrives as a new Incoming.
+            let mut attempts = 0usize;
+            loop {
+                let incoming = server_endpoint.accept().await?;
+                attempts += 1;
+                let validated = incoming.remote_address_validated();
+                let conn = accept_incoming(incoming).await;
+                if validated || conn.is_some() {
+                    return Some((conn, attempts));
+                }
+            }
+        });
+
+        let client_transport =
+            QuicTransport::new("127.0.0.1:0".parse().unwrap(), &client_identity).unwrap();
+        client_transport.start_server().await.unwrap();
+        let client = tokio::time::timeout(
+            std::time::Duration::from_secs(5),
+            client_transport.connect_to_peer(server_addr),
+        )
+        .await;
+        let (server_conn, attempts) =
+            tokio::time::timeout(std::time::Duration::from_secs(5), accept_handle)
+                .await
+                .ok()
+                .and_then(|r| r.ok())
+                .flatten()
+                .unwrap_or((None, 0));
+        if let Some(conn) = &server_conn {
+            assert_eq!(
+                extract_peer_fingerprint(conn).as_deref(),
+                Some(client_identity.fingerprint())
+            );
+        }
+        // TLS 1.3: the client may consider the handshake done before the
+        // server rejects its certificate, so judge by the server side.
+        drop(client);
+        (server_conn.is_some(), attempts)
+    }
+
+    #[tokio::test]
+    async fn accept_incoming_retries_then_connects() {
+        // first Initial → stateless Retry, second (validated) → handshake
+        assert_eq!(connect_with_allowlist(None).await, (true, 2));
+    }
+
+    #[tokio::test]
+    async fn tls_allowlist_admits_pinned_and_refuses_unknown_client() {
+        assert!(connect_with_allowlist(Some(true)).await.0);
+        assert!(!connect_with_allowlist(Some(false)).await.0);
     }
 
     #[test]

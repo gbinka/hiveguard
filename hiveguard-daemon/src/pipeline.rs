@@ -240,6 +240,10 @@ impl Pipeline {
         let mut bans_issued: u64 = 0;
 
         while let Some(mut event) = self.receiver.recv().await {
+            // Dual-stack listeners log IPv4 clients as `::ffff:a.b.c.d`. Every
+            // decision below (whitelist, GeoIP, detector keys, /64
+            // aggregation, nftables set) must see them as IPv4.
+            event.source_ip = hiveguard_core::ip::canonical_ip(event.source_ip);
             let event_start = std::time::Instant::now();
             events_processed += 1;
             let source_name = event.source_name.clone();
@@ -1034,6 +1038,34 @@ mod tests {
         assert_eq!(pipeline.bot_signal_last.len(), 2, "rate-limited per source");
     }
 
+    /// A dual-stack listener logs IPv4 clients as `::ffff:a.b.c.d`. The ban
+    /// must land on the IPv4 address (the IPv6 set never matches IPv4
+    /// packets) and an IPv4 whitelist entry must still protect the client.
+    #[tokio::test]
+    async fn ipv4_mapped_source_is_banned_and_whitelisted_as_ipv4() {
+        use hiveguard_core::bot_registry::BotRule;
+        let dir = tempfile::TempDir::new().unwrap();
+        let state = Arc::new(Mutex::new(StateManager::new(dir.path(), WalSyncMode::None).unwrap()));
+        state.lock().await.add_whitelist("100.64.11.2/32".parse().unwrap()).unwrap();
+        let enforcer: Arc<Mutex<Box<dyn Enforcer>>> = Arc::new(Mutex::new(Box::new(ObserveOnlyEnforcer::new())));
+        let (tx, rx) = mpsc::channel(8);
+        let registry = BotRegistry::new(vec![BotRule {
+            name: "BadScraper".into(), ua_contains: "badscraper".into(), org: String::new(), policy: BotPolicy::Block,
+        }]);
+        let mut pipeline = Pipeline::new(rx, vec![], default_scoring().await, state.clone(), enforcer)
+            .with_bot_registry(Arc::new(Mutex::new(registry)));
+        for mapped in ["::ffff:100.64.11.1", "::ffff:100.64.11.2"] {
+            tx.send(ua_event(mapped.parse().unwrap(), "BadScraper/3.0")).await.unwrap();
+        }
+        drop(tx);
+        pipeline.run().await;
+
+        let st = state.lock().await;
+        let subjects: Vec<String> =
+            st.ban_store().get_all_bans().iter().map(|b| b.subject.to_string()).collect();
+        assert_eq!(subjects, ["100.64.11.1/32"], "IPv4 subject; whitelisted client spared");
+    }
+
     /// Subnet signals (login brute force from a UA-rotating /24) must ban the
     /// whole /24 end to end — regression guard for the July /24 → /32 bug.
     #[tokio::test]
@@ -1601,5 +1633,67 @@ mod tests {
             "{}",
             subnet.reason
         );
+    }
+
+    /// http_auth_failure's subnet tier emits a /24 signal; it bans the /24
+    /// unless a whitelisted address sits inside it. The member hosts are
+    /// banned per address either way (the detector emits both signals).
+    #[tokio::test]
+    async fn auth_failure_subnet_signal_bans_slash24_except_over_whitelist() {
+        use hiveguard_core::detectors::{HttpAuthFailureConfig, HttpAuthFailureDetector};
+        let dir = tempfile::TempDir::new().unwrap();
+        let state = Arc::new(Mutex::new(
+            StateManager::new(dir.path(), WalSyncMode::None).unwrap(),
+        ));
+        let partner: IpAddr = "100.64.97.250".parse().unwrap();
+        state
+            .lock()
+            .await
+            .add_whitelist(ipnet::IpNet::from(partner))
+            .unwrap();
+        let enforcer: Arc<Mutex<Box<dyn Enforcer>>> =
+            Arc::new(Mutex::new(Box::new(ObserveOnlyEnforcer::new())));
+        let (tx, rx) = mpsc::channel(512);
+        let detector = HttpAuthFailureDetector::new(HttpAuthFailureConfig {
+            subnet_threshold: 15,
+            subnet_min_distinct_ips: 2,
+            ..HttpAuthFailureConfig::default()
+        });
+        let mut pipeline = Pipeline::new(
+            rx,
+            vec![Box::new(detector)],
+            default_scoring().await,
+            state.clone(),
+            enforcer,
+        );
+        for net in ["100.64.97", "100.64.98"] {
+            for host in [1u8, 2] {
+                let ip: IpAddr = format!("{net}.{host}").parse().unwrap();
+                for k in 0..10 {
+                    let mut ev = ua_event(ip, "Mozilla/5.0 Firefox/139.0");
+                    ev.event_type = EventType::Http4xx;
+                    ev.metadata.insert("status_code".into(), "401".into());
+                    ev.metadata.insert("remote_user".into(), format!("user{k}"));
+                    tx.send(ev).await.unwrap();
+                }
+            }
+        }
+        drop(tx);
+        pipeline.run().await;
+
+        let st = state.lock().await;
+        let bans = st.ban_store().get_all_bans();
+        let subjects: Vec<String> = bans.iter().map(|b| b.subject.to_string()).collect();
+        assert!(
+            subjects.contains(&"100.64.98.0/24".to_string()),
+            "{subjects:?}"
+        );
+        assert!(
+            st.ban_store().is_banned(&partner).is_none(),
+            "whitelisted neighbour untouched: {subjects:?}"
+        );
+        for host in ["100.64.97.1/32", "100.64.97.2/32"] {
+            assert!(subjects.contains(&host.to_string()), "{host}: {subjects:?}");
+        }
     }
 }

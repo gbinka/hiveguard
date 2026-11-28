@@ -19,6 +19,25 @@ struct Config {
     /// covering DNAT-ed traffic such as Docker published ports. Default off.
     #[serde(default)]
     prerouting_hook: bool,
+    /// Apply single bans/unbans as one `add element`/`delete element`
+    /// transaction (falls back to a full set rewrite on any error). Default on.
+    #[serde(default = "default_incremental_updates")]
+    incremental_updates: bool,
+    /// WARN when the number of active bans exceeds this (0 = off). Alarm only.
+    #[serde(default = "default_ban_count_warn_threshold")]
+    ban_count_warn_threshold: usize,
+    /// Accept replies to connections opened by this host before the `input`
+    /// drop rules (`ct state established,related ct direction reply`). Off.
+    #[serde(default)]
+    accept_outbound_replies: bool,
+}
+
+fn default_ban_count_warn_threshold() -> usize {
+    hiveguard_enforce::nftables::DEFAULT_BAN_COUNT_WARN
+}
+
+fn default_incremental_updates() -> bool {
+    true
 }
 
 fn default_batch_interval() -> u64 {
@@ -83,7 +102,10 @@ impl Plugin for NftablesPlugin {
                 parsed.set_name,
                 Duration::from_secs(parsed.batch_interval_secs),
             )
-            .with_prerouting_hook(parsed.prerouting_hook),
+            .with_prerouting_hook(parsed.prerouting_hook)
+            .with_incremental_updates(parsed.incremental_updates)
+            .with_ban_count_warn(parsed.ban_count_warn_threshold)
+            .with_accept_outbound_replies(parsed.accept_outbound_replies),
         );
         Ok(())
     }
@@ -174,6 +196,31 @@ mod tests {
         enabled["prerouting_hook"] = serde_json::json!(true);
         plugin.init(enabled).await.unwrap();
         assert!(plugin.inner_ref().unwrap().prerouting_hook());
+    }
+
+    #[tokio::test]
+    async fn incremental_updates_default_on_and_can_be_disabled() {
+        let mut plugin = NftablesPlugin {
+            manifest: NftablesPlugin::manifest_fn(),
+            inner: None,
+        };
+        let base = serde_json::json!({"table": "hiveguard", "set_name": "hiveguard_blocklist"});
+        plugin.init(base.clone()).await.unwrap();
+        assert!(plugin.inner_ref().unwrap().incremental_updates());
+        assert!(!plugin.inner_ref().unwrap().accept_outbound_replies());
+        let mut disabled = base;
+        disabled["incremental_updates"] = serde_json::json!(false);
+        disabled["accept_outbound_replies"] = serde_json::json!(true);
+        disabled["ban_count_warn_threshold"] = serde_json::json!(0);
+        plugin.init(disabled).await.unwrap();
+        assert!(!plugin.inner_ref().unwrap().incremental_updates());
+        assert!(plugin.inner_ref().unwrap().accept_outbound_replies());
+        let schema: serde_json::Value =
+            serde_json::from_str(include_str!("../schema.json")).unwrap();
+        assert_eq!(
+            schema["properties"]["incremental_updates"]["type"],
+            serde_json::json!("boolean")
+        );
     }
 
     #[test]

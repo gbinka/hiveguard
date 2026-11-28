@@ -49,3 +49,21 @@ under the default `scoring.default` threshold (100). Before 2026-10 the
 confidence was 0.8 (= 96), so the detector needed a second signal in the
 scoring window and most floods (e.g. the WordPress `batch/v1` exploit wave)
 were never banned by it alone.
+
+## Memory bound and IPv6 aggregation
+
+- `max_tracked_ips` (default `50000`): cap of sources tracked at once.
+  Sources whose newest event left the window are swept every 4096 counted
+  events; when the map is full (and a sweep, at most once per second, frees
+  nothing) new sources are not counted until room frees up (fail-open).
+  Before this key existed the per-source map had no limit and was never
+  pruned, so one request from each address of a botnet (or of a rotating
+  IPv6 /64) stayed in memory for good.
+- `ipv6_prefix` (default `64`): IPv6 sources are counted per /64 and the
+  signal (and so the ban) covers that /64, so rotating addresses inside one
+  /64 does not reset the counter. `0` or `128` = per address (the previous
+  behaviour); otherwise `48..128`. IPv4 is always per address.
+
+Both keys need a binary from the 2026-11 audit fixes or later: older binaries
+reject them (`additionalProperties: false`) and the daemon exits with code 1,
+so deploy the binary first, then the config.

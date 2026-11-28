@@ -31,6 +31,25 @@ CONFIG = Path("/etc/hiveguard/config.yaml")
 BINARY = Path("/usr/local/bin/hiveguard")
 CONTROL = "/run/hiveguard/hiveguard.sock"
 DROPIN = Path("/etc/systemd/system/hiveguard.service.d/90-upgrade-resources.conf")
+# Resource limits + the sandbox / ordering of the repository unit
+# (hiveguard.service). Installed with the new binary, so the post-start
+# observation (nft coverage through netlink, sources started) also checks
+# the sandbox; a rollback restores the previous drop-in.
+RESOURCE_DROPIN = (
+    "[Unit]\n"
+    "After=network-online.target\n"
+    "Wants=network-online.target\n"
+    "[Service]\n"
+    "CPUQuota=200%\n"
+    "MemoryHigh=768M\n"
+    "MemoryMax=1G\n"
+    "TasksMax=256\n"
+    "UMask=0077\n"
+    "ProtectKernelLogs=true\n"
+    "ProtectHostname=true\n"
+    "SystemCallArchitectures=native\n"
+    "RestrictAddressFamilies=AF_UNIX AF_INET AF_INET6 AF_NETLINK\n"
+)
 BACKUPS = Path("/var/backups/hiveguard")
 PACKAGE = Path(__file__).resolve().parent
 OLD_SHA = "f250af08cd6de5ae74f6f21d293c9bff3a576599fbf8543c2935f8af327acd90"
@@ -210,6 +229,21 @@ def covered(net, pool):
     return any(net.version == sup.version and net.subnet_of(sup) for sup in pool)
 
 
+def is_outbound_reply_rule(obj):
+    """The optional first `input` rule of enforcer.nftables `accept_outbound_replies`:
+    `ct state established,related ct direction reply accept` (nothing else matches)."""
+    expr = obj.get("expr", [])
+    if obj.get("chain") != "input" or len(expr) != 3 or expr[2] != {"accept": None}:
+        return False
+    state, direction = expr[0].get("match", {}), expr[1].get("match", {})
+    right = state.get("right")
+    if isinstance(right, dict):
+        right = right.get("set")
+    return (state.get("left") == {"ct": {"key": "state"}} and state.get("op") in ("in", "==")
+            and isinstance(right, list) and sorted(right) == ["established", "related"]
+            and direction == {"op": "==", "left": {"ct": {"key": "direction"}}, "right": "reply"})
+
+
 def inspect_nft(document, exactly_six=False, allow_incomplete=False, prerouting=None):
     """Only the known exclusive HiveGuard table/chain/set layout may be replaced.
 
@@ -220,6 +254,7 @@ def inspect_nft(document, exactly_six=False, allow_incomplete=False, prerouting=
     """
     seen_sets, seen_chains, nets = set(), [], []
     rules = {name: [] for name in CHAINS}
+    reply_rules = 0
     for item in document["nftables"]:
         if "metainfo" in item:
             continue
@@ -244,6 +279,12 @@ def inspect_nft(document, exactly_six=False, allow_incomplete=False, prerouting=
                 nets.extend(element_nets(element))
         elif kind == "rule":
             expr = obj.get("expr", [])
+            if is_outbound_reply_rule(obj):
+                # Must precede every drop rule of the chain and appear once.
+                reply_rules += 1
+                if reply_rules > 1 or rules["input"]:
+                    raise RuntimeError("Foreign rule in managed chain; refusing to erase it")
+                continue
             if obj.get("chain") not in CHAINS or len(expr) != 2 or expr[1] != {"drop": None}:
                 raise RuntimeError("Foreign rule in managed chain; refusing to erase it")
             match = expr[0].get("match", {})
@@ -577,7 +618,7 @@ def install(ssh_ip):
         changed = True
         replace_file(PACKAGE / "hiveguard", BINARY)
         DROPIN.parent.mkdir(mode=0o755, parents=True, exist_ok=True)
-        DROPIN.write_text("[Service]\nCPUQuota=200%\nMemoryHigh=768M\nMemoryMax=1G\nTasksMax=256\n")
+        DROPIN.write_text(RESOURCE_DROPIN)
         os.chmod(DROPIN, 0o644)
         run(["systemctl", "daemon-reload"])
         run(["systemctl", "start", "hiveguard"], timeout=75)

@@ -1,4 +1,4 @@
-use std::collections::{HashSet, VecDeque};
+use std::collections::VecDeque;
 use std::net::IpAddr;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::Duration;
@@ -9,8 +9,9 @@ use ipnet::IpNet;
 
 use crate::detector::Detector;
 use crate::detectors::netkey::subnet_of;
-use crate::http_path::normalize_path;
 use crate::detectors::rate_tier::{fmt_window, RateTier};
+use crate::detectors::subnet_tier::SubnetTier;
+use crate::http_path::normalize_path;
 use crate::models::{Action, DetectionSignal, EventType, NormalizedEvent};
 
 /// Sweep idle per-IP / per-subnet state every this many counted POSTs.
@@ -46,13 +47,14 @@ pub struct HttpLoginBruteforceDetector {
     /// attempts over many addresses of one /24): prefix 0 = off per family.
     subnet_v4_prefix: u8,
     subnet_v6_prefix: u8,
-    /// POSTs from the whole subnet within `window` to fire (0 = off).
-    subnet_threshold: u32,
-    /// Distinct source IPs required in the subnet before it fires, so one
-    /// noisy host (handled per IP anyway) never bans its neighbours.
-    subnet_min_distinct_ips: usize,
-    /// Sliding window of (timestamp, source IP) per subnet.
-    subnet_hits: DashMap<IpNet, VecDeque<(DateTime<Utc>, IpAddr)>>,
+    /// POSTs from the whole subnet within its window (default: `window`)
+    /// from at least `min_distinct_ips` addresses, so one noisy host
+    /// (handled per IP anyway) never bans its neighbours (threshold 0 = off).
+    subnet: SubnetTier,
+    /// Explicit subnet window / ban (`None` = follow `window` /
+    /// `ban_duration`).
+    subnet_window: Option<Duration>,
+    subnet_ban_duration: Option<Duration>,
     /// Slow brute force per IP (threshold 0 = off).
     long: RateTier,
     events: AtomicU64,
@@ -79,20 +81,12 @@ pub const DEFAULT_SUBNET_MIN_DISTINCT_IPS: usize = 5;
 
 impl HttpLoginBruteforceDetector {
     pub fn new() -> Self {
-        Self {
-            paths: default_login_paths(),
-            threshold: 5,
-            window: Duration::from_secs(600), // 10 min
-            ban_duration: Duration::from_secs(86400), // 24h
-            hits: DashMap::new(),
-            subnet_v4_prefix: 0,
-            subnet_v6_prefix: 0,
-            subnet_threshold: DEFAULT_SUBNET_THRESHOLD,
-            subnet_min_distinct_ips: DEFAULT_SUBNET_MIN_DISTINCT_IPS,
-            subnet_hits: DashMap::new(),
-            long: default_long_tier(),
-            events: AtomicU64::new(0),
-        }
+        Self::with_config(
+            default_login_paths(),
+            5,
+            Duration::from_secs(600),   // 10 min
+            Duration::from_secs(86400), // 24h
+        )
     }
 
     pub fn with_config(
@@ -109,12 +103,26 @@ impl HttpLoginBruteforceDetector {
             hits: DashMap::new(),
             subnet_v4_prefix: 0,
             subnet_v6_prefix: 0,
-            subnet_threshold: DEFAULT_SUBNET_THRESHOLD,
-            subnet_min_distinct_ips: DEFAULT_SUBNET_MIN_DISTINCT_IPS,
-            subnet_hits: DashMap::new(),
+            subnet: SubnetTier::new(
+                DEFAULT_SUBNET_THRESHOLD,
+                DEFAULT_SUBNET_MIN_DISTINCT_IPS,
+                window,
+                ban_duration,
+            ),
+            subnet_window: None,
+            subnet_ban_duration: None,
             long: default_long_tier(),
             events: AtomicU64::new(0),
         }
+    }
+
+    fn rebuild_subnet_tier(&mut self, threshold: u32, min_distinct_ips: usize) {
+        self.subnet = SubnetTier::new(
+            threshold,
+            min_distinct_ips,
+            self.subnet_window.unwrap_or(self.window),
+            self.subnet_ban_duration.unwrap_or(self.ban_duration),
+        );
     }
 
     /// Enable subnet aggregation: POSTs from all addresses of one IPv4
@@ -132,8 +140,23 @@ impl HttpLoginBruteforceDetector {
     ) -> Self {
         self.subnet_v4_prefix = v4_prefix.min(32);
         self.subnet_v6_prefix = v6_prefix.min(128);
-        self.subnet_threshold = threshold;
-        self.subnet_min_distinct_ips = min_distinct_ips.max(1);
+        self.rebuild_subnet_tier(threshold, min_distinct_ips);
+        self
+    }
+
+    /// Give subnet aggregation its own window and ban duration (`None` =
+    /// the per-IP `window` / `ban_duration`). Botnets that send one burst
+    /// per address and come back from the next address of the /24 hours
+    /// later need a window far longer than the per-IP one.
+    pub fn with_subnet_window(
+        mut self,
+        window: Option<Duration>,
+        ban_duration: Option<Duration>,
+    ) -> Self {
+        self.subnet_window = window;
+        self.subnet_ban_duration = ban_duration;
+        let (threshold, min) = (self.subnet.threshold(), self.subnet.min_distinct_ips());
+        self.rebuild_subnet_tier(threshold, min);
         self
     }
 
@@ -180,49 +203,38 @@ impl HttpLoginBruteforceDetector {
         if self.events.fetch_add(1, Ordering::Relaxed) % SWEEP_EVERY != SWEEP_EVERY - 1 {
             return;
         }
-        let cutoff = now - chrono::Duration::from_std(self.window).unwrap_or(chrono::Duration::zero());
-        self.hits.retain(|_, d| d.back().is_some_and(|t| *t >= cutoff));
-        self.subnet_hits
-            .retain(|_, d| d.back().is_some_and(|(t, _)| *t >= cutoff));
+        let cutoff =
+            now - chrono::Duration::from_std(self.window).unwrap_or(chrono::Duration::zero());
+        self.hits
+            .retain(|_, d| d.back().is_some_and(|t| *t >= cutoff));
+        self.subnet.sweep(now);
         self.long.sweep(now);
     }
 
     /// Record a POST in the subnet window; returns the subnet signal when
     /// the subnet threshold and the distinct-IP minimum are both reached.
     fn subnet_check(&self, ip: IpAddr, now: DateTime<Utc>, path: &str) -> Option<DetectionSignal> {
-        if self.subnet_threshold == 0 {
+        if !self.subnet.is_enabled() {
             return None;
         }
         let subnet = subnet_of(ip, self.subnet_v4_prefix, self.subnet_v6_prefix)?;
-        let cutoff = now - chrono::Duration::from_std(self.window).unwrap_or(chrono::Duration::zero());
-        let cap = self.subnet_threshold as usize * 4 + 64;
-        let mut deque = self.subnet_hits.entry(subnet).or_default();
-        deque.push_back((now, ip));
-        while deque.front().is_some_and(|(t, _)| *t < cutoff) || deque.len() > cap {
-            deque.pop_front();
-        }
-        let count = deque.len();
-        if count < self.subnet_threshold as usize {
-            return None;
-        }
-        let distinct = deque.iter().map(|(_, a)| *a).collect::<HashSet<_>>().len();
-        if distinct < self.subnet_min_distinct_ips {
-            return None;
-        }
-        deque.clear();
-        drop(deque);
+        let fire = self.subnet.record(subnet, ip, now)?;
+        let (count, distinct) = (fire.count, fire.distinct_ips);
         let reason = format!(
-            "HTTP login brute-force (subnet): {count} POST requests to '{path}' from {distinct} addresses in {subnet} in {:?}",
-            self.window,
+            "HTTP login brute-force (subnet): {count} POST requests to '{path}' from {distinct} addresses in {subnet} in {}",
+            fmt_window(self.subnet.window()),
         );
-        let evidence = format!("{subnet}:http_login_bruteforce:subnet:{count}:{}", now.timestamp() / 60);
+        let evidence = format!(
+            "{subnet}:http_login_bruteforce:subnet:{count}:{}",
+            now.timestamp() / 60
+        );
         Some(DetectionSignal {
             source_ip: subnet,
             severity: 180,
             confidence: 0.90,
             reason,
             evidence_hash: *blake3::hash(evidence.as_bytes()).as_bytes(),
-            suggested_action: Action::Ban(self.ban_duration),
+            suggested_action: Action::Ban(self.subnet.ban_duration()),
             detector_name: self.name().to_string(),
             timestamp: now,
         })
@@ -272,34 +284,58 @@ impl Detector for HttpLoginBruteforceDetector {
         "http_login_bruteforce"
     }
 
+    /// The first signal of [`Detector::process_multi`] (the subnet one when
+    /// the subnet fires: it covers the member IP as well).
     fn process(&self, event: &NormalizedEvent) -> Option<DetectionSignal> {
+        self.process_multi(event).into_iter().next()
+    }
+
+    /// Subnet signal first, then the per-IP one. The per-IP counters see
+    /// every POST even when the subnet fires, so a subnet signal dropped by
+    /// the whitelist or the scoring engine's excluded networks never costs
+    /// the member IP its count.
+    fn process_multi(&self, event: &NormalizedEvent) -> Vec<DetectionSignal> {
         // Match all HTTP event types — the response status doesn't matter,
         // the attempt itself is what we're counting.
         match event.event_type {
             EventType::HttpRequest | EventType::Http4xx | EventType::Http5xx => {}
-            _ => return None,
+            _ => return Vec::new(),
         }
 
         // Only count POST requests (GET to view the login page is normal).
-        let method = event.metadata.get("method")?;
+        let Some(method) = event.metadata.get("method") else {
+            return Vec::new();
+        };
         if !method.eq_ignore_ascii_case("POST") {
-            return None;
+            return Vec::new();
         }
 
-        let request_path = event.metadata.get("path")?;
+        let Some(request_path) = event.metadata.get("path") else {
+            return Vec::new();
+        };
         if !self.matches_login_path(request_path) {
-            return None;
+            return Vec::new();
         }
 
         let ip = event.source_ip;
         let now = event.timestamp;
         self.maybe_sweep(now);
 
-        // Subnet first: a subnet ban covers the member IP as well.
-        if let Some(signal) = self.subnet_check(ip, now, request_path) {
-            return Some(signal);
-        }
+        let mut out = Vec::with_capacity(2);
+        out.extend(self.subnet_check(ip, now, request_path));
+        out.extend(self.host_check(ip, now, request_path));
+        out
+    }
+}
 
+impl HttpLoginBruteforceDetector {
+    /// Per-IP short and long tiers.
+    fn host_check(
+        &self,
+        ip: IpAddr,
+        now: DateTime<Utc>,
+        request_path: &str,
+    ) -> Option<DetectionSignal> {
         let long_fired = self.long.record(ip, now);
 
         let mut deque = self.hits.entry(ip).or_default();
@@ -328,16 +364,13 @@ impl Detector for HttpLoginBruteforceDetector {
             evidence_hash,
             suggested_action: Action::Ban(self.ban_duration),
             detector_name: self.name().to_string(),
-            timestamp: event.timestamp,
+            timestamp: now,
         })
     }
 }
 
 fn default_login_paths() -> Vec<String> {
-    vec![
-        "/wp-login.php".into(),
-        "/xmlrpc.php".into(),
-    ]
+    vec!["/wp-login.php".into(), "/xmlrpc.php".into()]
 }
 
 #[cfg(test)]
@@ -408,7 +441,11 @@ mod tests {
             assert!(det.process(&ev).is_none(), "POST #{} before threshold", i);
         }
         // 5th POST should trigger
-        let ev = make_post_event("10.0.0.1", "/wp-login.php", now + chrono::Duration::seconds(50));
+        let ev = make_post_event(
+            "10.0.0.1",
+            "/wp-login.php",
+            now + chrono::Duration::seconds(50),
+        );
         let signal = det.process(&ev);
         assert!(signal.is_some(), "5th POST should trigger detection");
         let s = signal.unwrap();
@@ -454,7 +491,11 @@ mod tests {
         }
 
         // 3rd POST 2 minutes later — first 2 should have expired
-        let ev = make_post_event("10.0.0.1", "/wp-login.php", now + chrono::Duration::seconds(121));
+        let ev = make_post_event(
+            "10.0.0.1",
+            "/wp-login.php",
+            now + chrono::Duration::seconds(121),
+        );
         assert!(det.process(&ev).is_none(), "Old hits should have expired");
     }
 
@@ -470,7 +511,10 @@ mod tests {
         let ev1 = make_post_event("5.5.5.5", "/xmlrpc.php", now);
         assert!(det.process(&ev1).is_none());
         let ev2 = make_post_event("5.5.5.5", "/xmlrpc.php", now + chrono::Duration::seconds(5));
-        assert!(det.process(&ev2).is_some(), "2nd POST to xmlrpc should trigger");
+        assert!(
+            det.process(&ev2).is_some(),
+            "2nd POST to xmlrpc should trigger"
+        );
     }
 
     #[test]
@@ -607,7 +651,89 @@ mod tests {
             let ev = make_post_event(&format!("2001:db8:7:7::{i:x}"), "/wp-login.php", now);
             last = det.process(&ev);
         }
-        assert_eq!(last.expect("v6 subnet").source_ip.to_string(), "2001:db8:7:7::/64");
+        assert_eq!(
+            last.expect("v6 subnet").source_ip.to_string(),
+            "2001:db8:7:7::/64"
+        );
+    }
+
+    /// Production 2026-11: WordPress login kits send ~20 POSTs per address in
+    /// 1–3 min (banned on the 20th by the 20 / 1 h per-IP rule) and continue
+    /// from the next address of the same /24 hours later. A 24 h subnet
+    /// window bans the /24 during the second address's burst.
+    #[test]
+    fn subnet_window_and_ban_can_be_longer_than_the_per_ip_window() {
+        let det = prod_short_tier()
+            .with_subnet_aggregation(24, 64, 30, 2)
+            .with_subnet_window(
+                Some(Duration::from_secs(86_400)),
+                Some(Duration::from_secs(172_800)),
+            );
+        let t0 = Utc::now();
+        let mut delivered = 0;
+        let mut subnet = None;
+        'outer: for h in 0..20i64 {
+            let ip = format!("100.64.86.{}", h + 1);
+            for k in 0..20i64 {
+                let ts = t0 + chrono::Duration::hours(2 * h) + chrono::Duration::seconds(6 * k);
+                delivered += 1;
+                let out = det.process_multi(&make_post_event(&ip, "/wp-login.php", ts));
+                if let Some(s) = out.iter().find(|s| s.source_ip.prefix_len() == 24) {
+                    subnet = Some(s.clone());
+                    break 'outer;
+                }
+                if !out.is_empty() {
+                    break; // host banned
+                }
+            }
+        }
+        let s = subnet.expect("subnet signal");
+        assert_eq!(delivered, 30, "instead of 400");
+        assert_eq!(s.source_ip.to_string(), "100.64.86.0/24");
+        assert_eq!(
+            s.suggested_action,
+            Action::Ban(Duration::from_secs(172_800))
+        );
+        assert!(s.reason.contains("in 24h"), "{}", s.reason);
+
+        // Without the explicit window the subnet tier follows the 1 h window.
+        let det = prod_short_tier().with_subnet_aggregation(24, 64, 30, 2);
+        for h in 0..20i64 {
+            for k in 0..19i64 {
+                let ts = t0 + chrono::Duration::hours(2 * h) + chrono::Duration::seconds(6 * k);
+                let ev = make_post_event(&format!("100.64.87.{}", h + 1), "/wp-login.php", ts);
+                assert!(det.process_multi(&ev).is_empty());
+            }
+        }
+    }
+
+    #[test]
+    fn subnet_and_host_signals_are_both_emitted() {
+        let det = rotating_subnet_detector(); // per IP 5, subnet 20 from 5 IPs
+        let now = Utc::now();
+        // 4 + 4 + 4 + 3 = 15 POSTs from four addresses.
+        for i in 1..=4u32 {
+            for k in 0..(if i == 4 { 3 } else { 4 }) {
+                let ev = make_post_event(
+                    &format!("100.64.88.{i}"),
+                    "/wp-login.php",
+                    now + chrono::Duration::seconds(k),
+                );
+                assert!(det.process_multi(&ev).is_empty());
+            }
+        }
+        // 5th address: 4 POSTs, then the 5th is the 20th of the /24 *and* the
+        // 5th of the address.
+        let mut out = Vec::new();
+        for k in 0..5 {
+            out = det.process_multi(&make_post_event(
+                "100.64.88.5",
+                "/wp-login.php",
+                now + chrono::Duration::seconds(k),
+            ));
+        }
+        let nets: Vec<String> = out.iter().map(|s| s.source_ip.to_string()).collect();
+        assert_eq!(nets, ["100.64.88.0/24", "100.64.88.5/32"]);
     }
 
     #[test]

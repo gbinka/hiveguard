@@ -5,6 +5,8 @@ use hiveguard_core::Detector;
 use hiveguard_core::detectors::http_4xx_flood::{default_ignore_paths, default_ignore_statuses};
 use hiveguard_core::detectors::Http4xxFloodDetector;
 use hiveguard_core::models::EventType;
+use hiveguard_core::detectors::netkey::{validate_ipv6_prefix, DEFAULT_IPV6_PREFIX};
+use hiveguard_core::detectors::http_4xx_flood::DEFAULT_MAX_TRACKED_IPS;
 use hiveguard_plugin_api::prelude::*;
 use serde::Deserialize;
 
@@ -21,6 +23,10 @@ struct Config {
     /// Normalised-path prefixes whose 4xx are not counted (default: browser
     /// icon / manifest files; [] = count all).
     ignore_paths: Option<Vec<String>>,
+    /// Cap of sources tracked at once (memory bound; default 50000).
+    max_tracked_ips: Option<usize>,
+    /// IPv6 counting/ban prefix (default 64; 0/128 = per address).
+    ipv6_prefix: Option<u8>,
 }
 
 pub struct Http4xxFloodPlugin {
@@ -62,6 +68,8 @@ impl Http4xxFloodPlugin {
         Http4xxFloodDetector::with_config(threshold, window, ban)
             .with_ignore_statuses(cfg.ignore_statuses.unwrap_or_else(default_ignore_statuses))
             .with_ignore_paths(cfg.ignore_paths.unwrap_or_else(default_ignore_paths))
+            .with_ipv6_prefix(cfg.ipv6_prefix.unwrap_or(DEFAULT_IPV6_PREFIX))
+            .with_max_tracked_ips(cfg.max_tracked_ips.unwrap_or(DEFAULT_MAX_TRACKED_IPS))
     }
 }
 
@@ -74,6 +82,8 @@ impl Plugin for Http4xxFloodPlugin {
     async fn init(&mut self, cfg: serde_json::Value) -> PluginResult<()> {
         let cfg: Config = serde_json::from_value(cfg)
             .map_err(|e| PluginError::ConfigValidation(e.to_string()))?;
+        validate_ipv6_prefix("ipv6_prefix", cfg.ipv6_prefix.unwrap_or(DEFAULT_IPV6_PREFIX))
+            .map_err(PluginError::ConfigValidation)?;
         self.detector = Self::from_config(cfg);
         Ok(())
     }
@@ -277,6 +287,27 @@ mod tests {
                 hiveguard_plugin_api::validate_against_schema(schema, &bad).is_err(),
                 "{bad}"
             );
+        }
+    }
+
+    #[tokio::test]
+    async fn memory_bound_keys_are_accepted_and_validated() {
+        let p = Http4xxFloodPlugin::create(
+            test_ctx(),
+            serde_json::json!({ "max_tracked_ips": 1000, "ipv6_prefix": 64 }),
+        )
+        .await;
+        assert!(p.is_ok());
+        assert!(Http4xxFloodPlugin::create(test_ctx(), serde_json::json!({ "ipv6_prefix": 0 }))
+            .await
+            .is_ok());
+        assert!(Http4xxFloodPlugin::create(test_ctx(), serde_json::json!({ "ipv6_prefix": 16 }))
+            .await
+            .is_err());
+        let schema: serde_json::Value =
+            serde_json::from_str(include_str!("../schema.json")).unwrap();
+        for key in ["max_tracked_ips", "ipv6_prefix"] {
+            assert!(schema["properties"].get(key).is_some(), "schema lacks {key}");
         }
     }
 }

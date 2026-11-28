@@ -2,7 +2,7 @@ use std::path::PathBuf;
 use std::sync::Arc;
 use std::time::Instant;
 
-use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
+use tokio::io::{AsyncBufReadExt, AsyncReadExt, AsyncWriteExt, BufReader};
 use tokio::net::UnixListener;
 use tokio::sync::Mutex;
 use tracing::{error, info, warn};
@@ -13,6 +13,42 @@ use hiveguard_core::config::parse_duration_string;
 use hiveguard_core::models::{BanRecord, BanSource};
 use hiveguard_core::persistence::StateManager;
 use hiveguard_enforce::Enforcer;
+
+/// Upper bound for one request line. Every `ApiRequest` is a few hundred
+/// bytes; the cap only stops a client from growing the line buffer forever.
+const MAX_REQUEST_BYTES: u64 = 64 * 1024;
+/// A client that does not finish its request line in this time is dropped,
+/// so idle connections cannot pile up tasks.
+const REQUEST_READ_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(5);
+
+/// Read one `\n`-terminated request line of at most `max` bytes within
+/// `timeout`. `Ok(None)` = the client closed without sending anything.
+async fn read_request_line<R>(
+    reader: R,
+    max: u64,
+    timeout: std::time::Duration,
+) -> Result<Option<String>, String>
+where
+    R: tokio::io::AsyncRead + Unpin,
+{
+    // `take(max + 1)` lets an over-long line be told apart from one of exactly `max` bytes.
+    let mut limited = BufReader::new(reader.take(max + 1));
+    let mut buf = Vec::new();
+    let n = match tokio::time::timeout(timeout, limited.read_until(b'\n', &mut buf)).await {
+        Err(_) => return Err(format!("request not received within {}s", timeout.as_secs())),
+        Ok(Err(e)) => return Err(format!("failed to read request: {e}")),
+        Ok(Ok(n)) => n,
+    };
+    if n == 0 {
+        return Ok(None);
+    }
+    if buf.len() as u64 > max {
+        return Err(format!("request exceeds {max} bytes"));
+    }
+    String::from_utf8(buf)
+        .map(Some)
+        .map_err(|_| "request is not valid UTF-8".to_string())
+}
 
 /// Hook invoked with a freshly-issued manual ban so it can be replicated to
 /// cluster peers (wired to `ClusterHandle::announce_local_ban` in `main.rs`;
@@ -129,17 +165,16 @@ impl SocketServer {
         on_ban: Option<BanHook>,
     ) {
         let (reader, mut writer) = stream.into_split();
-        let mut buf_reader = BufReader::new(reader);
-        let mut line = String::new();
-
-        match buf_reader.read_line(&mut line).await {
-            Ok(0) => return, // EOF
-            Ok(_) => {}
+        let line = match read_request_line(reader, MAX_REQUEST_BYTES, REQUEST_READ_TIMEOUT).await {
+            Ok(Some(line)) => line,
+            Ok(None) => return, // EOF
             Err(e) => {
-                warn!("Failed to read from socket: {}", e);
+                warn!("Rejected socket request: {}", e);
+                let resp = ApiResponse::Error { message: e };
+                let _ = Self::send_response(&mut writer, &resp).await;
                 return;
             }
-        }
+        };
 
         let request: ApiRequest = match serde_json::from_str(line.trim()) {
             Ok(r) => r,
@@ -499,15 +534,18 @@ impl SocketServer {
     }
 }
 
-/// Parse a target string as an IP or CIDR network.
+/// Parse a target string as an IP or CIDR network. IPv4-mapped input
+/// (`::ffff:a.b.c.d`) becomes IPv4, so it reaches the IPv4 nftables set and
+/// matches IPv4 bans and whitelist entries.
 fn parse_target(target: &str) -> Result<ipnet::IpNet, String> {
+    use hiveguard_core::ip::canonical_net;
     // Try CIDR first
     if let Ok(net) = target.parse::<ipnet::IpNet>() {
-        return Ok(net);
+        return Ok(canonical_net(net));
     }
     // Try bare IP → /32 or /128
     if let Ok(ip) = target.parse::<std::net::IpAddr>() {
-        return Ok(ipnet::IpNet::from(ip));
+        return Ok(canonical_net(ipnet::IpNet::from(ip)));
     }
     Err(format!(
         "Invalid IP or CIDR: '{}'. Use format like 10.0.0.1 or 10.0.0.0/24",
@@ -542,6 +580,34 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn request_line_is_bounded_in_size_and_time() {
+        use std::time::Duration;
+        use tokio::io::AsyncWriteExt as _;
+
+        // Normal request, with and without trailing newline.
+        let r = read_request_line(&b"{\"Status\":null}\n"[..], 64, Duration::from_secs(1)).await;
+        assert_eq!(r.unwrap().as_deref(), Some("{\"Status\":null}\n"));
+        let r = read_request_line(&b"\"Status\""[..], 64, Duration::from_secs(1)).await;
+        assert_eq!(r.unwrap().as_deref(), Some("\"Status\""));
+        // Exactly at the limit is accepted, one byte more is refused.
+        let exact = [b'a'; 64];
+        assert!(read_request_line(&exact[..], 64, Duration::from_secs(1)).await.unwrap().is_some());
+        let over = [b'a'; 10_000];
+        let e = read_request_line(&over[..], 64, Duration::from_secs(1)).await.unwrap_err();
+        assert!(e.contains("exceeds 64 bytes"), "{e}");
+        // EOF without data.
+        assert_eq!(read_request_line(&b""[..], 64, Duration::from_secs(1)).await.unwrap(), None);
+        // Non-UTF-8.
+        assert!(read_request_line(&[0xff, 0xfe, b'\n'][..], 64, Duration::from_secs(1)).await.is_err());
+
+        // A client that connects and never finishes the line is dropped.
+        let (mut client, server) = tokio::io::duplex(1024);
+        client.write_all(b"{\"Sta").await.unwrap();
+        let e = read_request_line(server, 64, Duration::from_millis(100)).await.unwrap_err();
+        assert!(e.contains("not received"), "{e}");
+    }
+
+    #[tokio::test]
     async fn socket_refuses_too_wide_ban_and_whitelist() {
         let dir = tempfile::tempdir().unwrap();
         let state = Arc::new(Mutex::new(StateManager::new(dir.path(), WalSyncMode::None).unwrap()));
@@ -561,5 +627,23 @@ mod tests {
         // Removing is never restricted.
         let r = run(ApiRequest::WhitelistRemove { target: "100.65.1.0/24".into() }, &state).await;
         assert!(matches!(r, ApiResponse::Ok { .. }), "{r:?}");
+    }
+
+    #[tokio::test]
+    async fn socket_ipv4_mapped_target_is_handled_as_ipv4() {
+        let dir = tempfile::tempdir().unwrap();
+        let state = Arc::new(Mutex::new(StateManager::new(dir.path(), WalSyncMode::None).unwrap()));
+        let r = run(ApiRequest::Ban { target: "::ffff:100.64.12.3".into(), duration: Some("1h".into()), reason: None }, &state).await;
+        assert!(matches!(&r, ApiResponse::Ok { message } if message.contains("100.64.12.3/32")), "{r:?}");
+        let subjects: Vec<String> =
+            state.lock().await.ban_store().get_all_bans().iter().map(|b| b.subject.to_string()).collect();
+        assert_eq!(subjects, ["100.64.12.3/32"]);
+        // Either spelling removes it.
+        let r = run(ApiRequest::Unban { target: "::ffff:100.64.12.3/128".into() }, &state).await;
+        assert!(matches!(&r, ApiResponse::Ok { message } if !message.contains("not banned")), "{r:?}");
+        assert!(state.lock().await.ban_store().get_all_bans().is_empty());
+        // A mapped /120 is the IPv4 /24; a mapped /96 is not widened to 0.0.0.0/0.
+        assert_eq!(parse_target("::ffff:100.64.12.0/120").unwrap().to_string(), "100.64.12.0/24");
+        assert_eq!(parse_target("::ffff:0.0.0.0/96").unwrap().to_string(), "::ffff:0.0.0.0/96");
     }
 }

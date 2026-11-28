@@ -24,6 +24,14 @@ struct Config {
     ignore_user_agents: Option<Vec<String>>,
     #[serde(default)]
     extra_ignore_user_agents: Vec<String>,
+    /// ASNs that verify an ignore_user_agents match (empty list = no check).
+    ignore_user_agents_asns: Option<Vec<u32>>,
+    /// Honour an ignore_user_agents match on events without `geo_asn`.
+    ignore_user_agents_unverified: Option<bool>,
+    /// Hits a shared-fingerprint participant needs for the full ban.
+    participant_min_requests: Option<usize>,
+    /// Ban for a shared-fingerprint participant below that.
+    single_hit_ban_secs: Option<u64>,
     ignore_vhosts: Option<Vec<String>>,
     ignore_redirects: Option<bool>,
     vhost_min_distinct_ips: Option<usize>,
@@ -85,6 +93,19 @@ impl CampaignPlugin {
                 .map(Duration::from_secs)
                 .unwrap_or(d.ban_duration),
             ignore_user_agents: ignore,
+            ignore_user_agents_asns: cfg
+                .ignore_user_agents_asns
+                .unwrap_or(d.ignore_user_agents_asns),
+            ignore_user_agents_unverified: cfg
+                .ignore_user_agents_unverified
+                .unwrap_or(d.ignore_user_agents_unverified),
+            participant_min_requests: cfg
+                .participant_min_requests
+                .unwrap_or(d.participant_min_requests),
+            single_hit_ban_duration: cfg
+                .single_hit_ban_secs
+                .map(Duration::from_secs)
+                .unwrap_or(d.single_hit_ban_duration),
             ignore_vhosts: cfg.ignore_vhosts.unwrap_or(d.ignore_vhosts),
             ignore_redirects: cfg.ignore_redirects.unwrap_or(d.ignore_redirects),
             vhost_min_distinct_ips: cfg
@@ -215,6 +236,10 @@ mod tests {
                 "ban_duration_secs": 86400,
                 "ignore_user_agents": ["Googlebot"],
                 "extra_ignore_user_agents": ["site-monitor"],
+                "ignore_user_agents_asns": [15169, 2635],
+                "ignore_user_agents_unverified": false,
+                "participant_min_requests": 2,
+                "single_hit_ban_secs": 3600,
                 "ignore_vhosts": ["intranet.example"],
                 "ignore_redirects": true,
                 "vhost_min_distinct_ips": 40,
@@ -244,6 +269,60 @@ mod tests {
         let schema: serde_json::Value =
             serde_json::from_str(include_str!("../schema.json")).unwrap();
         assert_eq!(schema["additionalProperties"], serde_json::json!(false));
+    }
+
+    #[test]
+    fn schema_accepts_a08_keys() {
+        use hiveguard_plugin_api::validate_against_schema;
+        let schema = include_str!("../schema.json");
+        validate_against_schema(
+            schema,
+            &serde_json::json!({
+                "ignore_user_agents_asns": [],
+                "ignore_user_agents_unverified": true,
+                "participant_min_requests": 1,
+                "single_hit_ban_secs": 600
+            }),
+        )
+        .unwrap();
+        for bad in [
+            serde_json::json!({ "participant_min_requests": 0 }),
+            serde_json::json!({ "single_hit_ban_secs": 0 }),
+            serde_json::json!({ "ignore_user_agents_asns": ["AS15169"] }),
+            serde_json::json!({ "ignore_user_agents_unverified": "yes" }),
+        ] {
+            assert!(validate_against_schema(schema, &bad).is_err(), "{bad}");
+        }
+    }
+
+    /// A-08: a single hit on a hot stock-browser fingerprint gets the short
+    /// ban; the knobs reach the core detector.
+    #[tokio::test]
+    async fn browser_fingerprint_single_hit_gets_short_ban() {
+        let chrome = "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 \
+                      (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36";
+        let ban = |s: &DetectionSignal| match s.suggested_action {
+            hiveguard_core::models::Action::Ban(d) => d.as_secs(),
+            _ => 0,
+        };
+        for (cfg, want) in [
+            (
+                serde_json::json!({"min_distinct_ips": 5, "min_requests": 5, "retro_ban": false, "single_hit_ban_secs": 900}),
+                900,
+            ),
+            (
+                serde_json::json!({"min_distinct_ips": 5, "min_requests": 5, "retro_ban": false, "participant_min_requests": 1}),
+                86400,
+            ),
+        ] {
+            let p = CampaignPlugin::create(test_ctx(), cfg).await.unwrap();
+            for i in 0..5 {
+                p.process_multi(&login(i, chrome));
+            }
+            let out = p.process_multi(&login(50, chrome));
+            assert_eq!(out.len(), 1);
+            assert_eq!(ban(&out[0]), want);
+        }
     }
 
     #[tokio::test]

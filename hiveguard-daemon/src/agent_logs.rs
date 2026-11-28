@@ -17,6 +17,14 @@
 //!   backwards; a gzip file is decompressed forwards, skipping its oldest part
 //!   when the rest of the budget is smaller than the file (gzip ISIZE). A
 //!   rotated file whose mtime is before `since` ends the walk.
+//! - Data newer than `until` (+ `UNTIL_SLACK_SECS`) is skipped without
+//!   spending the budget: plain files by a binary search over line
+//!   timestamps (`seek_newer`), gzip files by sampling the decompressed
+//!   stream (`gz_newer_offset`), so windows in the past are reachable.
+//! - Journal units (`journal:<unit>`) are scanned with a bounded
+//!   `journalctl --reverse --until … -o json` (no shell, watchdog timeout,
+//!   byte/entry caps); entries become syslog-style lines so the same
+//!   parsers, filters and aggregations apply (`scan_journal`).
 //! - Every response says how far back the data actually reaches
 //!   (`coverage_start`, `coverage_complete`); time-series buckets before that
 //!   point are `count: null, covered: false` instead of a misleading 0.
@@ -77,6 +85,23 @@ const MAX_ROTATED: usize = 30;
 /// A gzip file is not touched when more than this many times the remaining
 /// byte budget would have to be decompressed and thrown away to reach its tail.
 const GZ_SKIP_FACTOR: u64 = 16;
+/// Lines stamped up to this many seconds after `until` are still read (logs
+/// are not strictly ordered: nginx stamps a request when it ends). Anything
+/// newer is skipped without spending the scan budget.
+const UNTIL_SLACK_SECS: i64 = 300;
+/// A timestamp probe (binary search / gzip sampling) reads at most this much.
+const PROBE_MAX: usize = 64 << 10;
+/// A gzip file is sampled for its first line newer than `until` every this
+/// many decompressed bytes.
+const GZ_SAMPLE_EVERY: u64 = 32 << 10;
+/// Journal: stop after this many consecutive entries older than `since`.
+const JOURNAL_OLDER_STREAK_STOP: u32 = 10;
+/// Journal: at most this many entries are read per scan (besides the byte budget).
+const JOURNAL_SCAN_MAX_ENTRIES: u64 = 1_000_000;
+/// Journal: a single JSON entry longer than this is skipped.
+const JOURNAL_MAX_ENTRY: usize = 1 << 20;
+/// Journal fields requested from `journalctl` (keeps the JSON small).
+const JOURNAL_FIELDS: &str = "MESSAGE,_COMM,_UID,_PID,SYSLOG_IDENTIFIER,SYSLOG_PID,_HOSTNAME";
 /// `Retry-After` hint for a refused scan (seconds), also used by ui.rest.
 pub const BUSY_RETRY_AFTER_SECS: u64 = 5;
 
@@ -157,8 +182,17 @@ impl Format {
     /// Field names usable in `fields` filters and `group_by` for this format.
     fn field_keys(self) -> &'static [&'static str] {
         match self {
-            Format::Nginx => &["method", "path", "protocol", "status", "bytes", "user_agent"],
-            Format::Ssh => &["user", "invalid_user", "src_port"],
+            Format::Nginx => &[
+                "method",
+                "path",
+                "protocol",
+                "status",
+                "bytes",
+                "user_agent",
+                "vhost",
+                "remote_user",
+            ],
+            Format::Ssh => &["user", "invalid_user", "preauth_close", "src_port"],
             Format::Postfix => &["mechanism"],
             Format::Ufw => &["action", "in", "out", "dst", "proto", "spt", "port", "flags"],
             Format::Syslog => &["host", "program", "pid"],
@@ -169,7 +203,7 @@ impl Format {
     /// Fields whose distinct values are profiled per IP group (`extras`).
     fn profile_fields(self) -> &'static [&'static str] {
         match self {
-            Format::Nginx => &["path", "user_agent"],
+            Format::Nginx => &["path", "user_agent", "vhost"],
             Format::Ssh => &["user"],
             Format::Ufw => &["port"],
             Format::Postfix => &["mechanism"],
@@ -186,9 +220,42 @@ struct FileSource {
     format: Format,
 }
 
+/// Where a queryable source's lines come from.
+#[derive(Debug, Clone)]
+enum Origin {
+    /// A log file (plus its rotated copies).
+    File(PathBuf),
+    /// `journalctl -u <unit>`, entries rendered as syslog-style lines.
+    Journal(String),
+}
+
+/// A source resolved for `logs/query`, `logs/stats` or the IP profile.
+#[derive(Debug, Clone)]
+struct LogSrc {
+    name: String,
+    origin: Origin,
+    format: Format,
+}
+
+/// Line format used for the entries of a journal unit: sshd units are parsed
+/// as `ssh`, postfix units as `postfix`, anything else as `syslog`
+/// (host/program/pid only).
+fn journal_format(unit: &str) -> Format {
+    let stem = unit.strip_suffix(".service").unwrap_or(unit);
+    let stem = stem.split('@').next().unwrap_or(stem);
+    match stem {
+        "ssh" | "sshd" => Format::Ssh,
+        "postfix" => Format::Postfix,
+        _ => Format::Syslog,
+    }
+}
+
 struct Inner {
     files: Vec<FileSource>,
     journal_units: Vec<String>,
+    /// Units of `source.journald` entries (the daemon ingests them): these
+    /// are also scanned by the IP profile.
+    ingested_units: Vec<String>,
     max_scan_bytes: u64,
     max_results: usize,
     journal_timeout_secs: u64,
@@ -198,18 +265,28 @@ struct Inner {
     max_concurrent_scans: usize,
     /// Read-only token + stream cap handed to ui.rest.
     access: AgentAccess,
+    /// Program (+ leading args) run for journal *scans*: always
+    /// `["journalctl"]`; tests substitute a script.
+    journal_cmd: Vec<String>,
 }
 
 impl Inner {
-    fn file(&self, name: &str) -> Result<FileSource, AgentError> {
+    /// Resolve a source name (`nginx`, `journal:ssh`, …) against the allow-list.
+    fn source(&self, name: &str) -> Result<LogSrc, AgentError> {
         if let Some(f) = self.files.iter().find(|f| f.name == name) {
-            return Ok(f.clone());
+            return Ok(LogSrc {
+                name: f.name.clone(),
+                origin: Origin::File(f.path.clone()),
+                format: f.format,
+            });
         }
         if let Some(unit) = name.strip_prefix("journal:") {
             if self.journal_units.iter().any(|u| u == unit) {
-                return Err(bad(format!(
-                    "source `{name}` is a journal; use /api/agent/journal?unit={unit}"
-                )));
+                return Ok(LogSrc {
+                    name: name.to_string(),
+                    origin: Origin::Journal(unit.to_string()),
+                    format: journal_format(unit),
+                });
             }
         }
         Err(AgentError::NotFound(format!("unknown log source `{name}`")))
@@ -229,6 +306,7 @@ impl LogEngine {
     pub fn from_config(cfg: &HiveGuardConfig) -> Self {
         let mut files: Vec<FileSource> = Vec::new();
         let mut units: Vec<String> = Vec::new();
+        let mut ingested: Vec<String> = Vec::new();
 
         let push_file = |files: &mut Vec<FileSource>, name: String, path: PathBuf, format: Format| {
             if files.iter().any(|f| f.path == path) {
@@ -275,6 +353,7 @@ impl LogEngine {
                         for u in list.iter().filter_map(|u| u.as_str()) {
                             if !u.is_empty() && !units.iter().any(|x| x == u) {
                                 units.push(u.to_string());
+                                ingested.push(u.to_string());
                             }
                         }
                     }
@@ -305,6 +384,7 @@ impl LogEngine {
             inner: Arc::new(Inner {
                 files,
                 journal_units: units,
+                ingested_units: ingested,
                 max_scan_bytes: cfg.agent.max_scan_bytes.max(1),
                 max_results: cfg.agent.max_results.max(1),
                 journal_timeout_secs: cfg.agent.journal_timeout_secs.max(1),
@@ -312,6 +392,7 @@ impl LogEngine {
                 scan_slots: Arc::new(Semaphore::new(max_concurrent_scans)),
                 max_concurrent_scans,
                 access: AgentAccess { read_token, max_streams: cfg.agent.max_streams.max(1) },
+                journal_cmd: vec!["journalctl".to_string()],
             }),
         }
     }
@@ -370,7 +451,13 @@ impl LogEngine {
             out.push(Value::Object(o));
         }
         for u in &self.inner.journal_units {
-            out.push(json!({"name": format!("journal:{u}"), "kind": "journal", "units": [u]}));
+            out.push(json!({
+                "name": format!("journal:{u}"),
+                "kind": "journal",
+                "units": [u],
+                "format": journal_format(u).as_str(),
+                "ingested": self.inner.ingested_units.contains(u),
+            }));
         }
         json!({ "sources": out })
     }
@@ -755,6 +842,12 @@ impl Parsers {
                         ("bytes", ev.body_bytes_sent.to_string()),
                         ("user_agent", ev.user_agent),
                     ];
+                    if let Some(vhost) = ev.vhost {
+                        p.fields.push(("vhost", vhost));
+                    }
+                    if ev.remote_user != "-" && !ev.remote_user.is_empty() {
+                        p.fields.push(("remote_user", ev.remote_user));
+                    }
                     return p;
                 }
             }
@@ -763,7 +856,11 @@ impl Parsers {
                     p.ip = Some(ev.source_ip);
                     p.structured = true;
                     p.event_type = Some(event_type_name(&ev.event_type));
-                    p.fields = vec![("user", ev.user), ("invalid_user", ev.invalid_user.to_string())];
+                    p.fields = vec![
+                        ("user", ev.user),
+                        ("invalid_user", ev.invalid_user.to_string()),
+                        ("preauth_close", ev.preauth_close.to_string()),
+                    ];
                     if let Some(port) = ssh_src_port(line) {
                         p.fields.push(("src_port", port));
                     }
@@ -1047,6 +1144,29 @@ struct ScanWindow {
     budget: u64,
     include_rotated: bool,
     now: Dt,
+    /// Timeout of one `journalctl` run (journal sources only).
+    journal_timeout: Duration,
+    journal_cmd: Vec<String>,
+}
+
+impl ScanWindow {
+    fn new(inner: &Inner, since: Dt, until: Dt, now: Dt) -> Self {
+        ScanWindow {
+            since,
+            until,
+            budget: inner.max_scan_bytes,
+            include_rotated: inner.include_rotated,
+            now,
+            journal_timeout: Duration::from_secs(inner.journal_timeout_secs),
+            journal_cmd: inner.journal_cmd.clone(),
+        }
+    }
+
+    /// Data stamped after this instant is certainly outside the window, even
+    /// allowing for slightly out-of-order lines (`UNTIL_SLACK_SECS`).
+    fn newer_cut(&self) -> Dt {
+        self.until + TimeDelta::seconds(UNTIL_SLACK_SECS)
+    }
 }
 
 #[derive(Default)]
@@ -1058,6 +1178,13 @@ struct ScanOutcome {
     oldest: Option<Dt>,
     newest: Option<Dt>,
     files: Vec<String>,
+    /// Bytes after `until` skipped without being read (timestamp seek /
+    /// whole rotated files newer than the window). Not part of `bytes`.
+    skipped_newer: u64,
+    /// `journalctl` was stopped by `agent.journal_timeout_secs`.
+    timed_out: bool,
+    /// Non-fatal problems worth showing (journalctl stderr, timeout).
+    warnings: Vec<String>,
 }
 
 #[derive(Default)]
@@ -1183,6 +1310,64 @@ fn gz_isize(path: &Path) -> std::io::Result<u64> {
     Ok(u32::from_le_bytes(b) as u64)
 }
 
+fn mtime_utc(path: &Path) -> Option<Dt> {
+    std::fs::metadata(path)
+        .ok()?
+        .modified()
+        .ok()
+        .map(DateTime::<Utc>::from)
+}
+
+/// Decompressed offset of the first line stamped after `w.newer_cut()`,
+/// found by checking one line every `GZ_SAMPLE_EVERY` bytes (and the first
+/// line). `None` when there is none, or when it is not found within
+/// `limit` decompressed bytes (the caller then reads the tail as before).
+/// Assumes the file is (nearly) in time order, as logs are.
+fn gz_newer_offset(path: &Path, w: &ScanWindow, limit: u64) -> std::io::Result<Option<u64>> {
+    let cut = w.newer_cut();
+    let mut dec = BufReader::with_capacity(
+        CHUNK as usize,
+        flate2::read::MultiGzDecoder::new(File::open(path)?),
+    );
+    let mut line: Vec<u8> = Vec::new();
+    let mut pos: u64 = 0;
+    let mut next_sample: u64 = 0;
+    let mut tries = 0u32;
+    loop {
+        if pos > limit {
+            return Ok(None);
+        }
+        line.clear();
+        let start = pos;
+        let n = (&mut dec)
+            .take(MAX_CARRY as u64)
+            .read_until(b'\n', &mut line)?;
+        if n == 0 {
+            return Ok(None);
+        }
+        pos += n as u64;
+        if start < next_sample {
+            continue;
+        }
+        let head = &line[..line.len().min(PROBE_MAX)];
+        match detect_ts(&String::from_utf8_lossy(head), w.now) {
+            Some(t) if t > cut => return Ok(Some(start)),
+            Some(_) => {
+                next_sample = pos + GZ_SAMPLE_EVERY;
+                tries = 0;
+            }
+            None => {
+                // A line without its own timestamp: try the next few.
+                tries += 1;
+                if tries >= 16 {
+                    next_sample = pos + GZ_SAMPLE_EVERY;
+                    tries = 0;
+                }
+            }
+        }
+    }
+}
+
 /// Decompress a rotated gzip file forwards and visit its in-window lines
 /// (oldest-first, framed by `ForwardStart`/`ForwardEnd`). Only the newest
 /// `remaining budget` bytes are processed; the older head is skipped.
@@ -1197,7 +1382,24 @@ fn scan_gz(
         out.budget_hit = true;
         return Ok(());
     }
-    let total = gz_isize(path)?;
+    let isize = gz_isize(path)?;
+    let mut total = isize;
+    // A file last written after the window ends holds data newer than
+    // `until`: find (by sampling, without spending the budget) where that
+    // data starts and treat it as the end of the file.
+    let mut end_off: Option<u64> = None;
+    if mtime_utc(path).is_none_or(|m| m > w.newer_cut()) {
+        let limit = remaining.saturating_mul(GZ_SKIP_FACTOR + 1);
+        if let Some(off) = gz_newer_offset(path, w, limit)? {
+            end_off = Some(off);
+            total = off;
+            out.skipped_newer += isize.saturating_sub(off);
+            if off == 0 {
+                // The whole file is newer than the window.
+                return Ok(());
+            }
+        }
+    }
     let skip = total.saturating_sub(remaining);
     if skip > remaining.saturating_mul(GZ_SKIP_FACTOR) {
         debug!(path = %path.display(), total, remaining, "agent: gzip too large for the remaining budget, not read");
@@ -1206,11 +1408,15 @@ fn scan_gz(
     }
     let mut dec = BufReader::with_capacity(CHUNK as usize, flate2::read::MultiGzDecoder::new(File::open(path)?));
     out.files.push(path.display().to_string());
+    // Offset in the decompressed stream.
+    let mut pos: u64 = 0;
     if skip > 0 {
-        std::io::copy(&mut (&mut dec).take(skip), &mut std::io::sink())?;
+        pos += std::io::copy(&mut (&mut dec).take(skip), &mut std::io::sink())?;
         // Drop the partial line we landed in.
         let mut partial = Vec::new();
-        (&mut dec).take(MAX_CARRY as u64).read_until(b'\n', &mut partial)?;
+        pos += (&mut dec)
+            .take(MAX_CARRY as u64)
+            .read_until(b'\n', &mut partial)? as u64;
     }
 
     visit(Visit::ForwardStart);
@@ -1219,11 +1425,15 @@ fn scan_gz(
     let mut newer_streak = 0u32;
     let mut saw_older = false;
     loop {
+        if end_off.is_some_and(|end| pos >= end) {
+            break;
+        }
         line.clear();
         let n = (&mut dec).take(MAX_CARRY as u64).read_until(b'\n', &mut line)?;
         if n == 0 {
             break;
         }
+        pos += n as u64;
         if out.bytes + n as u64 > w.budget {
             out.budget_hit = true;
             break;
@@ -1236,6 +1446,7 @@ fn scan_gz(
                 rest.clear();
                 let m = (&mut dec).take(MAX_CARRY as u64).read_until(b'\n', &mut rest)?;
                 out.bytes += m as u64;
+                pos += m as u64;
                 if m == 0 || rest.ends_with(b"\n") {
                     break;
                 }
@@ -1336,6 +1547,74 @@ fn handle_line(
     true
 }
 
+/// First line that starts in `[from, limit)` and has its own timestamp
+/// (newer than `after`, when given): `(offset, ts)`. Reads at most
+/// `PROBE_MAX` bytes; when `from > 0` the partial line at `from` is skipped.
+fn probe_ts(
+    file: &mut File,
+    from: u64,
+    limit: u64,
+    len: u64,
+    now: Dt,
+    after: Option<Dt>,
+) -> std::io::Result<Option<(u64, Dt)>> {
+    let want = (PROBE_MAX as u64).min(len.saturating_sub(from)) as usize;
+    if want == 0 {
+        return Ok(None);
+    }
+    let mut buf = vec![0u8; want];
+    file.seek(SeekFrom::Start(from))?;
+    file.read_exact(&mut buf)?;
+    let mut off = 0usize;
+    if from > 0 {
+        match buf.iter().position(|&b| b == b'\n') {
+            Some(i) => off = i + 1,
+            None => return Ok(None),
+        }
+    }
+    while off < buf.len() && from + (off as u64) < limit {
+        let end = buf[off..]
+            .iter()
+            .position(|&b| b == b'\n')
+            .map_or(buf.len(), |i| off + i);
+        if let Some(t) = detect_ts(&String::from_utf8_lossy(&buf[off..end]), now) {
+            if after.is_none_or(|a| t > a) {
+                return Ok(Some((from + off as u64, t)));
+            }
+        }
+        off = end + 1;
+    }
+    Ok(None)
+}
+
+/// Byte offset where data newer than `w.newer_cut()` starts in a plain file
+/// (`len` if none): a binary search over line timestamps, ~20 probes of at
+/// most `PROBE_MAX` bytes for a multi-GiB file. Assumes the file is (nearly)
+/// in time order; when a probe finds no timestamp the search stops early and
+/// keeps the safe (larger) bound, so nothing in the window is skipped.
+fn seek_newer(file: &mut File, len: u64, w: &ScanWindow) -> std::io::Result<u64> {
+    let cut = w.newer_cut();
+    let (mut lo, mut hi) = (0u64, len);
+    while hi - lo > PROBE_MAX as u64 {
+        let mid = lo + (hi - lo) / 2;
+        match probe_ts(file, mid, hi, len, w.now, None)? {
+            Some((start, t)) if t > cut => hi = start,
+            Some((start, _)) => lo = start + 1,
+            None => break,
+        }
+    }
+    // Refine inside the last interval: the first line newer than the cut
+    // (offset 0 when the whole file is after the window).
+    // `lo - 1` is the start of a line already known to be older (skipped as
+    // the partial line); `lo == 0` reads the very first line too.
+    if hi > lo {
+        if let Some((start, _)) = probe_ts(file, lo.saturating_sub(1), hi, len, w.now, Some(cut))? {
+            hi = start;
+        }
+    }
+    Ok(hi)
+}
+
 fn scan_file(
     mut file: File,
     w: &ScanWindow,
@@ -1343,7 +1622,17 @@ fn scan_file(
     state: &mut WalkState,
     visit: &mut impl FnMut(Visit<'_>),
 ) -> std::io::Result<()> {
-    let mut pos = file.metadata()?.len();
+    let meta = file.metadata()?;
+    let len = meta.len();
+    let mtime = meta.modified().ok().map(DateTime::<Utc>::from);
+    // Skip data newer than the window without spending the budget: only
+    // needed when the file was written after `until` (+ slack).
+    let mut pos = if mtime.is_none_or(|m| m > w.newer_cut()) {
+        seek_newer(&mut file, len, w)?
+    } else {
+        len
+    };
+    out.skipped_newer += len - pos;
     let mut carry: Vec<u8> = Vec::new();
     let mut buf: Vec<u8> = Vec::new();
     while pos > 0 {
@@ -1381,6 +1670,18 @@ fn scan_file(
     Ok(())
 }
 
+/// Scan a file source (with rotated copies) or a journal unit.
+fn scan_origin(
+    origin: &Origin,
+    w: &ScanWindow,
+    visit: impl FnMut(Visit<'_>),
+) -> Result<ScanOutcome, AgentError> {
+    match origin {
+        Origin::File(path) => scan_source(path, w, visit),
+        Origin::Journal(unit) => scan_journal(unit, w, visit),
+    }
+}
+
 fn window_json(w: &ScanWindow, o: &ScanOutcome) -> Value {
     json!({
         "since": fmt_ts(w.since),
@@ -1388,7 +1689,275 @@ fn window_json(w: &ScanWindow, o: &ScanOutcome) -> Value {
         "first_line_ts": o.oldest.map(fmt_ts),
         "last_line_ts": o.newest.map(fmt_ts),
         "files": o.files,
+        "skipped_newer_bytes": o.skipped_newer,
     })
+}
+
+/// `timed_out` / `warnings` keys, only when there is something to say.
+fn add_scan_notes(out: &mut Value, o: &ScanOutcome) {
+    if o.timed_out {
+        out["timed_out"] = json!(true);
+    }
+    if !o.warnings.is_empty() {
+        out["warnings"] = json!(o.warnings);
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Journal sources (`journal:<unit>` in logs/query, logs/stats, ip)
+// ---------------------------------------------------------------------------
+
+fn is_ssh_identity(name: &str) -> bool {
+    matches!(name, "sshd" | "sshd-session" | "sshd-auth")
+}
+
+/// One token for the synthetic syslog header (no whitespace / `[` / `:`).
+fn header_token(s: &str) -> String {
+    s.chars()
+        .take(128)
+        .map(|c| {
+            if c.is_whitespace() || c.is_control() || c == '[' || c == ']' || c == ':' {
+                '_'
+            } else {
+                c
+            }
+        })
+        .collect()
+}
+
+/// Render one `journalctl -o json` entry as a syslog-style line
+/// `<RFC 3339> <host> <identifier>[<pid>]: <MESSAGE>` so the ssh / postfix /
+/// syslog parsers apply unchanged. An entry that claims an sshd identifier
+/// but was not logged by a root sshd process (`_COMM`, `_UID` are set by
+/// journald and cannot be spoofed, unlike `SYSLOG_IDENTIFIER`) is rendered
+/// as `unverified-<identifier>`, so it is never parsed as an SSH event — the
+/// same rule as `source.journald`.
+fn journal_entry_line(v: &Value) -> Option<(Dt, String)> {
+    let us = v
+        .get("__REALTIME_TIMESTAMP")
+        .and_then(journal_value_text)?
+        .parse::<i64>()
+        .ok()?;
+    let ts = Utc.timestamp_micros(us).single()?;
+    let text = |k: &str| {
+        v.get(k)
+            .and_then(journal_value_text)
+            .filter(|s| !s.is_empty())
+    };
+    let message = text("MESSAGE")
+        .unwrap_or_default()
+        .replace(['\n', '\r'], " ");
+    let comm = text("_COMM");
+    let mut ident = text("SYSLOG_IDENTIFIER")
+        .or_else(|| comm.clone())
+        .unwrap_or_else(|| "-".into());
+    if is_ssh_identity(&ident)
+        && !(comm.as_deref().is_some_and(is_ssh_identity) && text("_UID").as_deref() == Some("0"))
+    {
+        ident = format!("unverified-{ident}");
+    }
+    let ident = header_token(&ident);
+    let host = header_token(&text("_HOSTNAME").unwrap_or_else(|| "-".into()));
+    let pid = text("_PID")
+        .or_else(|| text("SYSLOG_PID"))
+        .filter(|p| p.bytes().all(|b| b.is_ascii_digit()));
+    let line = match pid {
+        Some(pid) => format!("{} {host} {ident}[{pid}]: {message}", fmt_ts(ts)),
+        None => format!("{} {host} {ident}: {message}", fmt_ts(ts)),
+    };
+    Some((ts, line))
+}
+
+/// Arguments of the bounded journal scan: newest first, ending at `until`
+/// (+1 s, the CLI has second precision; later entries are dropped here),
+/// no `--since`: the scan stops itself once it has seen entries older than
+/// the window, which also proves coverage.
+fn journal_scan_args(unit: &str, w: &ScanWindow) -> Vec<String> {
+    vec![
+        "--no-pager".into(),
+        "--output=json".into(),
+        "--reverse".into(),
+        format!("--output-fields={JOURNAL_FIELDS}"),
+        format!("--unit={unit}"),
+        format!("--until={}", journal_time(w.until + TimeDelta::seconds(1))),
+    ]
+}
+
+/// Bounded journal scan for one allow-listed unit: `journalctl` (no shell)
+/// newest-first, stopped (killed) after `JOURNAL_OLDER_STREAK_STOP` entries
+/// older than `since`, after `max_scan_bytes` of JSON, after
+/// `JOURNAL_SCAN_MAX_ENTRIES` entries, or by `agent.journal_timeout_secs`
+/// (partial result, `timed_out`). Runs on the blocking pool.
+fn scan_journal(
+    unit: &str,
+    w: &ScanWindow,
+    mut visit: impl FnMut(Visit<'_>),
+) -> Result<ScanOutcome, AgentError> {
+    use std::process::{Command, Stdio};
+    use std::sync::mpsc::{channel, RecvTimeoutError};
+
+    let mut out = ScanOutcome::default();
+    out.files.push(format!("journal:{unit}"));
+    let (program, prefix) = w
+        .journal_cmd
+        .split_first()
+        .ok_or_else(|| AgentError::Internal("no journalctl command".into()))?;
+    let mut cmd = Command::new(program);
+    cmd.args(prefix);
+    // See `LogEngine::journal`: never hand systemd's notify socket to a child.
+    cmd.env_remove("NOTIFY_SOCKET")
+        .args(journal_scan_args(unit, w))
+        .stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped());
+    let mut child = cmd
+        .spawn()
+        .map_err(|e| AgentError::Unavailable(format!("cannot run journalctl: {e}")))?;
+    let stdout = child
+        .stdout
+        .take()
+        .ok_or_else(|| AgentError::Internal("journalctl without stdout".into()))?;
+    // Drained from the start: journalctl blocks on a full stderr pipe (one
+    // warning per damaged journal file) and would stop writing stdout. The
+    // first 4 KiB are kept for the report, the rest is discarded.
+    let stderr = child.stderr.take().and_then(|mut e| {
+        std::thread::Builder::new()
+            .name("hg-agent-journal-err".into())
+            .spawn(move || {
+                let mut kept = Vec::new();
+                let _ = (&mut e).take(4096).read_to_end(&mut kept);
+                let _ = std::io::copy(&mut e, &mut std::io::sink());
+                String::from_utf8_lossy(&kept).into_owned()
+            })
+            .ok()
+    });
+
+    // Watchdog: kills journalctl on timeout or when the reader stopped early
+    // (`true`), otherwise waits briefly for its exit; collects its stderr.
+    let (stop_tx, stop_rx) = channel::<bool>();
+    let timeout = w.journal_timeout;
+    let watchdog = std::thread::Builder::new()
+        .name("hg-agent-journal".into())
+        .spawn(move || {
+            let (timed_out, kill) = match stop_rx.recv_timeout(timeout) {
+                Ok(stopped_early) => (false, stopped_early),
+                Err(RecvTimeoutError::Timeout) => (true, true),
+                Err(RecvTimeoutError::Disconnected) => (false, true),
+            };
+            if !kill {
+                let deadline = std::time::Instant::now() + Duration::from_secs(2);
+                while matches!(child.try_wait(), Ok(None)) && std::time::Instant::now() < deadline {
+                    std::thread::sleep(Duration::from_millis(10));
+                }
+            }
+            let _ = child.kill();
+            let status = child.wait().ok();
+            // The child is gone, so its stderr reached EOF.
+            let err = stderr.and_then(|h| h.join().ok()).unwrap_or_default();
+            (timed_out, status, err)
+        })
+        .map_err(|e| AgentError::Internal(format!("cannot start journal watchdog: {e}")))?;
+
+    let mut reader = BufReader::with_capacity(256 << 10, stdout);
+    let mut line: Vec<u8> = Vec::new();
+    let mut entries = 0u64;
+    let mut older_streak = 0u32;
+    let mut stopped = false;
+    let mut read_error: Option<std::io::Error> = None;
+    loop {
+        line.clear();
+        let n = match (&mut reader)
+            .take(JOURNAL_MAX_ENTRY as u64)
+            .read_until(b'\n', &mut line)
+        {
+            Ok(n) => n,
+            Err(e) => {
+                read_error = Some(e);
+                stopped = true;
+                break;
+            }
+        };
+        if n == 0 {
+            break;
+        }
+        if out.bytes + n as u64 > w.budget {
+            out.budget_hit = true;
+            stopped = true;
+            break;
+        }
+        out.bytes += n as u64;
+        if !line.ends_with(b"\n") && n >= JOURNAL_MAX_ENTRY {
+            // An oversized entry: stop here rather than resynchronise.
+            debug!(unit, "agent: oversized journal entry, scan stopped");
+            out.budget_hit = true;
+            stopped = true;
+            break;
+        }
+        entries += 1;
+        if entries > JOURNAL_SCAN_MAX_ENTRIES {
+            out.budget_hit = true;
+            stopped = true;
+            break;
+        }
+        let Ok(v) = serde_json::from_slice::<Value>(&line) else {
+            continue;
+        };
+        let Some((ts, text)) = journal_entry_line(&v) else {
+            continue;
+        };
+        out.lines += 1;
+        if out.oldest.is_none_or(|o| ts < o) {
+            out.oldest = Some(ts);
+        }
+        if out.newest.is_none_or(|nw| ts > nw) {
+            out.newest = Some(ts);
+        }
+        if ts > w.until {
+            continue;
+        }
+        if ts < w.since {
+            older_streak += 1;
+            if older_streak >= JOURNAL_OLDER_STREAK_STOP {
+                out.reached_since = true;
+                stopped = true;
+                break;
+            }
+            continue;
+        }
+        older_streak = 0;
+        visit(Visit::Line(&text, Some(ts)));
+    }
+    drop(reader);
+    let _ = stop_tx.send(stopped);
+    let (timed_out, status, err) = watchdog
+        .join()
+        .map_err(|_| AgentError::Internal("journal watchdog panicked".into()))?;
+    let err = err.trim();
+    if timed_out {
+        out.timed_out = true;
+        out.budget_hit = true;
+        out.warnings.push(format!(
+            "journalctl stopped after {}s (agent.journal_timeout_secs); results are partial",
+            w.journal_timeout.as_secs()
+        ));
+    } else if let Some(e) = read_error {
+        return Err(AgentError::Unavailable(format!(
+            "error reading journalctl output: {e}"
+        )));
+    } else if !stopped && !status.is_some_and(|s| s.success()) {
+        let status = status
+            .map(|s| s.to_string())
+            .unwrap_or_else(|| "unknown status".into());
+        return Err(AgentError::Unavailable(format!(
+            "journalctl exited with {status}: {err}"
+        )));
+    }
+    if !err.is_empty() {
+        // e.g. "Hint: You are currently not seeing messages from other users
+        // and the system" when the daemon user is not in systemd-journal.
+        out.warnings.push(format!("journalctl: {err}"));
+    }
+    Ok(out)
 }
 
 /// `true` when the data read reaches back to the window start: the scan
@@ -1429,7 +1998,7 @@ fn truncate_raw(s: &str) -> String {
 // ---------------------------------------------------------------------------
 
 struct QueryRequest {
-    src: FileSource,
+    src: LogSrc,
     since: Dt,
     until: Dt,
     filter: Filter,
@@ -1440,7 +2009,7 @@ struct QueryRequest {
 impl QueryRequest {
     fn from_params(inner: &Inner, params: &Value, now: Dt) -> Result<Self, AgentError> {
         let name = opt_str(params, "source")?.ok_or_else(|| bad("`source` is required"))?;
-        let src = inner.file(&name)?;
+        let src = inner.source(&name)?;
         let (since, until) = window(params, "1h", now)?;
         let filter = Filter::from_value(params, src.format)?;
         let limit = opt_usize(params, "limit")?.unwrap_or(DEFAULT_LIMIT).min(inner.max_results);
@@ -1464,19 +2033,13 @@ fn item_json(raw: &str, ts: Option<Dt>, parsed: Option<&Parsed>) -> Value {
 }
 
 fn run_query(inner: &Inner, req: QueryRequest, now: Dt) -> Result<Value, AgentError> {
-    let w = ScanWindow {
-        since: req.since,
-        until: req.until,
-        budget: inner.max_scan_bytes,
-        include_rotated: inner.include_rotated,
-        now,
-    };
+    let w = ScanWindow::new(inner, req.since, req.until, now);
     let parsers = Parsers::new(req.src.format);
     let mut matched: u64 = 0;
     let mut items: Vec<Value> = Vec::new();
     // Forward (gzip) segment: keep its newest matches, at most the free slots.
     let mut forward: Option<VecDeque<(String, Option<Dt>)>> = None;
-    let outcome = scan_source(&req.src.path, &w, |v| {
+    let outcome = scan_origin(&req.src.origin, &w, |v| {
         let (line, ts) = match v {
             Visit::Line(line, ts) => (line, ts),
             Visit::ForwardStart => {
@@ -1524,7 +2087,7 @@ fn run_query(inner: &Inner, req: QueryRequest, now: Dt) -> Result<Value, AgentEr
     })?;
     items.reverse();
     debug!(source = %req.src.name, lines = outcome.lines, bytes = outcome.bytes, matched, "agent log query");
-    Ok(json!({
+    let mut out = json!({
         "source": req.src.name,
         "format": req.src.format.as_str(),
         "scanned_lines": outcome.lines,
@@ -1537,7 +2100,9 @@ fn run_query(inner: &Inner, req: QueryRequest, now: Dt) -> Result<Value, AgentEr
         "coverage_complete": coverage_complete(&outcome),
         "window": window_json(&w, &outcome),
         "items": items,
-    }))
+    });
+    add_scan_notes(&mut out, &outcome);
+    Ok(out)
 }
 
 // ---------------------------------------------------------------------------
@@ -1598,7 +2163,7 @@ impl GroupBy {
 }
 
 struct StatsRequest {
-    src: FileSource,
+    src: LogSrc,
     since: Dt,
     until: Dt,
     filter: Filter,
@@ -1610,7 +2175,7 @@ struct StatsRequest {
 impl StatsRequest {
     fn from_params(inner: &Inner, params: &Value, now: Dt) -> Result<Self, AgentError> {
         let name = opt_str(params, "source")?.ok_or_else(|| bad("`source` is required"))?;
-        let src = inner.file(&name)?;
+        let src = inner.source(&name)?;
         let (since, until) = window(params, "1h", now)?;
         // Filters live under `filter`; top-level grep/ip/fields are accepted too.
         let filter = match params.get("filter") {
@@ -1705,13 +2270,7 @@ fn pct(count: u64, total: u64) -> f64 {
 }
 
 fn run_stats(inner: &Inner, req: StatsRequest, now: Dt) -> Result<Value, AgentError> {
-    let w = ScanWindow {
-        since: req.since,
-        until: req.until,
-        budget: inner.max_scan_bytes,
-        include_rotated: inner.include_rotated,
-        now,
-    };
+    let w = ScanWindow::new(inner, req.since, req.until, now);
     let format = req.src.format;
     let parsers = Parsers::new(format);
     let profile_fields = format.profile_fields();
@@ -1725,7 +2284,7 @@ fn run_stats(inner: &Inner, req: StatsRequest, now: Dt) -> Result<Value, AgentEr
     let mut series: BTreeMap<i64, u64> = BTreeMap::new();
     let mut budget = GLOBAL_DISTINCT_BUDGET;
 
-    let outcome = scan_source(&req.src.path, &w, |v| {
+    let outcome = scan_origin(&req.src.origin, &w, |v| {
         let Visit::Line(line, ts) = v else { return };
         if !req.filter.grep_ok(line) {
             return;
@@ -1876,6 +2435,7 @@ fn run_stats(inner: &Inner, req: StatsRequest, now: Dt) -> Result<Value, AgentEr
     if let Some(s) = series_json {
         out["series"] = Value::Array(s);
     }
+    add_scan_notes(&mut out, &outcome);
     Ok(out)
 }
 
@@ -1905,6 +2465,7 @@ struct ProfileAcc {
     event_types: BTreeMap<String, u64>,
     paths: Capped,
     uas: Capped,
+    vhosts: Capped,
     ports: Capped,
     users: Capped,
 }
@@ -1913,13 +2474,13 @@ fn pairs(v: Vec<(String, u64)>) -> Value {
     Value::Array(v.into_iter().map(|(k, n)| json!([k, n])).collect())
 }
 
-fn profile_one(src: &FileSource, ip: IpAddr, w: &ScanWindow) -> Value {
+fn profile_one(src: &LogSrc, ip: IpAddr, w: &ScanWindow) -> Value {
     let net = IpNet::from(ip);
     let parsers = Parsers::new(src.format);
     let ip_text = ip.to_string();
     let mut acc = ProfileAcc::default();
     let mut budget = GLOBAL_DISTINCT_BUDGET;
-    let res = scan_source(&src.path, w, |v| {
+    let res = scan_origin(&src.origin, w, |v| {
         let Visit::Line(line, ts) = v else { return };
         // Cheap textual pre-filter (IPv6 may be written differently, so only for v4).
         if ip.is_ipv4() && !line.contains(&ip_text) {
@@ -1943,6 +2504,9 @@ fn profile_one(src: &FileSource, ip: IpAddr, w: &ScanWindow) -> Value {
         if let Some(v) = p.get("user_agent") {
             acc.uas.add(v, &mut budget);
         }
+        if let Some(v) = p.get("vhost") {
+            acc.vhosts.add(v, &mut budget);
+        }
         if let Some(v) = p.get("port") {
             acc.ports.add(v, &mut budget);
         }
@@ -1959,6 +2523,7 @@ fn profile_one(src: &FileSource, ip: IpAddr, w: &ScanWindow) -> Value {
         if outcome.budget_hit {
             o["truncated"] = json!(true);
         }
+        add_scan_notes(&mut o, &outcome);
         return o;
     }
     let mut o = Map::new();
@@ -1973,6 +2538,9 @@ fn profile_one(src: &FileSource, ip: IpAddr, w: &ScanWindow) -> Value {
                 "user_agents".into(),
                 json!(acc.uas.top(5).into_iter().map(|(k, _)| k).collect::<Vec<_>>()),
             );
+            if !acc.vhosts.map.is_empty() {
+                o.insert("vhosts".into(), pairs(acc.vhosts.top(5)));
+            }
             o.insert("event_types".into(), json!(acc.event_types));
         }
         Format::Ssh => {
@@ -1991,20 +2559,32 @@ fn profile_one(src: &FileSource, ip: IpAddr, w: &ScanWindow) -> Value {
     if outcome.budget_hit {
         o.insert("truncated".into(), json!(true));
     }
-    Value::Object(o)
+    let mut o = Value::Object(o);
+    add_scan_notes(&mut o, &outcome);
+    o
 }
 
+/// Every file source plus the journal units the daemon ingests
+/// (`source.journald`); `agent.journal_units` alone (e.g. the daemon's own
+/// `hiveguard` unit) are not profiled.
 fn run_ip_profile(inner: &Inner, ip: IpAddr, since: Dt, now: Dt) -> Result<Value, AgentError> {
-    let w = ScanWindow {
-        since,
-        until: now,
-        budget: inner.max_scan_bytes,
-        include_rotated: inner.include_rotated,
-        now,
-    };
+    let w = ScanWindow::new(inner, since, now, now);
     let mut out = Map::new();
-    for src in &inner.files {
-        out.insert(src.name.clone(), profile_one(src, ip, &w));
+    for f in &inner.files {
+        let src = LogSrc {
+            name: f.name.clone(),
+            origin: Origin::File(f.path.clone()),
+            format: f.format,
+        };
+        out.insert(src.name.clone(), profile_one(&src, ip, &w));
+    }
+    for u in &inner.ingested_units {
+        let src = LogSrc {
+            name: format!("journal:{u}"),
+            origin: Origin::Journal(u.clone()),
+            format: journal_format(u),
+        };
+        out.insert(src.name.clone(), profile_one(&src, ip, &w));
     }
     Ok(Value::Object(out))
 }
@@ -2647,6 +3227,12 @@ agent:
         assert_eq!(parsed.get("user"), Some("admin"));
         assert_eq!(parsed.get("invalid_user"), Some("true"));
         assert_eq!(parsed.get("src_port"), Some("50022"));
+        assert_eq!(parsed.get("preauth_close"), Some("false"));
+        let closed = p.parse("Oct  9 06:12:03 host sshd[124]: Connection closed by authenticating user root 192.0.2.8 port 50023 [preauth]");
+        assert_eq!(closed.ip, Some("192.0.2.8".parse().unwrap()));
+        assert_eq!(closed.get("preauth_close"), Some("true"));
+        assert_eq!(closed.get("src_port"), Some("50023"));
+        assert_eq!(closed.event_type.as_deref(), Some("AuthFailure"));
         assert_eq!(parsed.event_type.as_deref(), Some("AuthFailure"));
         assert_eq!(fmt_ts(detect_ts(line, now()).unwrap()), "2026-10-09T06:12:01Z");
         // Unparsed sshd line: best-effort IP, no event type.
@@ -2729,5 +3315,519 @@ agent:
             Err(AgentError::NotFound(_))
         ));
         assert!(JournalRequest::from_params(inner, &json!({"limit": "5"}), now()).is_ok());
+    }
+
+    // --- nginx vhost / remote_user ------------------------------------------
+
+    #[tokio::test]
+    async fn nginx_vhost_and_remote_user_fields() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("access.log");
+        let end = Utc::now();
+        let mut f = File::create(&path).unwrap();
+        let rows = [
+            (
+                "203.0.113.5",
+                "-",
+                "/wp-login.php",
+                404,
+                Some("Shop.Example.org"),
+            ),
+            (
+                "203.0.113.5",
+                "-",
+                "/xmlrpc.php",
+                404,
+                Some("blog.example.org"),
+            ),
+            (
+                "203.0.113.6",
+                "alice",
+                "/admin/",
+                401,
+                Some("shop.example.org"),
+            ),
+            ("203.0.113.7", "-", "/", 200, None),
+        ];
+        for (i, (ip, user, p, st, vhost)) in rows.iter().enumerate() {
+            let ts = (end - TimeDelta::seconds(10 - i as i64)).format("%d/%b/%Y:%H:%M:%S +0000");
+            let tail = vhost.map(|v| format!(" \"{v}\"")).unwrap_or_default();
+            writeln!(
+                f,
+                "{ip} - {user} [{ts}] \"GET {p} HTTP/1.1\" {st} 12 \"-\" \"curl/8\"{tail}"
+            )
+            .unwrap();
+        }
+        drop(f);
+        let e = engine_for(&path, "nginx", 1 << 30, false);
+
+        let r = e
+            .query(json!({"source": "src", "fields": {"vhost": "shop.example.org"}}))
+            .await
+            .unwrap();
+        assert_eq!(r["matched"], 2, "{r}");
+        assert_eq!(
+            r["items"][0]["fields"]["vhost"], "shop.example.org",
+            "lower-cased"
+        );
+        let r = e
+            .query(json!({"source": "src", "fields": {"remote_user": "alice"}}))
+            .await
+            .unwrap();
+        assert_eq!(r["matched"], 1);
+        assert_eq!(r["items"][0]["ip"], "203.0.113.6");
+        // `-` is "no remote user", not a value.
+        assert!(r["items"][0]["fields"].get("remote_user").is_some());
+        let r = e
+            .query(json!({"source": "src", "ip": "203.0.113.7"}))
+            .await
+            .unwrap();
+        assert!(r["items"][0]["fields"].get("remote_user").is_none());
+        assert!(r["items"][0]["fields"].get("vhost").is_none());
+
+        let r = e
+            .stats(json!({"source": "src", "group_by": "vhost"}))
+            .await
+            .unwrap();
+        assert_eq!(r["groups"][0]["key"], "shop.example.org");
+        assert_eq!(r["groups"][0]["count"], 2);
+        assert_eq!(r["no_key"], 1);
+        let r = e
+            .stats(json!({"source": "src", "group_by": "remote_user"}))
+            .await
+            .unwrap();
+        assert_eq!(r["distinct"], 1);
+        assert_eq!(r["groups"][0]["key"], "alice");
+        let r = e
+            .stats(json!({"source": "src", "group_by": "ip"}))
+            .await
+            .unwrap();
+        assert_eq!(r["groups"][0]["key"], "203.0.113.5");
+        assert_eq!(r["groups"][0]["extras"]["distinct_vhosts"], 2);
+
+        let prof = e
+            .ip_profile_logs("203.0.113.5".parse().unwrap(), Some("1h"))
+            .await
+            .unwrap();
+        assert_eq!(prof["src"]["vhosts"].as_array().unwrap().len(), 2);
+    }
+
+    // --- windows in the past ----------------------------------------------------
+
+    #[tokio::test]
+    async fn past_window_is_reached_without_spending_budget_on_newer_data() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("access.log");
+        let end = Utc::now();
+        // ~11 h of log (≈ 5.6 MiB, 1 line/s); the budget (1 MiB) covers ~2 h.
+        write_nginx(&path, end, 40_000);
+        let size = std::fs::metadata(&path).unwrap().len();
+        let e = engine_for(&path, "nginx", 1 << 20, false);
+        let r = e
+            .stats(json!({"source": "src", "since": "8h", "until": "7h", "group_by": "hour"}))
+            .await
+            .unwrap();
+        let m = r["matched"].as_u64().unwrap();
+        assert!((3599..=3601).contains(&m), "{m} {r}");
+        assert_eq!(r["coverage_complete"], true, "{r}");
+        assert_eq!(r["truncated"], false);
+        let skipped = r["window"]["skipped_newer_bytes"].as_u64().unwrap();
+        let scanned = r["scanned_bytes"].as_u64().unwrap();
+        assert!(skipped > size / 2, "skipped {skipped} of {size}");
+        assert!(scanned <= 1 << 20, "{scanned} {r}");
+        let last = parse_time_spec(r["window"]["last_line_ts"].as_str().unwrap(), end).unwrap();
+        assert!(
+            last <= end - TimeDelta::hours(7) + TimeDelta::seconds(UNTIL_SLACK_SECS + 5),
+            "{last}"
+        );
+
+        let r = e
+            .query(json!({"source": "src", "since": "8h", "until": "7h", "limit": 5}))
+            .await
+            .unwrap();
+        let newest = parse_time_spec(r["items"][4]["ts"].as_str().unwrap(), end).unwrap();
+        assert!(
+            newest <= end - TimeDelta::hours(7) + TimeDelta::seconds(1),
+            "{newest}"
+        );
+        assert!(
+            newest >= end - TimeDelta::hours(7) - TimeDelta::seconds(2),
+            "{newest}"
+        );
+
+        // A window before the file starts: nothing read, nothing matched.
+        let r = e
+            .query(json!({"source": "src", "since": "2d", "until": "1d"}))
+            .await
+            .unwrap();
+        assert_eq!(r["matched"], 0);
+        assert!(r["scanned_bytes"].as_u64().unwrap() < 256 << 10, "{r}");
+        assert_eq!(r["window"]["skipped_newer_bytes"].as_u64().unwrap(), size);
+    }
+
+    #[tokio::test]
+    async fn past_window_in_rotated_plain_and_gzip_files() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("access.log");
+        let end = Utc::now();
+        let set_mtime = |p: &Path, t: Dt| {
+            let f = std::fs::File::options().write(true).open(p).unwrap();
+            f.set_modified(t.into()).unwrap();
+        };
+        // live: last 2 h, .1: 4..2 h ago, .2.gz: 6..4 h ago, one line per 2 s
+        // padded to ~1 KiB so every file is ~3.5 MiB.
+        let lines = |from_s: i64, to_s: i64, tag: &str| -> Vec<String> {
+            let pad = "y".repeat(900);
+            (0..=(from_s - to_s) / 2)
+                .map(|k| from_s - 2 * k)
+                .map(|s| {
+                    nginx_line(
+                        end - TimeDelta::seconds(s),
+                        "45.1.1.1",
+                        &format!("/{tag}/{pad}"),
+                        200,
+                        "a",
+                    )
+                })
+                .collect()
+        };
+        std::fs::write(&path, lines(7199, 1, "live").join("\n") + "\n").unwrap();
+        let p1 = suffixed(&path, ".1");
+        std::fs::write(&p1, lines(14399, 7200, "one").join("\n") + "\n").unwrap();
+        set_mtime(&p1, end - TimeDelta::seconds(7200));
+        let p2 = suffixed(&path, ".2.gz");
+        write_gz(&p2, &lines(21599, 14400, "two"));
+        set_mtime(&p2, end - TimeDelta::seconds(14400));
+
+        // Budget 1 MiB: far less than one file; the window sits inside each.
+        let e = engine_for(&path, "nginx", 1 << 20, true);
+        let r = e
+            .query(json!({"source": "src", "since": "200m", "until": "190m", "grep": "/one/", "limit": 1000}))
+            .await
+            .unwrap();
+        assert!(
+            (300..=301).contains(&r["matched"].as_u64().unwrap()),
+            "{}",
+            r["matched"]
+        );
+        assert_eq!(r["coverage_complete"], true, "{}", r["window"]);
+        assert_eq!(r["scan_capped"], false);
+
+        let r = e
+            .query(json!({"source": "src", "since": "320m", "until": "310m", "grep": "/two/", "limit": 1000}))
+            .await
+            .unwrap();
+        assert!(
+            (300..=301).contains(&r["matched"].as_u64().unwrap()),
+            "{} {}",
+            r["matched"],
+            r["window"]
+        );
+        assert_eq!(r["coverage_complete"], true, "{}", r["window"]);
+        assert!(r["window"]["files"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|f| f.as_str().unwrap().ends_with(".2.gz")));
+        let items = r["items"].as_array().unwrap();
+        let last = parse_time_spec(items.last().unwrap()["ts"].as_str().unwrap(), end).unwrap();
+        assert!(
+            last <= end - TimeDelta::minutes(310) + TimeDelta::seconds(1),
+            "{last}"
+        );
+    }
+
+    // --- journal sources --------------------------------------------------------
+
+    fn jline(ts: Dt, comm: &str, ident: &str, uid: &str, msg: &str) -> String {
+        json!({
+            "__REALTIME_TIMESTAMP": ts.timestamp_micros().to_string(),
+            "_COMM": comm, "SYSLOG_IDENTIFIER": ident, "_UID": uid, "_PID": "77",
+            "_HOSTNAME": "node-a", "MESSAGE": msg,
+        })
+        .to_string()
+    }
+
+    /// Engine with `source.journald` on `ssh` whose journalctl is a script
+    /// printing `entries` (newest first, as `--reverse` does).
+    fn journal_engine(dir: &Path, script_body: &str, timeout: u64) -> LogEngine {
+        let script = dir.join("fake-journalctl.sh");
+        std::fs::write(&script, script_body).unwrap();
+        let cfg = cfg_from_yaml(&format!(
+            "plugins:\n  - id: source.journald\n    config: {{ units: [ssh] }}\nagent:\n  journal_timeout_secs: {timeout}\n"
+        ));
+        let mut e = LogEngine::from_config(&cfg);
+        Arc::get_mut(&mut e.inner).unwrap().journal_cmd =
+            vec!["/bin/sh".into(), script.display().to_string()];
+        e
+    }
+
+    fn cat_script(dir: &Path, entries: &[String]) -> String {
+        let data = dir.join("entries.json");
+        std::fs::write(&data, entries.join("\n") + "\n").unwrap();
+        format!(
+            "printf '%s\\n' \"$@\" > {}\ncat {}\n",
+            dir.join("args").display(),
+            data.display()
+        )
+    }
+
+    #[test]
+    fn journal_entry_rendering_and_trust() {
+        let t = now();
+        let v: Value = serde_json::from_str(&jline(
+            t,
+            "sshd",
+            "sshd",
+            "0",
+            "Failed password for root from 100.64.1.2 port 4242 ssh2",
+        ))
+        .unwrap();
+        let (ts, line) = journal_entry_line(&v).unwrap();
+        assert_eq!(ts, t);
+        assert_eq!(line, "2026-10-09T12:00:00Z node-a sshd[77]: Failed password for root from 100.64.1.2 port 4242 ssh2");
+        let p = Parsers::new(Format::Ssh).parse(&line);
+        assert!(p.structured);
+        assert_eq!(p.ip, Some("100.64.1.2".parse().unwrap()));
+        assert_eq!(p.get("user"), Some("root"));
+        assert_eq!(p.get("src_port"), Some("4242"));
+
+        // `logger -t sshd` (or a non-root process): not an SSH event.
+        for (comm, uid) in [("logger", "1000"), ("sshd", "1000")] {
+            let v: Value = serde_json::from_str(&jline(
+                t,
+                comm,
+                "sshd",
+                uid,
+                "Failed password for root from 100.64.9.9 port 1 ssh2",
+            ))
+            .unwrap();
+            let (_, line) = journal_entry_line(&v).unwrap();
+            assert!(line.contains(" unverified-sshd[77]: "), "{line}");
+            let p = Parsers::new(Format::Ssh).parse(&line);
+            assert!(!p.structured && p.event_type.is_none(), "{line}");
+        }
+        // Header fields cannot inject tokens; MESSAGE newlines are flattened.
+        let v = json!({"__REALTIME_TIMESTAMP": t.timestamp_micros().to_string(), "SYSLOG_IDENTIFIER": "a b[1]:", "MESSAGE": "x\ny"});
+        let (_, line) = journal_entry_line(&v).unwrap();
+        assert_eq!(line, "2026-10-09T12:00:00Z - a_b_1__: x y");
+        assert!(journal_entry_line(&json!({"MESSAGE": "no ts"})).is_none());
+
+        assert_eq!(journal_format("ssh"), Format::Ssh);
+        assert_eq!(journal_format("sshd.service"), Format::Ssh);
+        assert_eq!(journal_format("postfix@-.service"), Format::Postfix);
+        assert_eq!(journal_format("hiveguard"), Format::Syslog);
+    }
+
+    #[tokio::test]
+    async fn journal_source_query_stats_and_ip_profile() {
+        let dir = tempfile::tempdir().unwrap();
+        let end = Utc::now();
+        let mut entries = Vec::new();
+        for i in 0..93i64 {
+            let user = if i % 3 == 0 { "admin" } else { "root" };
+            entries.push(jline(
+                end - TimeDelta::seconds(10 + i),
+                "sshd-session",
+                "sshd-session",
+                "0",
+                &format!(
+                    "Failed password for {user} from 100.64.1.2 port {} ssh2",
+                    40000 + i
+                ),
+            ));
+        }
+        entries.push(jline(
+            end - TimeDelta::seconds(200),
+            "logger",
+            "sshd",
+            "1000",
+            "Failed password for root from 100.64.9.9 port 1 ssh2",
+        ));
+        entries.push(jline(
+            end - TimeDelta::seconds(300),
+            "sshd",
+            "sshd",
+            "0",
+            "Accepted publickey for ops from 100.64.3.3 port 2 ssh2: ED25519 SHA256:abcDEF123",
+        ));
+        // Older than any window used below: ends the scan.
+        for i in 0..30i64 {
+            entries.push(jline(
+                end - TimeDelta::hours(30) - TimeDelta::seconds(i),
+                "sshd",
+                "sshd",
+                "0",
+                "Failed password for root from 100.64.7.7 port 9 ssh2",
+            ));
+        }
+        let e = journal_engine(dir.path(), &cat_script(dir.path(), &entries), 10);
+
+        let srcs = e.list_sources();
+        let j = srcs["sources"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|s| s["name"] == "journal:ssh")
+            .unwrap()
+            .clone();
+        assert_eq!(j["format"], "ssh");
+        assert_eq!(j["ingested"], true);
+
+        let r = e.query(json!({"source": "journal:ssh", "since": "1h", "fields": {"user": "admin"}, "limit": 5})).await.unwrap();
+        assert_eq!(r["format"], "ssh");
+        assert_eq!(r["matched"], 31, "{r}");
+        assert_eq!(r["returned"], 5);
+        assert_eq!(r["coverage_complete"], true);
+        assert_eq!(r["items"][0]["event_type"], "AuthFailure");
+        assert_eq!(r["window"]["files"][0], "journal:ssh");
+        let args = std::fs::read_to_string(dir.path().join("args")).unwrap();
+        assert!(
+            args.contains("--unit=ssh\n")
+                && args.contains("--reverse\n")
+                && args.contains("--until="),
+            "{args}"
+        );
+        assert!(!args.contains("--since"), "{args}");
+
+        let r = e
+            .stats(json!({"source": "journal:ssh", "since": "24h", "group_by": "ip"}))
+            .await
+            .unwrap();
+        assert_eq!(r["groups"][0]["key"], "100.64.1.2");
+        assert_eq!(r["groups"][0]["count"], 93);
+        assert_eq!(r["groups"][0]["extras"]["distinct_users"], 2);
+        let r = e
+            .stats(json!({"source": "journal:ssh", "since": "24h", "group_by": "event_type"}))
+            .await
+            .unwrap();
+        let keys: Vec<&str> = r["groups"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|g| g["key"].as_str().unwrap())
+            .collect();
+        assert_eq!(
+            keys,
+            vec!["AuthFailure", "AuthSuccess"],
+            "spoofed entry is not an SSH event"
+        );
+
+        // A window in the past: --until moves, nothing newer is visited.
+        let r = e
+            .query(json!({"source": "journal:ssh", "since": "31h", "until": "29h", "limit": 100}))
+            .await
+            .unwrap();
+        assert_eq!(r["matched"], 30);
+
+        let prof = e
+            .ip_profile_logs("100.64.1.2".parse().unwrap(), None)
+            .await
+            .unwrap();
+        assert_eq!(prof["journal:ssh"]["count"], 93, "{prof}");
+        assert_eq!(prof["journal:ssh"]["users"][0][0], "root");
+        assert_eq!(prof["journal:ssh"]["event_types"]["AuthFailure"], 93);
+        let prof = e
+            .ip_profile_logs("100.64.9.9".parse().unwrap(), None)
+            .await
+            .unwrap();
+        assert!(
+            prof["journal:ssh"]["event_types"]
+                .as_object()
+                .is_none_or(|m| m.is_empty()),
+            "{prof}"
+        );
+
+        assert!(matches!(
+            e.query(json!({"source": "journal:nginx"})).await,
+            Err(AgentError::NotFound(_))
+        ));
+        assert!(matches!(
+            e.query(json!({"source": "journal:ssh", "fields": {"status": "4xx"}}))
+                .await,
+            Err(AgentError::BadRequest(_))
+        ));
+    }
+
+    #[tokio::test]
+    async fn journal_scan_failures_timeout_and_budget() {
+        let dir = tempfile::tempdir().unwrap();
+        let e = journal_engine(
+            dir.path(),
+            "echo 'No journal files were found.' >&2\nexit 1\n",
+            10,
+        );
+        match e.query(json!({"source": "journal:ssh"})).await {
+            Err(AgentError::Unavailable(m)) => assert!(m.contains("No journal files"), "{m}"),
+            other => panic!("expected 503, got {other:?}"),
+        }
+
+        // Partial output then a hang: stopped by the timeout, partial result.
+        let end = Utc::now();
+        let one = jline(
+            end - TimeDelta::seconds(5),
+            "sshd",
+            "sshd",
+            "0",
+            "Failed password for root from 100.64.1.2 port 1 ssh2",
+        );
+        let e = journal_engine(dir.path(), &format!("echo '{one}'\nexec sleep 30\n"), 1);
+        let t0 = std::time::Instant::now();
+        let r = e.query(json!({"source": "journal:ssh"})).await.unwrap();
+        assert!(t0.elapsed() < Duration::from_secs(10));
+        assert_eq!(r["timed_out"], true);
+        assert_eq!(r["truncated"], true);
+        assert_eq!(r["matched"], 1);
+        assert!(r["warnings"][0]
+            .as_str()
+            .unwrap()
+            .contains("journal_timeout_secs"));
+
+        // Hint on stderr with exit 0 (daemon user not in systemd-journal) is surfaced.
+        let e = journal_engine(dir.path(), "echo 'Hint: You are currently not seeing messages from other users and the system.' >&2\n", 10);
+        let r = e.query(json!({"source": "journal:ssh"})).await.unwrap();
+        assert!(
+            r["warnings"][0]
+                .as_str()
+                .unwrap()
+                .contains("not seeing messages"),
+            "{r}"
+        );
+
+        // Byte budget stops a long stream.
+        let entries: Vec<String> = (0..2000)
+            .map(|i| {
+                jline(
+                    end - TimeDelta::seconds(i),
+                    "sshd",
+                    "sshd",
+                    "0",
+                    "Failed password for root from 100.64.1.2 port 1 ssh2",
+                )
+            })
+            .collect();
+        let mut e = journal_engine(dir.path(), &cat_script(dir.path(), &entries), 10);
+        Arc::get_mut(&mut e.inner).unwrap().max_scan_bytes = 20_000;
+        let r = e
+            .query(json!({"source": "journal:ssh", "since": "1d"}))
+            .await
+            .unwrap();
+        assert_eq!(r["scan_capped"], true);
+        assert!(r["scanned_bytes"].as_u64().unwrap() <= 20_000);
+        assert!(r["matched"].as_u64().unwrap() < 2000);
+    }
+
+    #[tokio::test]
+    async fn journal_source_smoke_real_journalctl() {
+        // Works with or without journalctl / journal access on the build host.
+        let e = LogEngine::from_config(&cfg_from_yaml(""));
+        match e
+            .query(json!({"source": "journal:hiveguard", "since": "10m", "limit": 3}))
+            .await
+        {
+            Ok(v) => assert!(v["items"].as_array().unwrap().len() <= 3),
+            Err(AgentError::Unavailable(_)) => {}
+            Err(other) => panic!("unexpected {other}"),
+        }
     }
 }

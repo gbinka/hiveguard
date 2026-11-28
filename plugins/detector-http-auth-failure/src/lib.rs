@@ -7,9 +7,12 @@ use std::time::Duration;
 
 use hiveguard_core::detectors::http_auth_failure::{
     HttpAuthFailureConfig, HttpAuthFailureDetector, DEFAULT_BAN_SECS, DEFAULT_STATUSES,
-    DEFAULT_THRESHOLD, DEFAULT_WINDOW_SECS,
+    DEFAULT_SUBNET_MIN_DISTINCT_IPS, DEFAULT_SUBNET_V4_PREFIX, DEFAULT_SUBNET_V6_PREFIX,
+    DEFAULT_SUBNET_WINDOW_SECS, DEFAULT_THRESHOLD, DEFAULT_WINDOW_SECS,
 };
-use hiveguard_core::detectors::netkey::{validate_ipv6_prefix, DEFAULT_IPV6_PREFIX};
+use hiveguard_core::detectors::netkey::{
+    validate_ipv6_prefix, validate_v4_subnet_prefix, DEFAULT_IPV6_PREFIX,
+};
 use hiveguard_core::Detector;
 use hiveguard_plugin_api::prelude::*;
 use serde::Deserialize;
@@ -27,6 +30,16 @@ struct Config {
     window_secs: Option<u64>,
     ban_duration_secs: Option<u64>,
     ipv6_prefix: Option<u8>,
+    /// Subnet tier (0 / absent = off).
+    subnet_threshold: Option<u32>,
+    subnet_window_secs: Option<u64>,
+    subnet_ban_duration_secs: Option<u64>,
+    subnet_v4_prefix: Option<u8>,
+    subnet_v6_prefix: Option<u8>,
+    subnet_min_distinct_ips: Option<usize>,
+    /// Distinct-username tiers (0 / absent = off).
+    distinct_users_threshold: Option<u32>,
+    subnet_distinct_users_threshold: Option<u32>,
 }
 
 pub struct HttpAuthFailurePlugin {
@@ -62,14 +75,29 @@ impl HttpAuthFailurePlugin {
     }
 
     fn from_config(cfg: Config) -> HttpAuthFailureDetector {
+        let ban_secs = cfg.ban_duration_secs.unwrap_or(DEFAULT_BAN_SECS);
         HttpAuthFailureDetector::new(HttpAuthFailureConfig {
             statuses: cfg.statuses.unwrap_or_else(|| DEFAULT_STATUSES.to_vec()),
             paths: cfg.paths.unwrap_or_default(),
             vhosts: cfg.vhosts.unwrap_or_default(),
             threshold: cfg.threshold.unwrap_or(DEFAULT_THRESHOLD),
             window: Duration::from_secs(cfg.window_secs.unwrap_or(DEFAULT_WINDOW_SECS)),
-            ban_duration: Duration::from_secs(cfg.ban_duration_secs.unwrap_or(DEFAULT_BAN_SECS)),
+            ban_duration: Duration::from_secs(ban_secs),
             ipv6_prefix: cfg.ipv6_prefix.unwrap_or(DEFAULT_IPV6_PREFIX),
+            subnet_threshold: cfg.subnet_threshold.unwrap_or(0),
+            subnet_window: Duration::from_secs(
+                cfg.subnet_window_secs.unwrap_or(DEFAULT_SUBNET_WINDOW_SECS),
+            ),
+            subnet_ban_duration: Duration::from_secs(
+                cfg.subnet_ban_duration_secs.unwrap_or(ban_secs),
+            ),
+            subnet_v4_prefix: cfg.subnet_v4_prefix.unwrap_or(DEFAULT_SUBNET_V4_PREFIX),
+            subnet_v6_prefix: cfg.subnet_v6_prefix.unwrap_or(DEFAULT_SUBNET_V6_PREFIX),
+            subnet_min_distinct_ips: cfg
+                .subnet_min_distinct_ips
+                .unwrap_or(DEFAULT_SUBNET_MIN_DISTINCT_IPS),
+            distinct_users_threshold: cfg.distinct_users_threshold.unwrap_or(0),
+            subnet_distinct_users_threshold: cfg.subnet_distinct_users_threshold.unwrap_or(0),
         })
     }
 }
@@ -88,6 +116,16 @@ impl Plugin for HttpAuthFailurePlugin {
             cfg.ipv6_prefix.unwrap_or(DEFAULT_IPV6_PREFIX),
         )
         .map_err(PluginError::ConfigValidation)?;
+        validate_v4_subnet_prefix(
+            "subnet_v4_prefix",
+            cfg.subnet_v4_prefix.unwrap_or(DEFAULT_SUBNET_V4_PREFIX),
+        )
+        .map_err(PluginError::ConfigValidation)?;
+        validate_ipv6_prefix(
+            "subnet_v6_prefix",
+            cfg.subnet_v6_prefix.unwrap_or(DEFAULT_SUBNET_V6_PREFIX),
+        )
+        .map_err(PluginError::ConfigValidation)?;
         if cfg.statuses.as_ref().is_some_and(|s| s.is_empty()) {
             return Err(PluginError::ConfigValidation(
                 "statuses must not be empty".into(),
@@ -101,6 +139,10 @@ impl Plugin for HttpAuthFailurePlugin {
 impl DetectorPlugin for HttpAuthFailurePlugin {
     fn process(&self, event: &NormalizedEvent) -> Option<DetectionSignal> {
         self.detector.process(event)
+    }
+
+    fn process_multi(&self, event: &NormalizedEvent) -> Vec<DetectionSignal> {
+        self.detector.process_multi(event)
     }
 }
 
@@ -232,5 +274,84 @@ mod tests {
             &serde_json::json!({ "extra": true })
         )
         .is_err());
+        let subnet = serde_json::json!({
+            "subnet_threshold": 15, "subnet_window_secs": 86400, "subnet_ban_duration_secs": 86400,
+            "subnet_v4_prefix": 24, "subnet_v6_prefix": 64, "subnet_min_distinct_ips": 2,
+            "distinct_users_threshold": 4, "subnet_distinct_users_threshold": 8
+        });
+        assert!(hiveguard_plugin_api::validate_against_schema(schema, &subnet).is_ok());
+        for bad in [
+            serde_json::json!({ "subnet_window_secs": 0 }),
+            serde_json::json!({ "subnet_min_distinct_ips": 0 }),
+            serde_json::json!({ "subnet_v4_prefix": 33 }),
+        ] {
+            assert!(
+                hiveguard_plugin_api::validate_against_schema(schema, &bad).is_err(),
+                "{bad}"
+            );
+        }
+    }
+
+    fn with_user(mut ev: NormalizedEvent, user: &str) -> NormalizedEvent {
+        ev.metadata.insert("remote_user".into(), user.into());
+        ev
+    }
+
+    #[tokio::test]
+    async fn subnet_and_user_keys_reach_the_detector() {
+        let plugin = HttpAuthFailurePlugin::create(
+            test_ctx(),
+            serde_json::json!({
+                "subnet_threshold": 4, "subnet_min_distinct_ips": 2,
+                "subnet_ban_duration_secs": 7200, "distinct_users_threshold": 3
+            }),
+        )
+        .await
+        .unwrap();
+        // Distinct usernames: the 3rd bans the source (before 10 failures).
+        assert!(plugin
+            .process(&with_user(unauthorized("100.64.81.1", "/"), "a"))
+            .is_none());
+        assert!(plugin
+            .process(&with_user(unauthorized("100.64.81.1", "/"), "b"))
+            .is_none());
+        let multi = plugin.process_multi(&with_user(unauthorized("100.64.81.1", "/"), "c"));
+        assert_eq!(multi.len(), 1);
+        assert_eq!(multi[0].source_ip.to_string(), "100.64.81.1/32");
+        // 4th credentialed failure of the /24, 2nd address: subnet ban.
+        let multi = plugin.process_multi(&with_user(unauthorized("100.64.81.2", "/"), "a"));
+        assert_eq!(multi[0].source_ip.to_string(), "100.64.81.0/24");
+        assert_eq!(
+            multi[0].suggested_action,
+            Action::Ban(Duration::from_secs(7200))
+        );
+    }
+
+    #[tokio::test]
+    async fn defaults_keep_the_subnet_tiers_off() {
+        let plugin = HttpAuthFailurePlugin::create(test_ctx(), serde_json::json!({}))
+            .await
+            .unwrap();
+        for i in 1..=200u32 {
+            let ip = format!("100.64.85.{}", i % 50 + 1);
+            for s in plugin.process_multi(&with_user(unauthorized(&ip, "/"), &format!("u{i}"))) {
+                assert_eq!(s.source_ip.prefix_len(), 32, "no subnet signal by default");
+            }
+        }
+    }
+
+    #[tokio::test]
+    async fn too_wide_subnet_prefixes_are_rejected() {
+        for bad in [
+            serde_json::json!({ "subnet_v4_prefix": 8 }),
+            serde_json::json!({ "subnet_v6_prefix": 32 }),
+        ] {
+            assert!(
+                HttpAuthFailurePlugin::create(test_ctx(), bad.clone())
+                    .await
+                    .is_err(),
+                "{bad}"
+            );
+        }
     }
 }

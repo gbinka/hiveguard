@@ -111,6 +111,23 @@ Each log source has its own raw format. Your job is to parse it into
   dedicated crates.
 - Reject malformed lines with `debug!` (not `warn!`) — log noise is real.
 - **Don't fail the whole `run` loop on a parse error** — skip and continue.
+- IPv4-mapped addresses (`::ffff:203.0.113.7`, logged by dual-stack
+  listeners) may be emitted as they are: the pipeline turns `source_ip` into
+  IPv4 before whitelist, GeoIP and detectors (`hiveguard_core::ip`). Use
+  `hiveguard_core::ip::canonical_ip` yourself if the source compares
+  addresses before emitting (e.g. a sender ACL).
+
+### Who wrote the line?
+
+An event bans whatever address it names, so the source must decide whether
+the line really comes from the program it claims to come from. A program tag
+in text (`sshd[123]:` in a log file, the syslog app-name) is chosen by the
+writer: any local user can produce it with `logger -t sshd`. Prefer metadata
+the sender cannot forge, as `source.journald` does with the kernel-attested
+`_COMM` and `_UID` fields. Where that is impossible, say so at startup:
+`source.file.ssh` warns and offers `trust_sshd_tag` (`true` acknowledges,
+`false` disables the source), and `source.syslog.*` warns unless a route for
+`app_name: sshd` makes the choice explicit. See the plugin READMEs.
 
 ## Config
 

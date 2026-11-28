@@ -288,6 +288,14 @@ fn is_connection_attempt(line: &str, proto: Option<&str>) -> bool {
 
 // --- File tailing (mirrors source-file) ----------------------------------
 
+/// Largest slice of the file read (and parsed) in one go. A flooded log is
+/// drained in several chunks instead of one unbounded `Vec<String>`.
+const MAX_CHUNK_BYTES: u64 = 8 * 1024 * 1024;
+
+/// How often the current offset is persisted while the source is running, so
+/// an ungraceful shutdown loses at most this much progress.
+const OFFSET_SAVE_INTERVAL: std::time::Duration = std::time::Duration::from_secs(30);
+
 async fn run_file_source<F>(
     path: PathBuf,
     offset_key: &str,
@@ -316,11 +324,11 @@ where
     };
 
     let (notify_tx, mut notify_rx) = mpsc::channel::<()>(16);
-    let notify_tx_clone = notify_tx.clone();
     let mut fs_watcher = notify::recommended_watcher(move |res: notify::Result<notify::Event>| {
         if let Ok(event) = res {
-            if matches!(event.kind, EventKind::Modify(_)) {
-                let _ = notify_tx_clone.blocking_send(());
+            // Modify = new data; Create = log file recreated after rotation.
+            if matches!(event.kind, EventKind::Modify(_) | EventKind::Create(_)) {
+                let _ = notify_tx.try_send(());
             }
         }
     })
@@ -331,47 +339,105 @@ where
         .watch(watch_path, RecursiveMode::NonRecursive)
         .map_err(|e| PluginError::Runtime(format!("failed to watch {}: {e}", watch_path.display())))?;
 
-    // Drain once on startup so `seek_to_end: false` replays existing content
-    // and a saved offset picks up lines written while we were down.
-    emit_new_lines(&mut watcher, &sink, &parser).await?;
-
+    let mut last_save = std::time::Instant::now();
+    // Poll as well as watching: a lost notification, a rotation gap (file
+    // briefly missing) or a transient read error must recover by itself
+    // instead of ending the task (incident 2026-07-11 in `source-file`).
+    // The first tick fires immediately, which also drains existing content
+    // on startup (`seek_to_end: false` / lines written while we were down).
+    let mut poll = tokio::time::interval(std::time::Duration::from_secs(1));
+    poll.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
     loop {
         tokio::select! {
             _ = shutdown.cancelled() => {
-                save_offset(&data_dir, offset_key, watcher.offset()).await.map_err(PluginError::from)?;
+                checkpoint_offset(&data_dir, offset_key, watcher.offset()).await;
                 info!(source = offset_key, path = %path.display(), "firewall source stopping");
                 return Ok(());
             }
+            _ = sink.closed() => {
+                checkpoint_offset(&data_dir, offset_key, watcher.offset()).await;
+                return Ok(());
+            }
+            _ = poll.tick() => {}
             Some(()) = notify_rx.recv() => {
                 while notify_rx.try_recv().is_ok() {}
-                emit_new_lines(&mut watcher, &sink, &parser).await?;
             }
+        }
+        if let Err(error) = drain_to_eof(&mut watcher, &sink, &shutdown, &parser).await {
+            if sink.is_closed() {
+                checkpoint_offset(&data_dir, offset_key, watcher.offset()).await;
+                return Ok(());
+            }
+            warn!(source = offset_key, %error, "firewall source read failed; retrying on next poll");
+        }
+        if last_save.elapsed() >= OFFSET_SAVE_INTERVAL {
+            checkpoint_offset(&data_dir, offset_key, watcher.offset()).await;
+            last_save = std::time::Instant::now();
         }
     }
 }
 
-async fn emit_new_lines<F>(
+/// Read and emit in bounded chunks until caught up with the end of the file
+/// (or shutdown is requested).
+async fn drain_to_eof<F>(
     watcher: &mut FileWatcher,
     sink: &EventSink,
+    shutdown: &CancellationToken,
     parser: &F,
 ) -> PluginResult<()>
 where
     F: Fn(&str) -> Option<NormalizedEvent> + Send + Sync + 'static,
 {
-    let lines = watcher.read_new_lines().await.map_err(PluginError::from)?;
-    for line in lines {
-        if let Some(event) = parser(&line) {
-            sink.send(event)
-                .await
-                .map_err(|_| PluginError::Runtime("event sink closed".into()))?;
+    loop {
+        let batch_start = watcher.offset();
+        let outcome = watcher.read_new_lines(MAX_CHUNK_BYTES).await.map_err(PluginError::from)?;
+        // After a rotation the batch was read from offset 0 of the NEW file
+        // (and its identity is already stored); the old file's offset must
+        // not be checkpointed for it.
+        let batch_start = if outcome.rotated { 0 } else { batch_start };
+        for line in &outcome.lines {
+            if let Some(event) = parser(line) {
+                tokio::select! {
+                    _ = shutdown.cancelled() => {
+                        // Never checkpoint undelivered lines of this batch.
+                        watcher.offset = batch_start;
+                        return Ok(());
+                    }
+                    result = sink.send(event) => {
+                        if result.is_err() {
+                            watcher.offset = batch_start;
+                            return Err(PluginError::Runtime("event sink closed".into()));
+                        }
+                    }
+                }
+            }
+        }
+        if !outcome.more || shutdown.is_cancelled() {
+            return Ok(());
         }
     }
-    Ok(())
+}
+
+/// Identity of the file behind the path (device + i-node). A different
+/// identity means the log was rotated (renamed away and recreated), even when
+/// the new file has already grown past the old offset.
+#[cfg(unix)]
+fn file_identity(meta: &std::fs::Metadata) -> Option<(u64, u64)> {
+    use std::os::unix::fs::MetadataExt;
+    Some((meta.dev(), meta.ino()))
+}
+
+#[cfg(not(unix))]
+fn file_identity(_meta: &std::fs::Metadata) -> Option<(u64, u64)> {
+    None
 }
 
 struct FileWatcher {
     path: PathBuf,
     offset: u64,
+    /// Identity of the file `offset` refers to; `None` until the first read
+    /// (a saved offset is assumed to belong to the file present at startup).
+    identity: Option<(u64, u64)>,
 }
 
 impl FileWatcher {
@@ -385,32 +451,37 @@ impl FileWatcher {
         } else {
             0
         };
-        Ok(Self { path, offset })
+        Ok(Self { path, offset, identity: None })
     }
 
     fn with_offset(path: impl Into<PathBuf>, offset: u64) -> Self {
-        Self { path: path.into(), offset }
+        Self { path: path.into(), offset, identity: None }
     }
 
-    async fn read_new_lines(&mut self) -> std::io::Result<Vec<String>> {
+    async fn read_new_lines(&mut self, max_chunk_bytes: u64) -> std::io::Result<ReadOutcome> {
         let path = self.path.clone();
         let offset = self.offset;
-        let read_outcome = tokio::task::spawn_blocking(move || read_new_lines_blocking(path, offset))
-            .await
-            .map_err(|e| std::io::Error::other(format!("blocking read task failed: {e}")))??;
+        let identity = self.identity;
+        let read_outcome =
+            tokio::task::spawn_blocking(move || read_new_lines_blocking(path, offset, identity, max_chunk_bytes))
+                .await
+                .map_err(|e| std::io::Error::other(format!("blocking read task failed: {e}")))??;
 
         if read_outcome.rotated {
             info!(
                 path = %self.path.display(),
                 old_offset = offset,
                 new_len = read_outcome.file_len,
-                "firewall log truncated, resetting offset"
+                "firewall log rotated or truncated, resetting offset"
             );
         }
 
         self.offset = read_outcome.offset;
+        if read_outcome.identity.is_some() {
+            self.identity = read_outcome.identity;
+        }
         debug!(path = %self.path.display(), lines = read_outcome.lines.len(), offset = self.offset, "read new firewall log lines");
-        Ok(read_outcome.lines)
+        Ok(read_outcome)
     }
 
     fn offset(&self) -> u64 {
@@ -423,46 +494,96 @@ struct ReadOutcome {
     offset: u64,
     file_len: u64,
     rotated: bool,
+    /// Identity of the file that was read (`None` = file missing / unknown).
+    identity: Option<(u64, u64)>,
+    /// Unread complete data remains past this chunk (read again right away).
+    more: bool,
 }
 
-fn read_new_lines_blocking(path: PathBuf, offset: u64) -> std::io::Result<ReadOutcome> {
-    let mut file = std::fs::File::open(&path)?;
-    let file_len = file.metadata()?.len();
-    let start_offset = if file_len < offset { 0 } else { offset };
+fn read_new_lines_blocking(
+    path: PathBuf,
+    offset: u64,
+    known_identity: Option<(u64, u64)>,
+    max_chunk_bytes: u64,
+) -> std::io::Result<ReadOutcome> {
+    // During rotation (mv + create) the file briefly does not exist. That must
+    // not end the source: report "nothing to read" and retry on the next poll.
+    let mut file = match std::fs::File::open(&path) {
+        Ok(f) => f,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
+            return Ok(ReadOutcome {
+                lines: Vec::new(),
+                offset,
+                file_len: offset,
+                rotated: false,
+                identity: None,
+                more: false,
+            });
+        }
+        Err(e) => return Err(e),
+    };
+    let meta = file.metadata()?;
+    let file_len = meta.len();
+    let identity = file_identity(&meta);
+    let replaced = matches!((known_identity, identity), (Some(old), Some(new)) if old != new);
+    let rotated = replaced || file_len < offset;
+    let start_offset = if rotated { 0 } else { offset };
 
     if file_len == start_offset {
-        return Ok(ReadOutcome {
-            lines: Vec::new(),
-            offset: start_offset,
-            file_len,
-            rotated: file_len < offset,
-        });
+        return Ok(ReadOutcome { lines: Vec::new(), offset: start_offset, file_len, rotated, identity, more: false });
     }
 
     file.seek(SeekFrom::Start(start_offset))?;
-    let reader = BufReader::new(&file);
+    let mut reader = BufReader::new(&file);
     let mut lines = Vec::new();
     let mut bytes_read = 0_u64;
-
-    for line_result in reader.lines() {
-        match line_result {
-            Ok(line) => {
-                bytes_read += line.len() as u64 + 1;
-                lines.push(line);
-            }
+    let mut buf: Vec<u8> = Vec::new();
+    let mut stopped_at_line_boundary = false;
+    while bytes_read < max_chunk_bytes.max(1) {
+        buf.clear();
+        let n = match reader.read_until(b'\n', &mut buf) {
+            Ok(n) => n,
             Err(error) => {
                 warn!(error = %error, "error reading line from firewall log");
+                stopped_at_line_boundary = true;
                 break;
             }
+        };
+        if n == 0 {
+            stopped_at_line_boundary = true;
+            break; // EOF
         }
+        if buf.last() != Some(&b'\n') {
+            // Line still being written: do not consume it; it is re-read
+            // complete next time (the old code advanced the offset past it).
+            stopped_at_line_boundary = true;
+            break;
+        }
+        bytes_read += n as u64;
+        let mut end = buf.len() - 1;
+        if end > 0 && buf[end - 1] == b'\r' {
+            end -= 1;
+        }
+        lines.push(String::from_utf8_lossy(&buf[..end]).into_owned());
     }
 
+    let new_offset = start_offset + bytes_read;
     Ok(ReadOutcome {
         lines,
-        offset: start_offset + bytes_read,
+        offset: new_offset,
         file_len,
-        rotated: file_len < offset,
+        rotated,
+        identity,
+        more: !stopped_at_line_boundary && new_offset < file_len,
     })
+}
+
+/// A lost checkpoint can replay events after a crash; it must not disable
+/// the source while the daemon is still running.
+async fn checkpoint_offset(data_dir: &Path, source_name: &str, offset: u64) {
+    if let Err(error) = save_offset(data_dir, source_name, offset).await {
+        warn!(source = source_name, %error, "could not save firewall log offset; source remains active");
+    }
 }
 
 async fn save_offset(data_dir: &Path, source_name: &str, offset: u64) -> std::io::Result<()> {
@@ -670,6 +791,100 @@ mod tests {
         assert_eq!(event.event_type, EventType::PortAccess);
         assert_eq!(event.metadata.get("port").unwrap(), "23");
         assert_eq!(event.source_ip, "203.0.113.5".parse::<IpAddr>().unwrap());
+
+        shutdown.cancel();
+        handle.await.unwrap().unwrap();
+    }
+
+    #[test]
+    fn partial_last_line_is_not_consumed() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("ufw.log");
+        std::fs::write(&path, "one\ntw").unwrap();
+        let out = read_new_lines_blocking(path.clone(), 0, None, MAX_CHUNK_BYTES).unwrap();
+        assert_eq!(out.lines, vec!["one".to_string()]);
+        assert_eq!(out.offset, 4);
+        std::fs::write(&path, "one\ntwo\n").unwrap();
+        let out = read_new_lines_blocking(path, out.offset, out.identity, MAX_CHUNK_BYTES).unwrap();
+        assert_eq!(out.lines, vec!["two".to_string()]);
+        assert_eq!(out.offset, 8);
+    }
+
+    #[test]
+    fn reads_in_bounded_chunks() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("ufw.log");
+        std::fs::write(&path, "aaaa\nbbbb\ncccc\n").unwrap();
+        let out = read_new_lines_blocking(path.clone(), 0, None, 6).unwrap();
+        assert_eq!(out.lines.len(), 2);
+        assert!(out.more);
+        let out = read_new_lines_blocking(path, out.offset, out.identity, 6).unwrap();
+        assert_eq!(out.lines, vec!["cccc".to_string()]);
+        assert!(!out.more);
+    }
+
+    #[test]
+    fn missing_file_is_not_an_error() {
+        let dir = tempfile::tempdir().unwrap();
+        let out = read_new_lines_blocking(dir.path().join("gone.log"), 42, Some((1, 2)), MAX_CHUNK_BYTES).unwrap();
+        assert!(out.lines.is_empty());
+        assert_eq!(out.offset, 42);
+        assert!(!out.rotated);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn rotation_detected_by_inode_even_when_new_file_is_longer() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("ufw.log");
+        std::fs::write(&path, "old1\n").unwrap();
+        let first = read_new_lines_blocking(path.clone(), 0, None, MAX_CHUNK_BYTES).unwrap();
+        assert_eq!(first.offset, 5);
+        // mv + create; the new file is already longer than the old offset.
+        std::fs::rename(&path, dir.path().join("ufw.log.1")).unwrap();
+        std::fs::write(&path, "new1\nnew2\n").unwrap();
+        let out = read_new_lines_blocking(path, first.offset, first.identity, MAX_CHUNK_BYTES).unwrap();
+        assert!(out.rotated);
+        assert_eq!(out.lines, vec!["new1".to_string(), "new2".to_string()]);
+    }
+
+    #[tokio::test]
+    async fn run_survives_rotation_gap() {
+        let tempdir = tempfile::tempdir().unwrap();
+        let log_path = tempdir.path().join("ufw.log");
+        std::fs::write(&log_path, "").unwrap();
+
+        let mut plugin = FirewallSourcePlugin {
+            manifest: FirewallSourcePlugin::manifest_fn(),
+            data_dir: tempdir.path().join("state"),
+            config: Some(Config {
+                adapter: "ufw_file".into(),
+                path: log_path.clone(),
+                seek_to_end: false,
+                event_type: "PortAccess".into(),
+                block_marker: "[UFW BLOCK]".into(),
+                protocols: Vec::new(),
+                connection_attempts_only: true,
+            }),
+        };
+
+        let (tx, mut rx) = mpsc::channel(4);
+        let shutdown = CancellationToken::new();
+        let shutdown_task = shutdown.clone();
+        let handle = tokio::spawn(async move { plugin.run(tx, shutdown_task).await });
+
+        // Rotation: file renamed away and not recreated for a while.
+        tokio::time::sleep(std::time::Duration::from_millis(200)).await;
+        std::fs::rename(&log_path, tempdir.path().join("ufw.log.1")).unwrap();
+        tokio::time::sleep(std::time::Duration::from_millis(1500)).await;
+        assert!(!handle.is_finished(), "source must not exit while the log is missing");
+        std::fs::write(&log_path, format!("{UFW_LINE}\n")).unwrap();
+
+        let event = tokio::time::timeout(std::time::Duration::from_secs(5), rx.recv())
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(event.metadata.get("port").unwrap(), "23");
 
         shutdown.cancel();
         handle.await.unwrap().unwrap();

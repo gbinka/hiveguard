@@ -117,8 +117,53 @@ class ProxyValidationTests(ProxyBase):
         for path in sorted(px.READ_POSTS):
             px.validate_request(json.dumps({"method": "POST", "path": path, "body": {}}).encode())
 
+    def test_env_cannot_redirect_url_or_token(self):
+        # A client-controlled environment (AcceptEnv / PermitUserEnvironment)
+        # must not change where the token goes or which file is read.
+        env = {"HG_AGENT_URL": "http://198.51.100.7:8443", "HG_AGENT_TOKEN_FILE": "/nonexistent/evil",
+               "HG_AGENT_TIMEOUT": "0", "HG_AGENT_PROXY_SYSLOG": "0"}
+        opts = px.parse_options([], env)
+        self.assertEqual((opts["host"], opts["port"]), ("127.0.0.1", 8443))
+        self.assertEqual(opts["token_file"], px.DEFAULT_TOKEN_FILE)
+        self.assertEqual(opts["timeout"], px.DEFAULT_TIMEOUT)
+        self.assertTrue(opts["syslog"])
+        reply, code = self.proxy({"method": "GET", "path": "/api/agent/overview"}, env=env)
+        self.assertEqual((reply["status"], code), (200, 0))
+
+    def test_url_must_be_loopback(self):
+        for url in ("http://127.0.0.1:8443", "http://127.1.2.3:1", "http://[::1]:8443", "https://localhost/x"):
+            px.parse_options(["--url", url])
+        for url in ("http://198.51.100.7:8443", "http://node-a.example.org:8443", "http://[2001:db8::1]/",
+                    "http://0.0.0.0:8443", "http://127.0.0.1.example.org/"):
+            with self.subTest(url=url):
+                with self.assertRaises(px.ProxyError) as ctx:
+                    px.parse_options(["--url", url])
+                self.assertIn("loopback", ctx.exception.message)
+
+    def test_stdin_read_is_time_limited(self):
+        import signal
+        if not hasattr(signal, "SIGALRM"):
+            self.skipTest("no SIGALRM")
+        old = px.STDIN_TIMEOUT
+        px.STDIN_TIMEOUT = 1
+
+        class Hang:
+            def read(self, n):
+                time.sleep(5)
+                return b""
+        try:
+            t0 = time.monotonic()
+            out = io.BytesIO()
+            code = px.main(self.argv(), Hang(), out, {})
+        finally:
+            px.STDIN_TIMEOUT = old
+        self.assertLess(time.monotonic() - t0, 4)
+        self.assertEqual(code, 2)
+        self.assertEqual(json.loads(out.getvalue())["status"], 504)
+        self.assertEqual(self.daemon.requests, [])
+
     def test_bad_options(self):
-        for argv in (["--bogus"], ["--url", "ftp://x"], ["--timeout", "0"]):
+        for argv in (["--bogus"], ["--url", "ftp://x"], ["--timeout", "0"], ["--url", "http://192.0.2.1:8443"]):
             out = io.BytesIO()
             self.assertEqual(px.main(argv + ["--no-syslog"], io.BytesIO(b"{}"), out, {}), 2)
             self.assertEqual(json.loads(out.getvalue())["status"], 500)
@@ -196,9 +241,9 @@ class ProxyForwardTests(ProxyBase):
 
     def test_subprocess_ignores_original_command(self):
         env = dict(os.environ, SSH_ORIGINAL_COMMAND="cat /etc/hiveguard/agent-token; rm -rf /",
-                   HG_AGENT_TOKEN_FILE=self.token_file, HG_AGENT_URL=self.daemon.url,
-                   HG_AGENT_PROXY_SYSLOG="0", PYTHONDONTWRITEBYTECODE="1")
-        proc = subprocess.run([sys.executable, PROXY], input=b'{"method":"GET","path":"/api/agent/overview"}',
+                   PYTHONDONTWRITEBYTECODE="1")
+        proc = subprocess.run([sys.executable, PROXY] + self.argv(),
+                              input=b'{"method":"GET","path":"/api/agent/overview"}',
                               capture_output=True, env=env, timeout=30)
         self.assertEqual(proc.returncode, 0, proc.stderr)
         self.assertNotIn(TOKEN.encode(), proc.stdout + proc.stderr)

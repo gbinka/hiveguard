@@ -86,7 +86,7 @@ impl SyslogRouter {
         }
 
         match app_lower.as_str() {
-            "sshd" => parse_ssh_line(&message, &self.ssh_patterns).map(ssh_event_to_normalized),
+            "sshd" => self.parse_ssh(&msg, &message),
             "nginx" | "apache2" | "httpd" => parse_nginx_line(&message, &self.nginx_pattern).map(nginx_event_to_normalized),
             "postfix" | "sendmail" => parse_postfix_line(&message, &self.postfix_patterns).map(postfix_event_to_normalized),
             "kernel" | "iptables" | "nftables" => parse_iptables_line(&message).map(|ev| ev.to_normalized(source_name)),
@@ -114,13 +114,22 @@ impl SyslogRouter {
         }
     }
 
+    /// SSH message; the syslog PROCID is sshd's pid (connection identity).
+    fn parse_ssh(&self, msg: &SyslogMessage, message: &str) -> Option<NormalizedEvent> {
+        let mut event = parse_ssh_line(message, &self.ssh_patterns)?;
+        if event.pid.is_none() {
+            event.pid = msg.procid.as_deref().and_then(|pid| pid.parse().ok());
+        }
+        Some(ssh_event_to_normalized(event))
+    }
+
     fn apply_parser(&self, route: &CompiledRoute, msg: &SyslogMessage, message: &str, app_lower: &str, source_name: &str, sender_ip: Option<IpAddr>, timestamp: chrono::DateTime<chrono::Utc>) -> Option<NormalizedEvent> {
         use std::collections::HashMap;
         use hiveguard_core::models::EventType;
 
         match route.parser {
             SyslogRouteParser::Drop => None,
-            SyslogRouteParser::Ssh => parse_ssh_line(message, &self.ssh_patterns).map(ssh_event_to_normalized),
+            SyslogRouteParser::Ssh => self.parse_ssh(msg, message),
             SyslogRouteParser::Nginx => parse_nginx_line(message, &self.nginx_pattern).map(nginx_event_to_normalized),
             SyslogRouteParser::Postfix => parse_postfix_line(message, &self.postfix_patterns).map(postfix_event_to_normalized),
             SyslogRouteParser::Iptables => parse_iptables_line(message).map(|ev| ev.to_normalized(source_name)),
@@ -202,6 +211,30 @@ mod tests {
         let router = SyslogRouter::from_config(&[]).unwrap();
         let ev = router.route(minimal_msg("sshd", "Failed password for root from 1.2.3.4 port 22 ssh2"), "source.syslog.udp", None).unwrap();
         assert_eq!(ev.source_ip, "1.2.3.4".parse::<IpAddr>().unwrap());
+    }
+
+    #[test]
+    fn ssh_preauth_close_uses_procid_as_pid() {
+        let router = SyslogRouter::from_config(&[]).unwrap();
+        let mut msg = minimal_msg(
+            "sshd",
+            "Connection closed by authenticating user root 192.0.2.7 port 55555 [preauth]",
+        );
+        msg.procid = Some("4242".to_string());
+        let ev = router.route(msg, "source.syslog.udp", None).unwrap();
+        assert_eq!(ev.source_ip, "192.0.2.7".parse::<IpAddr>().unwrap());
+        assert_eq!(
+            ev.metadata.get("preauth_close").map(String::as_str),
+            Some("true")
+        );
+        assert_eq!(
+            ev.metadata.get("src_port").map(String::as_str),
+            Some("55555")
+        );
+        assert_eq!(
+            ev.metadata.get("sshd_pid").map(String::as_str),
+            Some("4242")
+        );
     }
 
     #[test]

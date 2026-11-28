@@ -9,13 +9,36 @@ use crate::ban_store::{BanStore, InMemoryBanStore};
 use crate::crdt::CrdtBanRecord;
 use crate::errors::HiveGuardError;
 use crate::models::BanRecord;
-use crate::whitelist::WhitelistManager;
+use crate::whitelist::{SharedWhitelist, WhitelistManager};
 
 use super::snapshot::{load_snapshot_v2, save_snapshot_with_revocations};
 use super::wal::{WalEntry, WalReader, WalSyncMode, WalWriter};
 
 /// A ban is only extended when the new expiry is at least this much later.
 const MIN_BAN_EXTENSION: chrono::Duration = chrono::Duration::minutes(5);
+
+/// Default slice length of long bans announced by peers
+/// (`trust.remote_max_ttl_secs`, 24 h).
+const DEFAULT_REMOTE_WINDOW_SECS: i64 = 86_400;
+
+/// Is `record` a later slice of a long ban whose earlier slice ended at
+/// `cutoff`? Slices of one ban start exactly whole windows apart and last at
+/// most one window, so a later slice starts a whole number of windows after
+/// the cutoff (to the nanosecond); an independent detection practically never
+/// does.
+fn is_later_slice(record: &BanRecord, cutoff: DateTime<Utc>, window_secs: i64) -> bool {
+    let Some(expiry) = record.expires_at else {
+        return false;
+    };
+    let (Some(delta), Some(lifetime), Some(window)) = (
+        record.created_at.signed_duration_since(cutoff).num_nanoseconds(),
+        expiry.signed_duration_since(record.created_at).num_nanoseconds(),
+        window_secs.checked_mul(1_000_000_000),
+    ) else {
+        return false;
+    };
+    window > 0 && delta > 0 && lifetime > 0 && lifetime <= window && delta % window == 0
+}
 
 /// Result of [`StateManager::admit_ban`].
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -37,6 +60,9 @@ pub struct StateManager {
     whitelist: WhitelistManager,
     crdt_store: HashMap<IpNet, CrdtBanRecord>,
     revocations: HashMap<IpNet, chrono::DateTime<chrono::Utc>>,
+    /// Slice length peers use to announce long bans (runtime only, see
+    /// [`StateManager::set_remote_window_secs`]).
+    remote_window_secs: i64,
     wal_writer: WalWriter,
     snapshot_path: PathBuf,
     data_dir: PathBuf,
@@ -129,20 +155,23 @@ impl StateManager {
 
         let wal_writer = WalWriter::open(data_dir, sync_mode)?;
 
-        Ok(Self {
+        let sm = Self {
             ban_store,
             whitelist,
             crdt_store,
             revocations,
+            remote_window_secs: DEFAULT_REMOTE_WINDOW_SECS,
             wal_writer,
             snapshot_path,
             data_dir: data_dir.to_path_buf(),
-        })
+        };
+        sm.publish_whitelist();
+        Ok(sm)
     }
 
     /// Add a ban: write to WAL first, then update in-memory store.
     pub fn add_ban(&mut self, mut record: BanRecord) -> Result<(), HiveGuardError> {
-        record.subject = record.subject.trunc();
+        record.subject = crate::ip::canonical_net(record.subject).trunc();
         if self.whitelist.overlaps(&record.subject) {
             return Err(HiveGuardError::Config(format!(
                 "ban {} overlaps a protected network", record.subject
@@ -166,6 +195,7 @@ impl StateManager {
         mut record: BanRecord,
         now: DateTime<Utc>,
     ) -> Result<BanAdmission, HiveGuardError> {
+        record.subject = crate::ip::canonical_net(record.subject);
         let is_active = |b: &BanRecord| b.expires_at.map_or(true, |exp| exp > now);
         // Records built milliseconds apart in one burst differ in expiry by
         // those milliseconds; that must not count as an extension.
@@ -212,11 +242,20 @@ impl StateManager {
     /// Administrative unban: one durable entry both removes the ban and prevents
     /// peers from resurrecting an older decision, including after a restart.
     /// This is local policy, not a cluster-wide signed revocation protocol.
+    ///
+    /// A peer announces a ban longer than its window as consecutive slices
+    /// (`created_at + k·window`). For a held peer record the cutoff is the end
+    /// of its slice, so the cutoff sits on the slice grid and
+    /// [`Self::accepts_remote_ban`] can recognise the later slices of the same
+    /// ban (A-09) without any new persisted field.
     pub fn revoke_ban(&mut self, subject: &IpNet) -> Result<bool, HiveGuardError> {
         let subject = subject.trunc();
         let mut cutoff = chrono::Utc::now();
         if let Some(record) = self.ban_store.get_all_bans().into_iter().find(|b| b.subject == subject) {
             cutoff = cutoff.max(record.created_at);
+            if let (crate::models::BanSource::ClusterPeer(_), Some(expiry)) = (&record.source, record.expires_at) {
+                cutoff = cutoff.max(expiry);
+            }
         }
         if let Some(previous) = self.revocations.get(&subject) {
             cutoff = cutoff.max(*previous);
@@ -226,11 +265,19 @@ impl StateManager {
         self.ban_store.remove_ban(&subject)
     }
 
+    /// Slice length (seconds) peers use to announce bans longer than it
+    /// (`trust.remote_max_ttl_secs`; the cluster sets it at start). Not
+    /// persisted; only sharpens [`Self::accepts_remote_ban`].
+    pub fn set_remote_window_secs(&mut self, secs: i64) {
+        self.remote_window_secs = secs;
+    }
+
     pub fn accepts_remote_ban(&self, record: &BanRecord) -> bool {
         !self.whitelist.overlaps(&record.subject)
             && !self.revocations.iter().any(|(subject, cutoff)| {
                 (subject.contains(&record.subject.addr()) || record.subject.contains(&subject.addr()))
-                    && record.created_at <= *cutoff
+                    && (record.created_at <= *cutoff
+                        || is_later_slice(record, *cutoff, self.remote_window_secs))
             })
     }
 
@@ -244,11 +291,37 @@ impl StateManager {
     pub fn add_whitelist(&mut self, net: IpNet) -> Result<Vec<IpNet>, HiveGuardError> {
         self.wal_writer.append(&WalEntry::AddWhitelist(net))?;
         self.whitelist.add(net);
+        self.publish_whitelist();
         self.revoke_bans_covered_by_whitelist()
     }
 
-    /// Remove every ban whose subject overlaps the whitelist (configured or
-    /// immutable), returning the revoked subjects.
+    /// Copy the whitelist into [`SharedWhitelist::global`] so detectors with
+    /// side effects of their own (no signal → no pipeline whitelist check)
+    /// can honour it. Called on every whitelist change.
+    fn publish_whitelist(&self) {
+        SharedWhitelist::global().publish(&self.whitelist);
+    }
+
+    /// Protect networks for this run only (no WAL, not in the snapshot) and
+    /// revoke the bans they now cover, returning the revoked subjects. Used
+    /// for the node's own infrastructure (cluster peers, DNS resolvers).
+    pub fn protect_runtime(
+        &mut self,
+        nets: impl IntoIterator<Item = IpNet>,
+    ) -> Result<Vec<IpNet>, HiveGuardError> {
+        let mut added = false;
+        for net in nets {
+            added |= self.whitelist.add_protected(net);
+        }
+        if !added {
+            return Ok(Vec::new());
+        }
+        self.publish_whitelist();
+        self.revoke_bans_covered_by_whitelist()
+    }
+
+    /// Remove every ban whose subject overlaps the whitelist (configured,
+    /// immutable or runtime-protected), returning the revoked subjects.
     ///
     /// Overlap — not address containment — is the test: a `/24` ban subject
     /// overlapping a `/32` whitelist entry must go, even though the ban's
@@ -280,6 +353,7 @@ impl StateManager {
     pub fn remove_whitelist(&mut self, net: &IpNet) -> Result<(), HiveGuardError> {
         self.wal_writer.append(&WalEntry::RemoveWhitelist(*net))?;
         self.whitelist.remove(net);
+        self.publish_whitelist();
         Ok(())
     }
 
@@ -368,6 +442,9 @@ impl StateManager {
     }
 
     /// Access the whitelist manager (mutable).
+    ///
+    /// Bypasses the WAL and [`SharedWhitelist::global`]; prefer
+    /// [`Self::add_whitelist`] / [`Self::remove_whitelist`].
     pub fn whitelist_mut(&mut self) -> &mut WhitelistManager {
         &mut self.whitelist
     }
@@ -425,6 +502,33 @@ mod tests {
     }
 
     #[test]
+    fn runtime_protection_revokes_and_blocks_but_is_not_persisted() {
+        let dir = TempDir::new().unwrap();
+        let mut sm = StateManager::new(dir.path(), WalSyncMode::None).unwrap();
+        sm.add_ban(make_ban("100.64.80.0/24")).unwrap();
+        sm.add_ban(make_ban("100.64.81.9/32")).unwrap();
+        let peer: IpNet = "100.64.80.7/32".parse().unwrap();
+        let revoked = sm.protect_runtime([peer]).unwrap();
+        assert_eq!(revoked, vec!["100.64.80.0/24".parse::<IpNet>().unwrap()]);
+        assert!(sm.protect_runtime([peer]).unwrap().is_empty(), "idempotent");
+        assert!(sm.add_ban(make_ban("100.64.80.7/32")).is_err());
+        assert!(!sm.accepts_remote_ban(&make_ban("100.64.80.0/24")));
+        assert!(sm.whitelist().entries().is_empty(), "not a whitelist entry");
+        sm.take_snapshot().unwrap();
+        drop(sm);
+        let recovered = StateManager::new(dir.path(), WalSyncMode::None).unwrap();
+        assert!(recovered.whitelist().protected_entries().is_empty());
+        assert!(recovered.whitelist().entries().is_empty());
+        let subjects: Vec<String> = recovered
+            .ban_store()
+            .get_all_bans()
+            .iter()
+            .map(|b| b.subject.to_string())
+            .collect();
+        assert_eq!(subjects, vec!["100.64.81.9/32"]);
+    }
+
+    #[test]
     fn administrative_revocation_survives_wal_and_snapshot_recovery() {
         let dir = TempDir::new().unwrap();
         let mut old = make_ban("11.22.33.5/32");
@@ -445,6 +549,41 @@ mod tests {
             fresh.created_at = Utc::now() + chrono::Duration::seconds(1);
             assert!(sm.accepts_remote_ban(&fresh));
         }
+    }
+
+    /// A-09: revoking a peer's slice keeps rejecting the later slices (full
+    /// and tail) of that ban, but not unrelated or non-slice records.
+    #[test]
+    fn revocation_of_a_peer_slice_rejects_its_later_slices() {
+        let dir = TempDir::new().unwrap();
+        let mut sm = StateManager::new(dir.path(), WalSyncMode::None).unwrap();
+        let day = chrono::Duration::hours(24);
+        let mut held = make_ban("100.64.3.4/32");
+        held.source = BanSource::ClusterPeer("node-a".into());
+        held.created_at = Utc::now() - chrono::Duration::hours(5);
+        held.expires_at = Some(held.created_at + day);
+        sm.add_ban(held.clone()).unwrap();
+        assert!(sm.revoke_ban(&held.subject).unwrap());
+        let slice = |k: i32, hours: i64| {
+            let mut r = held.clone();
+            r.created_at = held.created_at + day * k;
+            r.expires_at = Some(r.created_at + chrono::Duration::hours(hours));
+            r
+        };
+        assert!(!sm.accepts_remote_ban(&slice(1, 24)));
+        assert!(!sm.accepts_remote_ban(&slice(2, 24)));
+        assert!(!sm.accepts_remote_ban(&slice(3, 7)), "tail slice");
+        // Off the slice grid, or longer than one window: not a slice.
+        let mut fresh = slice(2, 24);
+        fresh.created_at += chrono::Duration::seconds(1);
+        assert!(sm.accepts_remote_ban(&fresh));
+        assert!(sm.accepts_remote_ban(&slice(2, 25)));
+        // A different window (trust.remote_max_ttl_secs) moves the grid.
+        sm.set_remote_window_secs(12 * 3600);
+        let mut half = held.clone();
+        half.created_at = held.expires_at.unwrap() + chrono::Duration::hours(12);
+        half.expires_at = Some(half.created_at + chrono::Duration::hours(12));
+        assert!(!sm.accepts_remote_ban(&half));
     }
 
     #[test]
@@ -1388,5 +1527,38 @@ mod tests {
         let sm = StateManager::new(dir.path(), WalSyncMode::None).unwrap();
         let rec = sm.ban_store().is_banned(&"11.0.0.1".parse().unwrap()).unwrap();
         assert!(rec.expires_at.unwrap() > now + chrono::Duration::days(2));
+    }
+
+    #[test]
+    fn ipv4_mapped_ban_is_stored_as_ipv4() {
+        let dir = TempDir::new().unwrap();
+        let mut sm = StateManager::new(dir.path(), WalSyncMode::None).unwrap();
+        sm.add_ban(make_ban("::ffff:100.64.7.9/128")).unwrap();
+        let subjects: Vec<String> =
+            sm.ban_store().get_all_bans().iter().map(|b| b.subject.to_string()).collect();
+        assert_eq!(subjects, ["100.64.7.9/32"]);
+        assert!(sm.ban_store().is_banned(&"100.64.7.9".parse().unwrap()).is_some());
+    }
+
+    #[test]
+    fn ipv4_mapped_ban_respects_ipv4_whitelist() {
+        let dir = TempDir::new().unwrap();
+        let mut sm = StateManager::new(dir.path(), WalSyncMode::None).unwrap();
+        sm.add_whitelist("100.64.7.0/24".parse().unwrap()).unwrap();
+        assert!(sm.add_ban(make_ban("::ffff:100.64.7.9/128")).is_err());
+        assert!(sm.ban_store().get_all_bans().is_empty());
+    }
+
+    #[test]
+    fn admit_ban_sees_ipv4_ban_covering_mapped_subject() {
+        let dir = TempDir::new().unwrap();
+        let now = Utc::now();
+        let mut sm = StateManager::new(dir.path(), WalSyncMode::None).unwrap();
+        sm.admit_ban(ban_for("100.64.7.9/32", chrono::Duration::days(1)), now).unwrap();
+        let outcome = sm
+            .admit_ban(ban_for("::ffff:100.64.7.9/128", chrono::Duration::hours(1)), now)
+            .unwrap();
+        assert!(matches!(outcome, BanAdmission::AlreadyCovered { .. }), "{outcome:?}");
+        assert_eq!(sm.ban_store().get_all_bans().len(), 1);
     }
 }

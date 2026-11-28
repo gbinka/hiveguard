@@ -9,6 +9,7 @@ pub mod detectors;
 pub mod errors;
 pub mod hlc;       // Used by crdt + persistence — required even standalone.
 pub mod http_path; // Request-target normalisation for the HTTP detectors.
+pub mod ip;        // Canonical address forms (IPv4-mapped IPv6 → IPv4).
 pub mod models;
 pub mod persistence;
 // Stage 3 of INT: `scoring` module migrated to the `scoring-default` plugin

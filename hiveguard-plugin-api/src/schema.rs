@@ -73,19 +73,46 @@ fn describe_kind(kind: &ValidationErrorKind) -> String {
     }
 }
 
+/// Upper bound on cached compiled schemas. Schemas come from plugin
+/// descriptors (one per plugin kind, ~50), so the cap is never reached in
+/// practice; past it new schemas are compiled per call but not stored.
+const SCHEMA_CACHE_MAX: usize = 256;
+
+type SchemaCache = std::sync::Mutex<std::collections::HashMap<String, std::sync::Arc<jsonschema::JSONSchema>>>;
+
+/// Compile `schema_json` once and reuse it. Config validation (startup,
+/// `PUT /api/config`, `POST /api/agent/config/validate`) checks every plugin
+/// entry, and compiling a draft-07 schema dominates that cost.
+fn compiled_schema(schema_json: &str) -> PluginResult<std::sync::Arc<jsonschema::JSONSchema>> {
+    static CACHE: std::sync::OnceLock<SchemaCache> = std::sync::OnceLock::new();
+    let cache = CACHE.get_or_init(Default::default);
+    if let Some(hit) = cache.lock().unwrap_or_else(|p| p.into_inner()).get(schema_json) {
+        return Ok(hit.clone());
+    }
+
+    let schema: serde_json::Value = serde_json::from_str(schema_json)
+        .map_err(|e| PluginError::ConfigValidation(format!("invalid JSON Schema: {e}")))?;
+    let compiled = std::sync::Arc::new(
+        jsonschema::JSONSchema::options()
+            .with_draft(jsonschema::Draft::Draft7)
+            .compile(&schema)
+            .map_err(|e| PluginError::ConfigValidation(format!("schema compile failed: {e}")))?,
+    );
+
+    let mut guard = cache.lock().unwrap_or_else(|p| p.into_inner());
+    if guard.len() < SCHEMA_CACHE_MAX {
+        guard.insert(schema_json.to_string(), compiled.clone());
+    }
+    Ok(compiled)
+}
+
 /// Validate `value` against `schema_json` and return every violation
 /// (empty = valid). `Err` only when the schema itself is broken.
 pub fn schema_violations(
     schema_json: &str,
     value: &serde_json::Value,
 ) -> PluginResult<Vec<SchemaViolation>> {
-    let schema: serde_json::Value = serde_json::from_str(schema_json)
-        .map_err(|e| PluginError::ConfigValidation(format!("invalid JSON Schema: {e}")))?;
-
-    let compiled = jsonschema::JSONSchema::options()
-        .with_draft(jsonschema::Draft::Draft7)
-        .compile(&schema)
-        .map_err(|e| PluginError::ConfigValidation(format!("schema compile failed: {e}")))?;
+    let compiled = compiled_schema(schema_json)?;
 
     let out = match compiled.validate(value) {
         Ok(()) => Vec::new(),
@@ -125,6 +152,19 @@ pub fn validate_against_schema(schema_json: &str, value: &serde_json::Value) -> 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn compiled_schemas_are_cached_and_broken_ones_are_not() {
+        let schema = r#"{"type":"object","properties":{"n":{"type":"integer"}},"additionalProperties":false}"#;
+        let a = compiled_schema(schema).unwrap();
+        let b = compiled_schema(schema).unwrap();
+        assert!(std::sync::Arc::ptr_eq(&a, &b));
+        // Cached schema still validates correctly.
+        assert!(schema_violations(schema, &serde_json::json!({"n": 1})).unwrap().is_empty());
+        assert_eq!(schema_violations(schema, &serde_json::json!({"n": "x"})).unwrap().len(), 1);
+        assert!(compiled_schema("{not json").is_err());
+        assert!(compiled_schema("{not json").is_err());
+    }
 
     const SCHEMA: &str = r#"{
         "type": "object",

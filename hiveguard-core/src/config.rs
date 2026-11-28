@@ -243,7 +243,18 @@ pub struct AgentConfig {
     /// further connections get 429. Default 4.
     #[serde(default = "default_agent_max_streams")]
     pub max_streams: usize,
+    /// Capacity of the in-memory ring buffer of recent detection signals
+    /// behind `/api/agent/threats`, the `threats` part of `/api/agent/overview`
+    /// and `/api/agent/ip` (one entry ≈ 0.4 KiB). Default 2000 (≈ 0.8 MiB;
+    /// was a fixed 500). Values above [`AGENT_THREAT_BUFFER_MAX`] are clamped,
+    /// 0 is treated as 1. `GET /api/threats` and the WebSocket snapshot keep
+    /// returning at most the 500 newest.
+    #[serde(default = "default_agent_threat_buffer_size")]
+    pub threat_buffer_size: usize,
 }
+
+/// Upper bound for `agent.threat_buffer_size` (≈ 20 MiB of signals).
+pub const AGENT_THREAT_BUFFER_MAX: usize = 50_000;
 
 impl Default for AgentConfig {
     fn default() -> Self {
@@ -257,8 +268,13 @@ impl Default for AgentConfig {
             read_token_file: None,
             max_concurrent_scans: default_agent_max_concurrent_scans(),
             max_streams: default_agent_max_streams(),
+            threat_buffer_size: default_agent_threat_buffer_size(),
         }
     }
+}
+
+fn default_agent_threat_buffer_size() -> usize {
+    2000
 }
 
 fn default_agent_max_concurrent_scans() -> usize {
@@ -391,6 +407,13 @@ pub struct NodeConfig {
     /// — the "founder" nodes that constitute the initial trust core.
     #[serde(default)]
     pub founder_nodes: Vec<String>,
+    /// Never ban this node's infrastructure: seed addresses, connected
+    /// pinned/founder peers and the DNS resolvers of `/etc/resolv.conf`
+    /// (plus systemd-resolved's upstream list) are protected at runtime from
+    /// every detector and from remote bans. Not persisted, not shown in the
+    /// whitelist. Default true; unknown to older binaries (silently ignored).
+    #[serde(default = "default_true")]
+    pub protect_infrastructure: bool,
 }
 
 fn default_listen_gossip() -> String {
@@ -1457,6 +1480,28 @@ pub struct TrustConfig {
     /// Maximum total lifetime of a remote ban; permanent bans are rejected.
     #[serde(default = "default_remote_max_ttl_secs")]
     pub remote_max_ttl_secs: u64,
+    /// Bans whose source is one of these detectors (`LocalDetector(name)`)
+    /// stay on this node: never announced, never served in anti-entropy
+    /// diffs, and refused when a peer sends one. Default: the detectors with
+    /// spoofable evidence ([`crate::models::UNVERIFIED_SOURCE_DETECTORS`]).
+    /// Unknown to older binaries (silently ignored).
+    #[serde(default = "default_local_only_detectors")]
+    pub local_only_detectors: Vec<String>,
+}
+
+impl TrustConfig {
+    /// The ban must not leave (or enter) this node over the cluster.
+    pub fn is_local_only(&self, source: &crate::models::BanSource) -> bool {
+        matches!(source, crate::models::BanSource::LocalDetector(name)
+            if self.local_only_detectors.iter().any(|d| d == name))
+    }
+}
+
+fn default_local_only_detectors() -> Vec<String> {
+    crate::models::UNVERIFIED_SOURCE_DETECTORS
+        .iter()
+        .map(|s| s.to_string())
+        .collect()
 }
 
 fn default_remote_min_prefix_v4() -> u8 { 24 }
@@ -1474,6 +1519,7 @@ impl Default for TrustConfig {
             remote_min_prefix_v4: default_remote_min_prefix_v4(),
             remote_min_prefix_v6: default_remote_min_prefix_v6(),
             remote_max_ttl_secs: default_remote_max_ttl_secs(),
+            local_only_detectors: default_local_only_detectors(),
         }
     }
 }
@@ -2080,7 +2126,7 @@ pub enum SiemProtocol {
 ///     enabled: true
 ///     host: "https://elastic.example.com:9200"
 ///     index_prefix: "hiveguard"
-///     api_key: "VnVhQ2ZHY0JDZGJrUUhFemVGZTA6dWkybHAyYXhUTm1zeWFrdzl0dk5Fdw=="
+///     api_key: "EXAMPLE-NOT-A-REAL-KEY"   # base64("id:api_key") from Elasticsearch
 ///     bulk_size: 500
 ///     flush_interval_secs: 5
 ///     ilm_enabled: true

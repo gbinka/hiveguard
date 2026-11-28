@@ -16,6 +16,21 @@
     "subnet_escalation_ban_secs": { "type": "integer", "minimum": 60, "maximum": 31536000, "description": "Duration of the subnet ban (repeat offences of the subnet are escalated too). Default 21600 (6 h)." },
     "subnet_escalation_exclude": { "type": "array", "items": { "type": "string", "minLength": 2, "maxLength": 64 }, "description": "Networks (CIDR or a bare address) whose subnets are never escalated to a subnet ban; host bans inside them are unaffected. A subnet is skipped when it overlaps any entry. Default: the published Cloudflare IPv4 and IPv6 ranges (anycast / proxy / Workers egress shared by many unrelated clients). A list here REPLACES the defaults (use extra_subnet_escalation_exclude to extend); [] = escalate everywhere." },
     "extra_subnet_escalation_exclude": { "type": "array", "items": { "type": "string", "minLength": 2, "maxLength": 64 }, "description": "Appended to subnet_escalation_exclude (or to the default Cloudflare list), e.g. other CDN / proxy ranges or a partner's network. Default []." },
-    "escalation_detectors": { "type": "array", "items": { "type": "string", "minLength": 1 }, "uniqueItems": true, "description": "Detector names (BanSource names, e.g. path_probe, port_scan_slow) whose bans count for repeat offences and subnet escalation. Replaces the default list of attack detectors; volume and heuristic detectors (http_4xx_flood, http_flood, bot_policy, timing, entropy) and CTI providers are left out by default. [] disables both features." }
+    "subnet_escalation_overrides": {
+      "type": "object",
+      "description": "Per-detector subnet escalation rules, keyed by detector name (must be in escalation_detectors). Each rule counts only that detector's host bans within its own window and is evaluated next to the default rule (which keeps counting every detector within subnet_escalation_window_secs); when several fire, the longest ban wins. Unset fields inherit subnet_escalation_*. Example: {http_auth_failure: {window_secs: 86400, ban_secs: 86400}}. Default {}. subnet_escalation_min_hosts 0 disables overrides too.",
+      "additionalProperties": {
+        "type": "object",
+        "additionalProperties": false,
+        "properties": {
+          "window_secs": { "type": "integer", "minimum": 60, "maximum": 604800, "description": "Window of this rule. Default: subnet_escalation_window_secs." },
+          "ban_secs": { "type": "integer", "minimum": 60, "maximum": 31536000, "description": "Subnet ban duration of this rule. Default: subnet_escalation_ban_secs." },
+          "min_hosts": { "type": "integer", "minimum": 1, "maximum": 65536, "description": "Distinct banned hosts of this detector. Default: subnet_escalation_min_hosts." }
+        }
+      }
+    },
+    "escalation_detectors": { "type": "array", "items": { "type": "string", "minLength": 1 }, "uniqueItems": true, "description": "Detector names (BanSource names, e.g. path_probe, ssh_bruteforce) whose bans count for repeat offences and subnet escalation. Replaces the default list of attack detectors; volume and heuristic detectors (http_4xx_flood, http_flood, bot_policy, timing, entropy) and CTI providers are left out by default. [] disables both features." },
+    "unverified_source_detectors": { "type": "array", "items": { "type": "string", "minLength": 1 }, "uniqueItems": true, "description": "Detector names whose evidence has no verified source address (default [port_scan, port_scan_slow]: ufw logs a bare SYN or UDP datagram, whose SRC= can be forged). Their signals still count towards the threshold, but a ban that needs them (verified signals alone stay below the threshold) is capped at unverified_source_max_ban_secs, never counts for repeat offences or subnet escalation, and is named after the unverified detector so that the cluster keeps it local (trust.local_only_detectors). [] treats every detector as verified (the behaviour of older builds)." },
+    "unverified_source_max_ban_secs": { "type": "integer", "minimum": 0, "maximum": 31536000, "description": "Ceiling of a ban resting on unverified-source evidence; 0 = no ceiling (the detector's own duration). Default 3600 (1 h)." }
   }
 }

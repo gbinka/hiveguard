@@ -1,6 +1,7 @@
 [Unit]
 Description=HiveGuard Intrusion Detection & Auto-Ban Daemon
-After=network.target
+After=network-online.target
+Wants=network-online.target
 Documentation=https://github.com/hiveguard/hiveguard
 
 [Service]
@@ -38,6 +39,25 @@ MemoryDenyWriteExecute=true
 LockPersonality=true
 RestrictRealtime=true
 RestrictNamespaces=true
+ProtectKernelLogs=true
+ProtectHostname=true
+SystemCallArchitectures=native
+# AF_NETLINK: nft (child process, inherits this) and getifaddrs; AF_UNIX:
+# CLI socket, journald, journalctl/systemd varlink; AF_INET/6: logs over
+# syslog, gossip (QUIC/UDP), REST, webhooks/CTI.
+RestrictAddressFamilies=AF_UNIX AF_INET AF_INET6 AF_NETLINK
+# Files the daemon creates (WAL, snapshot, node.key) are private; the CLI
+# socket (0660) and the distributed_crawl flag file (0644) set their mode
+# explicitly.
+UMask=0077
+
+# Resource limits (same values as the drop-in written by scripts/upgrade).
+# TasksMax covers tokio workers (one per CPU) + blocking pool + nft /
+# journalctl children; a blocking-thread spawn refused with EAGAIN is queued
+# for a busy blocking thread by tokio, not fatal.
+MemoryHigh=768M
+MemoryMax=1G
+TasksMax=256
 
 # Syscall filtering (seccomp) — allow only necessary syscalls
 SystemCallFilter=@system-service

@@ -51,7 +51,18 @@ Rule syntax: `/dir/` = segment anywhere, `/x.php` = exact path, `x.php` =
 basename.
 
 Crawlers are skipped by UA substring (`ignore_user_agents`, default Googlebot,
-bingbot, YandexBot, DuckDuckBot, Applebot; `extra_ignore_user_agents` appends). A legacy non-WordPress
+bingbot, YandexBot, DuckDuckBot, Applebot; `extra_ignore_user_agents` appends)
+— since 2026-11 only when the source is verified: with GeoIP enrichment
+(`cti.geoip`, metadata `geo_asn`) the ASN must be in `ignore_user_agents_asns`
+(default `15169` Google, `8075` Microsoft, `13238` Yandex, `714` Apple, `2635`
+Automattic; `[]` = plain substring match), so a scanner copying the Googlebot
+UA is scored like any other. Without GeoIP enrichment nothing can be verified, so by default
+(`ignore_user_agents_unverified: true`) the substring alone still exempts —
+the list then remains a bypass for anybody who copies the string. Enable
+`cti.geoip` (ASN database) to close it, or set
+`ignore_user_agents_unverified: false` where no listed service is used.
+Both keys are new: deploy the binary before a config that uses them.
+A legacy non-WordPress
 PHP site can be excluded with `ignore_vhosts` (needs the `"$host"` field in the
 nginx log). A visitor with a browser UA browsing a legacy PHP site scores 0.5
 per page, i.e. needs 24 distinct pages in the window to reach 12.
@@ -72,6 +83,8 @@ plugins:
       ban_duration_secs: 259200 # default 72 h
       extra_legit_paths: []
       extra_ignore_user_agents: []
+      ignore_user_agents_asns: [15169, 8075, 13238, 714, 2635]  # default; [] = no ASN check
+      ignore_user_agents_unverified: true   # default; false = no exemption without geo_asn
       ignore_vhosts: []
       shared_path_min_ips: 3    # default, 0 = off
       shared_path_memory_secs: 259200 # default 72 h: campaign paths / banned probers keep counting

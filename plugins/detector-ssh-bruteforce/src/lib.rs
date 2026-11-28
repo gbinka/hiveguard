@@ -5,6 +5,7 @@ use hiveguard_core::Detector;
 use hiveguard_core::detectors::netkey::{validate_ipv6_prefix, DEFAULT_IPV6_PREFIX};
 use hiveguard_core::detectors::ssh_bruteforce::{
     DEFAULT_LONG_BAN_SECS, DEFAULT_LONG_THRESHOLD, DEFAULT_LONG_WINDOW_SECS,
+    DEFAULT_PREAUTH_BAN_SECS, DEFAULT_PREAUTH_THRESHOLD, DEFAULT_PREAUTH_WINDOW_SECS,
 };
 use hiveguard_core::detectors::SshBruteforceDetector;
 use hiveguard_core::models::EventType;
@@ -28,6 +29,10 @@ struct Config {
     long_window_secs: Option<u64>,
     long_threshold: Option<u32>,
     long_ban_duration_secs: Option<u64>,
+    /// Pre-auth close tier (preauth_threshold 0 = off).
+    preauth_threshold: Option<u32>,
+    preauth_window_secs: Option<u64>,
+    preauth_ban_duration_secs: Option<u64>,
 }
 
 pub struct SshBruteforcePlugin {
@@ -83,6 +88,17 @@ impl SshBruteforcePlugin {
             cfg.long_threshold.unwrap_or(DEFAULT_LONG_THRESHOLD),
             Duration::from_secs(cfg.long_window_secs.unwrap_or(DEFAULT_LONG_WINDOW_SECS)),
             Duration::from_secs(cfg.long_ban_duration_secs.unwrap_or(DEFAULT_LONG_BAN_SECS)),
+        )
+        .with_preauth_window(
+            cfg.preauth_threshold.unwrap_or(DEFAULT_PREAUTH_THRESHOLD),
+            Duration::from_secs(
+                cfg.preauth_window_secs
+                    .unwrap_or(DEFAULT_PREAUTH_WINDOW_SECS),
+            ),
+            Duration::from_secs(
+                cfg.preauth_ban_duration_secs
+                    .unwrap_or(DEFAULT_PREAUTH_BAN_SECS),
+            ),
         )
     }
 }
@@ -278,5 +294,69 @@ mod tests {
         for _ in 0..20 {
             assert!(off.process(&auth_failure_event("100.64.1.2")).is_none());
         }
+    }
+
+    fn preauth_close_event(ip: &str, port: u16) -> NormalizedEvent {
+        let mut event = auth_failure_event(ip);
+        event.metadata.insert("preauth_close".into(), "true".into());
+        event.metadata.insert("src_port".into(), port.to_string());
+        event
+    }
+
+    #[test]
+    fn schema_accepts_preauth_keys_and_rejects_bad_values() {
+        let schema = include_str!("../schema.json");
+        let ok = serde_json::json!({
+            "preauth_threshold": 10, "preauth_window_secs": 3600, "preauth_ban_duration_secs": 86400
+        });
+        assert!(hiveguard_plugin_api::validate_against_schema(schema, &ok).is_ok());
+        let off = serde_json::json!({ "preauth_threshold": 0 });
+        assert!(hiveguard_plugin_api::validate_against_schema(schema, &off).is_ok());
+        for bad in [
+            serde_json::json!({ "preauth_window_secs": 10 }),
+            serde_json::json!({ "preauth_threshold": -1 }),
+            serde_json::json!({ "preauth_ban_duration_secs": 0 }),
+        ] {
+            assert!(
+                hiveguard_plugin_api::validate_against_schema(schema, &bad).is_err(),
+                "{bad}"
+            );
+        }
+    }
+
+    #[tokio::test]
+    async fn preauth_keys_reach_the_detector() {
+        let plugin = SshBruteforcePlugin::create(
+            test_ctx(),
+            serde_json::json!({ "threshold": 2, "long_threshold": 2, "preauth_threshold": 3, "preauth_window_secs": 600, "preauth_ban_duration_secs": 900 }),
+        )
+        .await
+        .unwrap();
+        // Two closes of one connection count once; failed-login tiers ignore them.
+        for port in [1, 1, 2] {
+            assert!(plugin
+                .process(&preauth_close_event("100.64.2.1", port))
+                .is_none());
+        }
+        let s = plugin
+            .process(&preauth_close_event("100.64.2.1", 3))
+            .expect("3 connections");
+        assert_eq!(
+            s.suggested_action,
+            hiveguard_core::models::Action::Ban(Duration::from_secs(900))
+        );
+
+        // Defaults: 9 connections never ban.
+        let defaults = SshBruteforcePlugin::create(test_ctx(), serde_json::json!({}))
+            .await
+            .unwrap();
+        for port in 0..9 {
+            assert!(defaults
+                .process(&preauth_close_event("100.64.2.2", port))
+                .is_none());
+        }
+        assert!(defaults
+            .process(&preauth_close_event("100.64.2.2", 9))
+            .is_some());
     }
 }

@@ -309,3 +309,73 @@ async fn long_local_bans_replicate_as_bounded_window() {
         assert_eq!(kept.expires_at, local.expires_at);
     }
 }
+
+/// Regression for the 2026-11-13 outage: a restart raced a network
+/// reconfiguration, the QUIC bind failed (EADDRNOTAVAIL) and the cluster was
+/// disabled until the next manual restart. The bind must now be retried in the
+/// background, and a ban issued while the socket was unavailable must still
+/// reach the peer once it binds.
+#[tokio::test]
+async fn cluster_recovers_when_gossip_bind_fails_at_start() {
+    let _ = tracing_subscriber::fmt::try_init();
+
+    let dir_a = tempfile::tempdir().unwrap();
+    let dir_b = tempfile::tempdir().unwrap();
+    let fp_a = NodeIdentity::generate(dir_a.path()).unwrap().node_id().to_string();
+    let fp_b = NodeIdentity::generate(dir_b.path()).unwrap().node_id().to_string();
+
+    // Hold node A's gossip port so its first bind fails (EADDRINUSE here;
+    // production saw EADDRNOTAVAIL — same code path).
+    let blocker = std::net::UdpSocket::bind("127.0.0.1:0").unwrap();
+    let port_a = blocker.local_addr().unwrap().port();
+    let port_b = free_udp_port();
+
+    let cfg_a = make_config("node-a", dir_a.path(), port_a, port_b, &fp_b);
+    let cfg_b = make_config("node-b", dir_b.path(), port_b, port_a, &fp_a);
+    let state_a = make_state(dir_a.path());
+    let state_b = make_state(dir_b.path());
+    let (_sd_tx_a, sd_rx_a) = watch::channel(false);
+    let (_sd_tx_b, sd_rx_b) = watch::channel(false);
+
+    let handle_a = spawn_cluster(&cfg_a, state_a.clone(), make_enforcer(), None, sd_rx_a)
+        .await
+        .expect("a failed bind must not disable the cluster");
+    let _handle_b = spawn_cluster(&cfg_b, state_b.clone(), make_enforcer(), None, sd_rx_b)
+        .await
+        .expect("node B cluster");
+
+    // Ban issued on A while its gossip socket is still unavailable — stored
+    // and announced, exactly like the pipeline does.
+    let banned: IpNet = "185.243.218.43/32".parse().unwrap();
+    let record = BanRecord {
+        subject: banned,
+        created_at: Utc::now(),
+        expires_at: Some(Utc::now() + chrono::Duration::hours(24)),
+        severity: 200,
+        reason: "integration-test slow ssh scan".into(),
+        evidence_hash: [0u8; 32],
+        source: BanSource::LocalDetector("test".into()),
+        geo_info: None,
+    };
+    state_a.lock().await.add_ban(record.clone()).unwrap();
+    handle_a.announce_local_ban(&record);
+
+    tokio::time::sleep(Duration::from_millis(300)).await;
+    drop(blocker);
+
+    // First retry is after 1 s, then dial (5 s tick) + anti-entropy.
+    let mut provenance: Option<BanSource> = None;
+    for _ in 0..200 {
+        tokio::time::sleep(Duration::from_millis(100)).await;
+        let st = state_b.lock().await;
+        if let Some(rec) = st.ban_store().is_banned(&banned.addr()) {
+            provenance = Some(rec.source.clone());
+            break;
+        }
+    }
+    match provenance {
+        Some(BanSource::ClusterPeer(node)) => assert_eq!(node, fp_a),
+        Some(other) => panic!("wrong provenance: {other:?}"),
+        None => panic!("node A never joined the cluster after its gossip port became free"),
+    }
+}

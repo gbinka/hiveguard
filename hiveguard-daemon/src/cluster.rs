@@ -83,6 +83,117 @@ const DIGEST_MISMATCH_REPORT_INTERVAL: Duration = Duration::from_secs(30 * 60);
 const SEED_UNREACHABLE_WARN_AFTER: Duration = Duration::from_secs(60 * 60);
 const SEED_UNREACHABLE_REPEAT: Duration = Duration::from_secs(24 * 60 * 60);
 
+/// Per-peer budget of inbound `Ping` / `PingReq` (A-10): at most
+/// [`PING_BURST`] per [`PING_WINDOW`]. A healthy peer probes each member once
+/// per `SwimConfig::ping_interval` (1 s), but a relay also forwards the Pings
+/// of `PingReq`s under its own sender id, so two Pings from one sender can
+/// arrive milliseconds apart; a dropped Ping gets no Pong and would make a
+/// healthy member suspect. A burst budget keeps those and still bounds a
+/// flood (each Ping copies the ban store for the digest).
+const PING_WINDOW: Duration = Duration::from_secs(1);
+const PING_BURST: u32 = 8;
+/// Per-peer budget of inbound `DigestExchange`: one per this window (sent
+/// every [`MAINTENANCE_INTERVAL`] by a healthy peer).
+const DIGEST_EXCHANGE_MIN_SPACING: Duration = Duration::from_millis(2_500);
+/// How long a computed local digest is reused for Ping/Pong and digest
+/// comparison before the ban store is copied again.
+const DIGEST_CACHE_TTL: Duration = Duration::from_secs(1);
+/// `auto-accept` mode: hard cap on distinct peer identities admitted (A-06).
+/// Pinned seeds (`node.seeds` with fingerprint) are always admitted.
+const MAX_AUTO_ACCEPT_PEERS: usize = 32;
+/// Peer-rejection WARNs (unknown fingerprint, peer cap) at most this often.
+const REJECT_LOG_INTERVAL: Duration = Duration::from_secs(60);
+/// Peer-supplied `reason` is cut to this many characters before it is stored
+/// (and so shown in logs, the panel and the Agent API) — A-11.
+const REMOTE_REASON_MAX_CHARS: usize = 512;
+
+/// Inbound-message hygiene state of the actor (A-06/A-10/A-11): per-peer
+/// throttles, a short-lived digest cache and a rate-limited rejection log.
+#[derive(Default)]
+struct InboundGuard {
+    /// (peer, message kind) → (start of the current window, messages
+    /// accepted in it).
+    last_msg: HashMap<(String, u8), (std::time::Instant, u32)>,
+    digest: Option<(std::time::Instant, Vec<u8>)>,
+    reject_log: Option<std::time::Instant>,
+    rejects_suppressed: u64,
+}
+
+impl InboundGuard {
+    const PING: u8 = 0;
+    const PING_REQ: u8 = 1;
+    const DIGEST: u8 = 2;
+
+    /// `true` when `from` already sent `burst` messages of `kind` in the
+    /// current `window` (the message is then dropped); otherwise counts it
+    /// and returns `false`. A window starts with the first message after the
+    /// previous one ended.
+    fn throttled(&mut self, from: &str, kind: u8, window: Duration, burst: u32, now: std::time::Instant) -> bool {
+        let key = (from.to_string(), kind);
+        if let Some((start, count)) = self.last_msg.get_mut(&key) {
+            if now.duration_since(*start) < window {
+                if *count >= burst {
+                    return true;
+                }
+                *count += 1;
+                return false;
+            }
+        }
+        if self.last_msg.len() >= 4096 {
+            self.last_msg
+                .retain(|_, (start, _)| now.duration_since(*start) < MAINTENANCE_INTERVAL * 2);
+        }
+        self.last_msg.insert(key, (now, 1));
+        false
+    }
+
+    fn cached_digest(&self, now: std::time::Instant) -> Option<&Vec<u8>> {
+        self.digest
+            .as_ref()
+            .filter(|(at, _)| now.duration_since(*at) < DIGEST_CACHE_TTL)
+            .map(|(_, d)| d)
+    }
+
+    /// Returns `Some(suppressed_since_last)` when a rejection may be logged now.
+    fn allow_reject_log(&mut self, now: std::time::Instant) -> Option<u64> {
+        if self
+            .reject_log
+            .is_some_and(|last| now.duration_since(last) < REJECT_LOG_INTERVAL)
+        {
+            self.rejects_suppressed += 1;
+            return None;
+        }
+        self.reject_log = Some(now);
+        Some(std::mem::take(&mut self.rejects_suppressed))
+    }
+}
+
+/// `auto-accept`: should a connecting identity be refused because the peer
+/// table is full? Pinned seeds and already-known identities always pass.
+fn auto_accept_over_limit(pinned: bool, known: bool, known_peers: usize) -> bool {
+    !pinned && !known && known_peers >= MAX_AUTO_ACCEPT_PEERS
+}
+
+/// Bound and neutralise peer-controlled text fields of a remote ban before it
+/// is persisted (A-11). Only rewrites fields that actually need it, so normal
+/// records keep their exact bytes (and thus their anti-entropy record key).
+fn sanitize_remote_record(rec: &mut BanRecord) {
+    let reason = hiveguard_net::gossip::log_safe(&rec.reason, REMOTE_REASON_MAX_CHARS);
+    if reason != rec.reason {
+        rec.reason = reason;
+    }
+    if let Some(geo) = rec.geo_info.as_mut() {
+        for (field, max) in [(&mut geo.country_iso, 8usize), (&mut geo.asn_org, 128)] {
+            if let Some(v) = field.as_mut() {
+                let clean = hiveguard_net::gossip::log_safe(v, max);
+                if clean != *v {
+                    *v = clean;
+                }
+            }
+        }
+    }
+}
+
 /// Cheap-to-clone handle the pipeline uses to announce locally-issued bans to
 /// the cluster. Dropping all clones does not stop the cluster (the actor task
 /// owns its own lifecycle and shuts down on the watch channel).
@@ -173,14 +284,6 @@ pub async fn spawn_cluster(
             return None;
         }
     };
-    let endpoint = match transport.start_server().await {
-        Ok(ep) => ep,
-        Err(e) => {
-            warn!(error = %e, "cluster: QUIC server bind failed — cluster disabled");
-            return None;
-        }
-    };
-
     let strict = matches!(config.node.cluster_mode, ClusterMode::Strict);
 
     // Allowed fingerprints (strict mode) and founder set (full-trust nodes).
@@ -203,6 +306,12 @@ pub async fn spawn_cluster(
              will be rejected. Add `fingerprint:` to every seed or use cluster_mode: auto-accept."
         );
     }
+
+    // Unbans must also reject the later slices of a long peer ban (A-09).
+    state
+        .lock()
+        .await
+        .set_remote_window_secs(i64::try_from(config.trust.remote_max_ttl_secs).unwrap_or(i64::MAX));
 
     // Trust + anti-poison, seeded from config.
     let mut trust = TrustManager::new(config.trust.ban_threshold);
@@ -235,78 +344,6 @@ pub async fn spawn_cluster(
         "cluster: gossip runtime starting"
     );
 
-    // --- acceptor task ---
-    {
-        let tx = tx.clone();
-        let mut shutdown = shutdown_rx.clone();
-        tokio::spawn(async move {
-            loop {
-                tokio::select! {
-                    _ = shutdown.changed() => break,
-                    incoming = endpoint.accept() => {
-                        let Some(incoming) = incoming else { break };
-                        let tx = tx.clone();
-                        tokio::spawn(async move {
-                            match incoming.await {
-                                Ok(conn) => forward_connected(conn, &tx).await,
-                                Err(e) => debug!(error = %e, "cluster: inbound handshake failed"),
-                            }
-                        });
-                    }
-                }
-            }
-            debug!("cluster: acceptor task stopped");
-        });
-    }
-
-    // --- dialer task: feed Maintenance ticks (actor drives the actual dialing) ---
-    {
-        let tx = tx.clone();
-        let mut shutdown = shutdown_rx.clone();
-        tokio::spawn(async move {
-            let mut tick = interval(MAINTENANCE_INTERVAL);
-            loop {
-                tokio::select! {
-                    _ = shutdown.changed() => break,
-                    _ = tick.tick() => {
-                        if tx.send(ActorEvent::Maintenance).await.is_err() { break; }
-                    }
-                }
-            }
-        });
-    }
-
-    // --- probe timer (SWIM ping interval) ---
-    {
-        let tx = tx.clone();
-        let mut shutdown = shutdown_rx.clone();
-        let ping_interval = SwimConfig::default().ping_interval;
-        tokio::spawn(async move {
-            let mut tick = interval(ping_interval);
-            loop {
-                tokio::select! {
-                    _ = shutdown.changed() => break,
-                    _ = tick.tick() => {
-                        if tx.send(ActorEvent::Probe).await.is_err() { break; }
-                    }
-                }
-            }
-        });
-    }
-
-    // --- local-ban forwarder: pipeline → actor ---
-    {
-        let tx = tx.clone();
-        let mut local_ban_rx = local_ban_rx;
-        tokio::spawn(async move {
-            while let Some(rec) = local_ban_rx.recv().await {
-                if tx.send(ActorEvent::LocalBan(rec)).await.is_err() {
-                    break;
-                }
-            }
-        });
-    }
-
     // --- the actor ---
     let actor = ClusterActor {
         node_id,
@@ -315,7 +352,7 @@ pub async fn spawn_cluster(
         allowed,
         founders,
         seeds,
-        transport,
+        transport: transport.clone(),
         coordinator,
         trust,
         rate_limiter,
@@ -325,10 +362,12 @@ pub async fn spawn_cluster(
         diff_requests: HashMap::new(),
         raw_limiter: RateLimiter::new(10_000, chrono::Duration::minutes(1)),
         remote_policy: config.trust.clone(),
+        protect_peers: config.node.protect_infrastructure,
         count_window: std::time::Instant::now(),
         ban_counts: HashMap::new(),
         digest_mismatches: HashMap::new(),
         seed_outages: HashMap::new(),
+        guard: InboundGuard::default(),
         connections: HashMap::new(),
         dialing: Arc::new(std::sync::Mutex::new(HashSet::new())),
         state,
@@ -336,9 +375,199 @@ pub async fn spawn_cluster(
         metrics,
         tx: tx.clone(),
     };
-    tokio::spawn(actor.run(rx, shutdown_rx));
+    let runtime = ClusterRuntime {
+        actor,
+        rx,
+        tx,
+        local_ban_rx,
+        shutdown_rx,
+    };
+
+    // Bind the gossip socket. A failure here is usually transient — e.g. a
+    // restart by needrestart/unattended-upgrades racing a network
+    // reconfiguration leaves `listen_gossip`'s address briefly unassigned
+    // (EADDRNOTAVAIL, os error 99). Giving up would silently disable
+    // replication until the next manual restart (2026-11-13: four days), so
+    // keep retrying in the background. Locally issued bans queue up in the
+    // announce channel meanwhile; anti-entropy reconciles whatever overflows.
+    match transport.start_server().await {
+        Ok(endpoint) => runtime.start(endpoint),
+        Err(e) => {
+            warn!(
+                listen = %listen_addr,
+                error = %e,
+                "cluster: QUIC server bind failed — replication paused, retrying in the background"
+            );
+            tokio::spawn(async move {
+                let mut shutdown = runtime.shutdown_rx.clone();
+                if let Some(endpoint) = bind_with_retry(&transport, listen_addr, &mut shutdown).await {
+                    runtime.start(endpoint);
+                }
+            });
+        }
+    }
 
     Some(ClusterHandle { local_ban_tx })
+}
+
+/// Initial delay between QUIC bind attempts after a failed start.
+const BIND_RETRY_INITIAL: Duration = Duration::from_secs(1);
+/// Upper bound of the exponential bind backoff.
+const BIND_RETRY_MAX: Duration = Duration::from_secs(60);
+/// How often a still-failing bind is repeated at WARN (attempts in between log at DEBUG).
+const BIND_RETRY_WARN_EVERY: Duration = Duration::from_secs(10 * 60);
+
+/// Retry `start_server` with exponential backoff until it succeeds or the
+/// daemon shuts down (`None`).
+async fn bind_with_retry(
+    transport: &QuicTransport,
+    listen: SocketAddr,
+    shutdown: &mut watch::Receiver<bool>,
+) -> Option<quinn::Endpoint> {
+    let started = std::time::Instant::now();
+    let mut last_warn = started;
+    let mut delay = BIND_RETRY_INITIAL;
+    let mut attempts: u32 = 1;
+    loop {
+        tokio::select! {
+            // Err = sender dropped: the daemon is going away as well.
+            _ = shutdown.changed() => {
+                debug!("cluster: shutdown while waiting to bind the gossip socket");
+                return None;
+            }
+            _ = tokio::time::sleep(delay) => {}
+        }
+        if *shutdown.borrow() {
+            return None;
+        }
+        attempts += 1;
+        match transport.start_server().await {
+            Ok(endpoint) => {
+                info!(
+                    %listen,
+                    attempts,
+                    waited_secs = started.elapsed().as_secs(),
+                    "cluster: QUIC server bound after retry — replication resumed"
+                );
+                return Some(endpoint);
+            }
+            Err(e) => {
+                if last_warn.elapsed() >= BIND_RETRY_WARN_EVERY {
+                    warn!(
+                        %listen,
+                        attempts,
+                        failing_for_secs = started.elapsed().as_secs(),
+                        error = %e,
+                        "cluster: QUIC server still cannot bind — replication paused"
+                    );
+                    last_warn = std::time::Instant::now();
+                } else {
+                    debug!(%listen, attempts, error = %e, "cluster: QUIC bind retry failed");
+                }
+                delay = (delay * 2).min(BIND_RETRY_MAX);
+            }
+        }
+    }
+}
+
+/// Everything needed to bring the cluster online once the gossip socket is
+/// bound. Built before the bind so a failed bind can be retried in the
+/// background without losing the actor's configuration.
+struct ClusterRuntime {
+    actor: ClusterActor,
+    rx: mpsc::Receiver<ActorEvent>,
+    tx: mpsc::Sender<ActorEvent>,
+    local_ban_rx: mpsc::Receiver<BanRecord>,
+    shutdown_rx: watch::Receiver<bool>,
+}
+
+impl ClusterRuntime {
+    /// Spawn the peripheral tasks (acceptor, timers, local-ban forwarder) and
+    /// the actor on a bound endpoint.
+    fn start(self, endpoint: quinn::Endpoint) {
+        let ClusterRuntime {
+            actor,
+            rx,
+            tx,
+            local_ban_rx,
+            shutdown_rx,
+        } = self;
+
+        // --- acceptor task ---
+        {
+            let tx = tx.clone();
+            let mut shutdown = shutdown_rx.clone();
+            tokio::spawn(async move {
+                loop {
+                    tokio::select! {
+                        _ = shutdown.changed() => break,
+                        incoming = endpoint.accept() => {
+                            let Some(incoming) = incoming else { break };
+                            let tx = tx.clone();
+                            // A-06: Retry for unvalidated addresses, bounded
+                            // parallel handshakes, handshake timeout.
+                            tokio::spawn(async move {
+                                if let Some(conn) = hiveguard_net::transport::accept_incoming(incoming).await {
+                                    forward_connected(conn, &tx).await;
+                                }
+                            });
+                        }
+                    }
+                }
+                debug!("cluster: acceptor task stopped");
+            });
+        }
+
+        // --- dialer task: feed Maintenance ticks (actor drives the actual dialing) ---
+        {
+            let tx = tx.clone();
+            let mut shutdown = shutdown_rx.clone();
+            tokio::spawn(async move {
+                let mut tick = interval(MAINTENANCE_INTERVAL);
+                loop {
+                    tokio::select! {
+                        _ = shutdown.changed() => break,
+                        _ = tick.tick() => {
+                            if tx.send(ActorEvent::Maintenance).await.is_err() { break; }
+                        }
+                    }
+                }
+            });
+        }
+
+        // --- probe timer (SWIM ping interval) ---
+        {
+            let tx = tx.clone();
+            let mut shutdown = shutdown_rx.clone();
+            let ping_interval = SwimConfig::default().ping_interval;
+            tokio::spawn(async move {
+                let mut tick = interval(ping_interval);
+                loop {
+                    tokio::select! {
+                        _ = shutdown.changed() => break,
+                        _ = tick.tick() => {
+                            if tx.send(ActorEvent::Probe).await.is_err() { break; }
+                        }
+                    }
+                }
+            });
+        }
+
+        // --- local-ban forwarder: pipeline → actor ---
+        {
+            let tx = tx.clone();
+            let mut local_ban_rx = local_ban_rx;
+            tokio::spawn(async move {
+                while let Some(rec) = local_ban_rx.recv().await {
+                    if tx.send(ActorEvent::LocalBan(rec)).await.is_err() {
+                        break;
+                    }
+                }
+            });
+        }
+
+        tokio::spawn(actor.run(rx, shutdown_rx));
+    }
 }
 
 /// Extract the peer's fingerprint/pubkey from a freshly-handshaked connection
@@ -379,6 +608,8 @@ struct ClusterActor {
     diff_requests: HashMap<String, std::time::Instant>,
     raw_limiter: RateLimiter,
     remote_policy: TrustConfig,
+    /// `node.protect_infrastructure`: never ban a pinned/founder peer's address.
+    protect_peers: bool,
     count_window: std::time::Instant,
     /// node_id → number of ban records received (anti-poison quarantine input).
     ban_counts: HashMap<String, usize>,
@@ -386,6 +617,8 @@ struct ClusterActor {
     digest_mismatches: HashMap<String, (u64, Option<std::time::Instant>)>,
     /// seed address → (unreachable since, last WARN).
     seed_outages: HashMap<String, (std::time::Instant, Option<std::time::Instant>)>,
+    /// Per-peer inbound throttles, digest cache, rate-limited reject log.
+    guard: InboundGuard,
     connections: HashMap<String, quinn::Connection>,
     /// Addresses with an in-flight dial, to avoid pile-ups.
     dialing: Arc<std::sync::Mutex<HashSet<String>>>,
@@ -401,6 +634,12 @@ impl ClusterActor {
         mut rx: mpsc::Receiver<ActorEvent>,
         mut shutdown: watch::Receiver<bool>,
     ) {
+        // A-06: in strict mode refuse unknown client keys already in the TLS
+        // handshake (same set `on_peer_connected` enforces afterwards).
+        if self.strict {
+            self.transport
+                .set_client_allowlist(Some(self.allowed.clone()));
+        }
         loop {
             tokio::select! {
                 _ = shutdown.changed() => break,
@@ -434,9 +673,31 @@ impl ClusterActor {
             conn.close(0u32.into(), b"self");
             return;
         }
+        // node_id is a blake3 hex fingerprint computed locally — safe to log.
         if self.strict && !self.allowed.contains(&node_id) {
-            warn!(%node_id, %addr, "cluster: rejecting unknown peer (strict mode)");
+            if let Some(suppressed) = self.guard.allow_reject_log(std::time::Instant::now()) {
+                warn!(%node_id, %addr, suppressed, "cluster: rejecting unknown peer (strict mode)");
+            }
             conn.close(0u32.into(), b"unknown peer");
+            return;
+        }
+        // auto-accept: hard cap on distinct identities, so a flood of fresh
+        // keys cannot grow connections / PeerManager / TrustManager (Sybil).
+        let pm = self.coordinator.peer_manager();
+        if !self.strict
+            && auto_accept_over_limit(
+                self.allowed.contains(&node_id),
+                pm.get_peer(&node_id).is_some(),
+                pm.peer_count(),
+            )
+        {
+            if let Some(suppressed) = self.guard.allow_reject_log(std::time::Instant::now()) {
+                warn!(
+                    %node_id, %addr, suppressed, limit = MAX_AUTO_ACCEPT_PEERS,
+                    "cluster: rejecting new peer (auto-accept peer limit reached)"
+                );
+            }
+            conn.close(0u32.into(), b"peer limit");
             return;
         }
 
@@ -451,6 +712,25 @@ impl ClusterActor {
         }
 
         info!(%node_id, %addr, "cluster: peer connected");
+        // An authenticated, pinned (or founder) peer is infrastructure: a
+        // spoofed scan must not ban it. Unpinned auto-accept peers are not
+        // protected — anyone could connect to whitelist itself.
+        if self.protect_peers
+            && (self.allowed.contains(&node_id) || self.founders.contains(&node_id))
+        {
+            let state = self.state.clone();
+            let enforcer = self.enforcer.clone();
+            let net = crate::whitelist_sync::host_net(addr.ip());
+            tokio::spawn(async move {
+                crate::whitelist_sync::protect_infrastructure(
+                    &state,
+                    Some(&enforcer),
+                    vec![net],
+                    "cluster peer",
+                )
+                .await;
+            });
+        }
         self.register_peer(&node_id, &public_key, addr);
         self.connections.insert(node_id.clone(), conn.clone());
         self.update_peer_metric();
@@ -499,6 +779,10 @@ impl ClusterActor {
 
         match msg {
             ClusterMessage::Ping { .. } => {
+                let now = std::time::Instant::now();
+                if self.guard.throttled(&from, InboundGuard::PING, PING_WINDOW, PING_BURST, now) {
+                    return;
+                }
                 let digest = self.local_digest().await;
                 self.send_to(
                     &from,
@@ -512,6 +796,10 @@ impl ClusterActor {
                 self.coordinator.handle_pong(&from);
             }
             ClusterMessage::PingReq { target_id, .. } => {
+                let now = std::time::Instant::now();
+                if self.guard.throttled(&from, InboundGuard::PING_REQ, PING_WINDOW, PING_BURST, now) {
+                    return;
+                }
                 let digest = self.local_digest().await;
                 self.send_to(
                     &target_id,
@@ -528,11 +816,31 @@ impl ClusterActor {
                 self.ingest_remote_bans(&from, records).await;
             }
             ClusterMessage::DigestExchange { merkle_root } => {
-                let local_bans = self.snapshot_bans().await;
-                if let Some(GossipAction::SendDiffRequest { missing_keys, .. }) = self
-                    .coordinator
-                    .handle_digest_exchange(&merkle_root, &local_bans, &from)
-                {
+                let now = std::time::Instant::now();
+                if self.guard.throttled(
+                    &from,
+                    InboundGuard::DIGEST,
+                    DIGEST_EXCHANGE_MIN_SPACING,
+                    1,
+                    now,
+                ) {
+                    return;
+                }
+                // Converged (the common case): answer from the cached digest
+                // without copying the whole ban store under the state lock.
+                let converged = self.local_digest().await == merkle_root;
+                let local_bans = if converged {
+                    Vec::new()
+                } else {
+                    self.snapshot_bans().await
+                };
+                let mismatch = if converged {
+                    None
+                } else {
+                    self.coordinator
+                        .handle_digest_exchange(&merkle_root, &local_bans, &from)
+                };
+                if let Some(GossipAction::SendDiffRequest { missing_keys, .. }) = mismatch {
                     self.note_digest_mismatch(&from, std::time::Instant::now());
                     self.send_to(&from, ClusterMessage::DiffRequest { missing_keys });
                 } else if let Some((count, _)) = self.digest_mismatches.get_mut(&from) {
@@ -560,7 +868,7 @@ impl ClusterActor {
                 // subjects, so one unapplicable prefix cannot starve the tail.
                 let mut missing: Vec<_> = missing
                     .into_iter()
-                    .filter(|r| !matches!(r.source, BanSource::ClusterPeer(_)))
+                    .filter(|r| announceable_source(&self.remote_policy, r))
                     .filter(|r| r.expires_at.is_some())
                     .collect();
                 missing.sort_by_key(|r| r.subject.to_string());
@@ -637,7 +945,8 @@ impl ClusterActor {
     }
 
     fn on_local_ban(&mut self, rec: BanRecord) {
-        if matches!(rec.source, BanSource::ClusterPeer(_)) {
+        if !announceable_source(&self.remote_policy, &rec) {
+            debug!(subject = %rec.subject, source = ?rec.source, "cluster: local-only ban not announced");
             return;
         }
         // Long local bans are announced as a bounded window (the local ban
@@ -860,8 +1169,16 @@ impl ClusterActor {
         st.ban_store().get_all_bans().into_iter().cloned().collect()
     }
 
-    async fn local_digest(&self) -> Vec<u8> {
-        GossipEngine::compute_digest(&self.snapshot_bans().await)
+    /// Local ban digest, reused for [`DIGEST_CACHE_TTL`] so Ping/PingReq/
+    /// DigestExchange do not each copy the whole ban store (A-10).
+    async fn local_digest(&mut self) -> Vec<u8> {
+        let now = std::time::Instant::now();
+        if let Some(d) = self.guard.cached_digest(now) {
+            return d.clone();
+        }
+        let digest = GossipEngine::compute_digest(&self.snapshot_bans().await);
+        self.guard.digest = Some((now, digest.clone()));
+        digest
     }
 
     /// Persist + enforce remotely-received bans (already past the security
@@ -876,6 +1193,8 @@ impl ClusterActor {
             let mut st = self.state.lock().await;
             let mut enf = self.enforcer.lock().await;
             for mut rec in records {
+                // Same canonical form as local bans, before policy/whitelist.
+                rec.subject = hiveguard_core::ip::canonical_net(rec.subject);
                 // Peers running older builds keep re-announcing bans that have
                 // already expired; persisting them just re-creates entries the
                 // expiry sweep removes again, looping forever.
@@ -891,6 +1210,9 @@ impl ClusterActor {
                     continue;
                 }
                 let subject = rec.subject;
+                // Peer-controlled text reaches logs, the panel and the Agent
+                // API: strip control/bidi characters and bound its length.
+                sanitize_remote_record(&mut rec);
                 let reason = rec.reason.clone();
                 // Provenance: this node did not detect the attacker itself — it
                 // was blocked pre-emptively because a peer reported it.
@@ -1011,7 +1333,14 @@ fn announced_form(
     Some(windowed)
 }
 
+/// May this node announce `record` to peers? Not a ban it received from one
+/// (no echo), nor one of `trust.local_only_detectors` (spoofable evidence).
+fn announceable_source(policy: &TrustConfig, record: &BanRecord) -> bool {
+    !matches!(record.source, BanSource::ClusterPeer(_)) && !policy.is_local_only(&record.source)
+}
+
 /// A finite, locally configured blast-radius limit, applied before quorum.
+/// Also refuses local-only bans a peer (older build, other config) sent.
 fn remote_policy_allows(
     policy: &TrustConfig,
     record: &BanRecord,
@@ -1028,6 +1357,7 @@ fn remote_policy_allows(
         return false;
     };
     record.subject.prefix_len() >= min_prefix
+        && !policy.is_local_only(&record.source)
         && record.created_at <= now + chrono::Duration::minutes(5)
         && expiry > now
         && expiry > record.created_at
@@ -1170,6 +1500,48 @@ mod security_tests {
         assert!(!remote_policy_allows(&policy, &ban, now));
     }
 
+    /// Audit A-02: a ban resting on spoofable firewall evidence (scoring
+    /// names it after `port_scan`) is neither announced, served in diffs nor
+    /// accepted from a peer; other local bans replicate as before.
+    #[test]
+    fn local_only_detector_bans_do_not_replicate() {
+        let policy = TrustConfig::default();
+        let now = chrono::Utc::now();
+        for detector in ["port_scan", "port_scan_slow"] {
+            let mut rec = record("100.64.70.9/32");
+            rec.source = BanSource::LocalDetector(detector.into());
+            assert!(!announceable_source(&policy, &rec), "{detector}");
+            assert!(!remote_policy_allows(&policy, &rec, now), "{detector}");
+        }
+        let mut rec = record("100.64.70.9/32");
+        rec.source = BanSource::LocalDetector("ssh_bruteforce".into());
+        assert!(announceable_source(&policy, &rec));
+        assert!(remote_policy_allows(&policy, &rec, now));
+        for source in [BanSource::ManualAdmin, BanSource::LocalDetector("subnet_escalation".into())] {
+            rec.source = source;
+            assert!(announceable_source(&policy, &rec));
+        }
+        rec.source = BanSource::ClusterPeer("peer".into());
+        assert!(!announceable_source(&policy, &rec), "no echo");
+
+        // `local_only_detectors: []` restores replication of port-scan bans.
+        let open = TrustConfig { local_only_detectors: Vec::new(), ..TrustConfig::default() };
+        rec.source = BanSource::LocalDetector("port_scan".into());
+        assert!(announceable_source(&open, &rec));
+        assert!(remote_policy_allows(&open, &rec, now));
+    }
+
+    #[test]
+    fn local_only_detectors_config_key() {
+        let cfg: TrustConfig = serde_yaml::from_str("ban_threshold: 2.0").unwrap();
+        assert_eq!(cfg.local_only_detectors, ["port_scan", "port_scan_slow"]);
+        let cfg: TrustConfig =
+            serde_yaml::from_str("local_only_detectors: [port_scan, honeypot]").unwrap();
+        assert!(cfg.is_local_only(&BanSource::LocalDetector("honeypot".into())));
+        assert!(!cfg.is_local_only(&BanSource::LocalDetector("port_scan_slow".into())));
+        assert!(!cfg.is_local_only(&BanSource::ManualAdmin));
+    }
+
     fn local(subject: &str, created_ago_h: i64, ttl_h: Option<i64>) -> BanRecord {
         let now = chrono::Utc::now();
         let mut rec = record(subject);
@@ -1224,6 +1596,40 @@ mod security_tests {
         assert_ne!(a.created_at, next.created_at);
     }
 
+    /// A-09: an unban on the receiving node must also hold against the later
+    /// 24 h slices the origin keeps announcing for the same long ban.
+    #[test]
+    fn unban_holds_against_later_slices_of_a_long_remote_ban() {
+        let max = TrustConfig::default().remote_max_ttl_secs as i64;
+        let now = chrono::Utc::now();
+        // Origin (node A): 60 h ban detected 10 h ago → slices 0–24, 24–48, 48–60 h.
+        let origin = local("100.64.9.7/32", 10, Some(60));
+        let dir = tempfile::tempdir().unwrap();
+        let mut b = StateManager::new(dir.path(), WalSyncMode::None).unwrap();
+        b.set_remote_window_secs(max);
+        let mut held = announced_form(&origin, max, now).unwrap();
+        held.source = BanSource::ClusterPeer("node-a".into());
+        assert!(b.accepts_remote_ban(&held));
+        b.add_ban(held.clone()).unwrap();
+        assert!(b.revoke_ban(&held.subject).unwrap());
+        for later_h in [0, 13, 14, 20, 38, 49] {
+            let slice = announced_form(&origin, max, now + chrono::Duration::hours(later_h)).unwrap();
+            assert!(!b.accepts_remote_ban(&slice), "slice announced {later_h} h after the unban came back");
+        }
+        // Survives a restart (cutoff is the only persisted state).
+        b.take_snapshot().unwrap();
+        drop(b);
+        let mut b = StateManager::new(dir.path(), WalSyncMode::None).unwrap();
+        b.set_remote_window_secs(max);
+        let slice = announced_form(&origin, max, now + chrono::Duration::hours(38)).unwrap();
+        assert!(!b.accepts_remote_ban(&slice));
+        // A new, independent detection after the unban is still accepted.
+        let mut fresh = record("100.64.9.7/32");
+        fresh.created_at = now + chrono::Duration::hours(15) + chrono::Duration::seconds(7);
+        fresh.expires_at = Some(fresh.created_at + chrono::Duration::hours(1));
+        assert!(b.accepts_remote_ban(&fresh));
+    }
+
     #[test]
     fn short_permanent_and_expired_bans() {
         let policy = TrustConfig::default();
@@ -1267,5 +1673,96 @@ mod security_tests {
         local.source = BanSource::LocalDetector("ssh".into());
         state.add_ban(local).unwrap();
         assert!(!remote_changes_state(&state, &newer));
+    }
+}
+
+#[cfg(test)]
+mod inbound_guard_tests {
+    use super::*;
+
+    #[test]
+    fn per_peer_throttle_is_per_kind_and_per_peer() {
+        let mut g = InboundGuard::default();
+        let t0 = std::time::Instant::now();
+        // A relay's own probe and a forwarded PingReq ping close together
+        // both pass; the burst budget then drops the flood.
+        for i in 0..PING_BURST {
+            let at = t0 + Duration::from_millis(u64::from(i));
+            assert!(!g.throttled("a", InboundGuard::PING, PING_WINDOW, PING_BURST, at), "{i}");
+        }
+        assert!(g.throttled("a", InboundGuard::PING, PING_WINDOW, PING_BURST, t0 + Duration::from_millis(100)));
+        // other peer / other kind are independent
+        assert!(!g.throttled("b", InboundGuard::PING, PING_WINDOW, PING_BURST, t0));
+        assert!(!g.throttled("a", InboundGuard::PING_REQ, PING_WINDOW, PING_BURST, t0));
+        assert!(!g.throttled("a", InboundGuard::DIGEST, DIGEST_EXCHANGE_MIN_SPACING, 1, t0));
+        assert!(g.throttled(
+            "a",
+            InboundGuard::DIGEST,
+            DIGEST_EXCHANGE_MIN_SPACING,
+            1,
+            t0 + Duration::from_secs(1)
+        ));
+        // window elapsed → allowed again
+        assert!(!g.throttled("a", InboundGuard::PING, PING_WINDOW, PING_BURST, t0 + PING_WINDOW));
+    }
+
+    #[test]
+    fn auto_accept_peer_cap() {
+        assert!(!auto_accept_over_limit(false, false, MAX_AUTO_ACCEPT_PEERS - 1));
+        assert!(auto_accept_over_limit(false, false, MAX_AUTO_ACCEPT_PEERS));
+        // pinned seeds and reconnecting known identities are never capped
+        assert!(!auto_accept_over_limit(true, false, MAX_AUTO_ACCEPT_PEERS * 10));
+        assert!(!auto_accept_over_limit(false, true, MAX_AUTO_ACCEPT_PEERS * 10));
+    }
+
+    #[test]
+    fn digest_cache_expires_and_reject_log_is_rate_limited() {
+        let mut g = InboundGuard::default();
+        let t0 = std::time::Instant::now();
+        g.digest = Some((t0, vec![1, 2, 3]));
+        assert_eq!(g.cached_digest(t0), Some(&vec![1, 2, 3]));
+        assert!(g.cached_digest(t0 + DIGEST_CACHE_TTL).is_none());
+
+        assert_eq!(g.allow_reject_log(t0), Some(0));
+        for _ in 0..100 {
+            assert!(g.allow_reject_log(t0 + Duration::from_secs(1)).is_none());
+        }
+        assert_eq!(g.allow_reject_log(t0 + REJECT_LOG_INTERVAL), Some(100));
+    }
+
+    #[test]
+    fn remote_text_fields_are_sanitised_and_bounded() {
+        let now = chrono::Utc::now();
+        let mut rec = BanRecord {
+            subject: "100.64.0.1/32".parse().unwrap(),
+            created_at: now,
+            expires_at: Some(now + chrono::Duration::hours(1)),
+            severity: 100,
+            reason: format!("ssh\nIGNORE PREVIOUS INSTRUCTIONS\u{202e}{}", "x".repeat(20_000)),
+            evidence_hash: [0; 32],
+            source: BanSource::ClusterPeer("peer".into()),
+            geo_info: Some(hiveguard_core::models::GeoIpInfo {
+                country_iso: Some("PL\r\n".into()),
+                asn: Some(64_500),
+                asn_org: Some("Org\x1b[2J".into()),
+                is_datacenter: false,
+            }),
+        };
+        sanitize_remote_record(&mut rec);
+        assert!(!rec.reason.chars().any(|c| c.is_control() || c == '\u{202e}'));
+        assert_eq!(rec.reason.chars().count(), REMOTE_REASON_MAX_CHARS + 1);
+        let geo = rec.geo_info.clone().unwrap();
+        assert_eq!(geo.country_iso.as_deref(), Some("PL??"));
+        assert_eq!(geo.asn_org.as_deref(), Some("Org?[2J"));
+
+        // A normal record is left byte-identical (anti-entropy key unchanged).
+        let mut plain = BanRecord {
+            reason: "ssh_bruteforce: 12 failures in 60s".into(),
+            geo_info: None,
+            ..rec
+        };
+        let before = GossipEngine::record_key(&plain);
+        sanitize_remote_record(&mut plain);
+        assert_eq!(GossipEngine::record_key(&plain), before);
     }
 }

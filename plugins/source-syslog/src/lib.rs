@@ -10,7 +10,7 @@ use std::sync::Arc;
 use serde::Deserialize;
 
 use hiveguard_core::config::{
-    SyslogRouteConfig, SyslogTcpConfig, SyslogTlsConfig, SyslogUdpConfig,
+    SyslogRouteConfig, SyslogRouteParser, SyslogTcpConfig, SyslogTlsConfig, SyslogUdpConfig,
 };
 use hiveguard_plugin_api::prelude::*;
 
@@ -92,6 +92,42 @@ impl SenderPolicy {
     }
 }
 
+/// What the routes do with messages whose app-name is `sshd`.
+#[derive(Debug, PartialEq, Eq)]
+enum SshdRoute {
+    /// No explicit route: the built-in default parses them as SSH.
+    Default,
+    /// An explicit route decides (`parser: ssh` accepts, `drop` ignores, ...).
+    Explicit(SyslogRouteParser),
+}
+
+fn sshd_route(routes: &[SyslogRouteConfig]) -> SshdRoute {
+    routes
+        .iter()
+        .find(|r| {
+            r.r#match.app_name.as_deref().is_some_and(|a| a.eq_ignore_ascii_case("sshd"))
+                && r.r#match.hostname_pattern.is_none()
+                && r.r#match.facility.is_none()
+        })
+        .map_or(SshdRoute::Default, |r| SshdRoute::Explicit(r.parser.clone()))
+}
+
+/// The syslog app-name is chosen by the sender: any process allowed to reach
+/// the listener (by default every local process, via loopback or the local
+/// rsyslog that forwards `logger -t sshd ...`) can claim to be sshd and get an
+/// arbitrary address banned. Warn unless a route makes the choice explicit.
+fn log_sshd_tag_trust(plugin_id: &str, routes: &[SyslogRouteConfig]) {
+    if sshd_route(routes) == SshdRoute::Default {
+        tracing::warn!(
+            plugin = plugin_id,
+            "messages with app-name sshd are parsed as SSH events, but the app-name is set by \
+             the sender and any local process can forge it; prefer source.journald for SSH \
+             (verifies _COMM and _UID=0). Add a route {{match: {{app_name: sshd}}, parser: drop}} \
+             to ignore them, or parser: ssh to keep them and silence this warning"
+        );
+    }
+}
+
 struct State {
     mode: Mode,
     senders: Arc<SenderPolicy>,
@@ -166,6 +202,7 @@ impl SyslogSourcePlugin {
             UDP_PLUGIN_ID => {
                 let cfg: UdpPluginConfig = serde_json::from_value(cfg)
                     .map_err(|e| PluginError::ConfigValidation(e.to_string()))?;
+                log_sshd_tag_trust(plugin_id, &cfg.routes);
                 Ok(State {
                     senders: Arc::new(SenderPolicy::new(cfg.trusted_senders, false)),
                     mode: Mode::Udp(cfg.transport),
@@ -175,6 +212,7 @@ impl SyslogSourcePlugin {
             TCP_PLUGIN_ID => {
                 let cfg: TcpPluginConfig = serde_json::from_value(cfg)
                     .map_err(|e| PluginError::ConfigValidation(e.to_string()))?;
+                log_sshd_tag_trust(plugin_id, &cfg.routes);
                 Ok(State {
                     senders: Arc::new(SenderPolicy::new(cfg.trusted_senders, false)),
                     mode: Mode::Tcp(cfg.transport),
@@ -184,6 +222,7 @@ impl SyslogSourcePlugin {
             TLS_PLUGIN_ID => {
                 let cfg: TlsPluginConfig = serde_json::from_value(cfg)
                     .map_err(|e| PluginError::ConfigValidation(e.to_string()))?;
+                log_sshd_tag_trust(plugin_id, &cfg.routes);
                 Ok(State {
                     senders: Arc::new(SenderPolicy::new(
                         cfg.trusted_senders,
@@ -334,6 +373,45 @@ mod tests {
         .await
         .unwrap();
         assert_eq!(plugin.manifest().id, UDP_PLUGIN_ID);
+    }
+
+    #[test]
+    fn sshd_route_detects_explicit_operator_choice() {
+        let routes = |v: serde_json::Value| -> Vec<SyslogRouteConfig> { serde_json::from_value(v).unwrap() };
+        assert_eq!(sshd_route(&[]), SshdRoute::Default);
+        assert_eq!(
+            sshd_route(&routes(serde_json::json!([{ "match": { "app_name": "kernel" }, "parser": "iptables" }]))),
+            SshdRoute::Default
+        );
+        // A route limited to one host does not decide for every sender.
+        assert_eq!(
+            sshd_route(&routes(serde_json::json!([{ "match": { "app_name": "sshd", "hostname_pattern": "web-*" }, "parser": "drop" }]))),
+            SshdRoute::Default
+        );
+        assert_eq!(
+            sshd_route(&routes(serde_json::json!([{ "match": { "app_name": "SSHD" }, "parser": "drop" }]))),
+            SshdRoute::Explicit(SyslogRouteParser::Drop)
+        );
+        assert_eq!(
+            sshd_route(&routes(serde_json::json!([{ "match": { "app_name": "sshd" }, "parser": "ssh" }]))),
+            SshdRoute::Explicit(SyslogRouteParser::Ssh)
+        );
+    }
+
+    /// What a local `logger -t sshd` relayed by rsyslog looks like: parsed as
+    /// SSH by default, ignored once the recommended drop route is configured.
+    #[test]
+    fn sshd_drop_route_ignores_forged_sshd_messages() {
+        let forged = "<38>Apr  8 14:30:22 host sshd[123]: Failed password for root from 100.64.31.1 port 22 ssh2";
+        let route = |routes: Vec<SyslogRouteConfig>| {
+            let msg = crate::syslog_parser::parse_syslog(forged).unwrap();
+            SyslogRouter::from_config(&routes).unwrap().route(msg, UDP_PLUGIN_ID, None)
+        };
+        let ev = route(vec![]).expect("built-in default parses app-name sshd");
+        assert_eq!(ev.source_ip, "100.64.31.1".parse::<std::net::IpAddr>().unwrap());
+        let drop: Vec<SyslogRouteConfig> =
+            serde_json::from_value(serde_json::json!([{ "match": { "app_name": "sshd" }, "parser": "drop" }])).unwrap();
+        assert!(route(drop).is_none());
     }
 
     #[test]

@@ -70,6 +70,34 @@ pub fn validate_v4_subnet_prefix(key: &str, prefix: u8) -> Result<(), String> {
     }
 }
 
+/// Rate limit for the "map is full, sweep before refusing a new source"
+/// path of bounded per-source maps: at most one such sweep per second of
+/// wall-clock time. Without it a map full of live sources would be scanned
+/// (O(n)) for every new source of a rotating flood.
+#[derive(Default)]
+pub struct FullSweepGate {
+    /// Milliseconds since process start of the last sweep + 1 (0 = never).
+    last_ms: std::sync::atomic::AtomicU64,
+}
+
+impl FullSweepGate {
+    pub const INTERVAL_MS: u64 = 1_000;
+
+    /// `true` when a full-map sweep may run now (and records it).
+    pub fn ready(&self) -> bool {
+        use std::sync::atomic::Ordering;
+        static START: std::sync::OnceLock<std::time::Instant> = std::sync::OnceLock::new();
+        let now = START.get_or_init(std::time::Instant::now).elapsed().as_millis() as u64 + 1;
+        let last = self.last_ms.load(Ordering::Relaxed);
+        if last != 0 && now.saturating_sub(last) < Self::INTERVAL_MS {
+            return false;
+        }
+        self.last_ms
+            .compare_exchange(last, now, Ordering::Relaxed, Ordering::Relaxed)
+            .is_ok()
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -106,5 +134,12 @@ mod tests {
         assert!(validate_v4_subnet_prefix("x", 0).is_ok());
         assert!(validate_v4_subnet_prefix("x", 24).is_ok());
         assert!(validate_v4_subnet_prefix("x", 8).is_err());
+    }
+
+    #[test]
+    fn full_sweep_gate_allows_one_sweep_per_interval() {
+        let g = FullSweepGate::default();
+        assert!(g.ready(), "first sweep always allowed");
+        assert!(!g.ready(), "second within the interval refused");
     }
 }

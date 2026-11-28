@@ -1,4 +1,3 @@
-use std::collections::HashMap;
 #[cfg(test)]
 use std::net::IpAddr;
 use std::path::{Path, PathBuf};
@@ -32,11 +31,7 @@ pub fn ssh_event_to_normalized(event: SshEvent) -> NormalizedEvent {
     let timestamp = parse_syslog_timestamp(&event.timestamp_str)
         .unwrap_or_else(Utc::now);
 
-    let mut metadata = HashMap::new();
-    metadata.insert("user".to_string(), event.user);
-    if event.invalid_user {
-        metadata.insert("invalid_user".to_string(), "true".to_string());
-    }
+    let metadata = event.metadata();
 
     NormalizedEvent {
         timestamp,
@@ -300,6 +295,9 @@ mod tests {
             source_ip: "192.168.1.100".parse().unwrap(),
             user: "admin".to_string(),
             invalid_user: true,
+            preauth_close: false,
+            port: None,
+            pid: None,
             raw_line: "test line".to_string(),
         };
         let normalized = ssh_event_to_normalized(event);
@@ -318,6 +316,9 @@ mod tests {
             source_ip: "10.0.0.1".parse().unwrap(),
             user: "root".to_string(),
             invalid_user: false,
+            preauth_close: false,
+            port: None,
+            pid: None,
             raw_line: "test line".to_string(),
         };
         let normalized = ssh_event_to_normalized(event);

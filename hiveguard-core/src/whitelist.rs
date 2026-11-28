@@ -41,10 +41,15 @@ const IMMUTABLE_PROTECTED: &[&str] = &[
 ///    from Self-DoS cluster attacks.
 /// 2. **Configured** — user/admin-defined entries loaded from YAML config or
 ///    added at runtime via the API.
+/// 3. **Protected** — this node's infrastructure (cluster peers, DNS
+///    resolvers), derived at runtime by the daemon. Consulted like configured
+///    entries but never persisted and not part of [`Self::entries`], so it
+///    disappears with the configuration that produced it.
 #[derive(Clone)]
 pub struct WhitelistManager {
     entries: HashSet<IpNet>,
     immutable: Vec<IpNet>,
+    protected: HashSet<IpNet>,
 }
 
 impl WhitelistManager {
@@ -56,15 +61,30 @@ impl WhitelistManager {
         Self {
             entries: HashSet::new(),
             immutable,
+            protected: HashSet::new(),
         }
     }
 
+    /// Add a runtime-only protected network (see the type docs). Returns
+    /// `false` if it was already present.
+    pub fn add_protected(&mut self, net: IpNet) -> bool {
+        self.protected.insert(crate::ip::canonical_net(net.trunc()))
+    }
+
+    /// Runtime-only protected networks (not persisted).
+    pub fn protected_entries(&self) -> &HashSet<IpNet> {
+        &self.protected
+    }
+
+    /// Entries are kept in canonical form: event sources are canonicalised
+    /// (`::ffff:a.b.c.d` → `a.b.c.d`, see [`crate::ip`]), so an IPv4-mapped
+    /// entry from the config, the WAL or the CLI must match the IPv4 address.
     pub fn add(&mut self, net: IpNet) {
-        self.entries.insert(net);
+        self.entries.insert(crate::ip::canonical_net(net));
     }
 
     pub fn remove(&mut self, net: &IpNet) -> bool {
-        self.entries.remove(net)
+        self.entries.remove(&crate::ip::canonical_net(*net))
     }
 
     /// Check if an IP is covered by any network in the immutable protected list.
@@ -83,6 +103,7 @@ impl WhitelistManager {
     pub fn is_whitelisted(&self, ip: &IpAddr) -> bool {
         self.is_immutably_protected(ip)
             || self.entries.iter().any(|net| net.contains(ip))
+            || self.protected.iter().any(|net| net.contains(ip))
     }
 
     /// True if `net` shares any address with a whitelisted (or immutable)
@@ -95,12 +116,14 @@ impl WhitelistManager {
         self.immutable
             .iter()
             .chain(self.entries.iter())
+            .chain(self.protected.iter())
             .any(|w| nets_overlap(w, net))
     }
 
     /// True if the whitelist covers **all** of `net` (a single entry contains
     /// it entirely). Used for de-duplicating config entries at startup, where
-    /// mere overlap must not suppress adding a wider entry.
+    /// mere overlap must not suppress adding a wider entry. Runtime-protected
+    /// networks are ignored here: they must not stop a persistent entry.
     pub fn covers(&self, net: &IpNet) -> bool {
         self.immutable
             .iter()
@@ -115,6 +138,56 @@ impl WhitelistManager {
     /// Immutable protected ranges (read-only).
     pub fn immutable_entries(&self) -> &[IpNet] {
         &self.immutable
+    }
+}
+
+/// Read-only, process-wide copy of the daemon's whitelist for code that has
+/// no access to the `StateManager` — detector plugins in particular.
+///
+/// Signals from whitelisted sources are dropped by the pipeline before
+/// scoring, but detectors with side effects of their own (e.g.
+/// `distributed_crawl`, which raises an "under attack" flag instead of
+/// signalling) must check the whitelist themselves. The `StateManager`
+/// publishes a fresh copy into [`SharedWhitelist::global`] whenever the
+/// whitelist changes (load, add, remove); readers take a cheap `Arc` clone.
+///
+/// Until something is published, nothing is whitelisted (`contains` returns
+/// `false`). Tests use their own handle ([`SharedWhitelist::new`]) so they do
+/// not race with other tests publishing to the global one.
+#[derive(Clone, Default)]
+pub struct SharedWhitelist {
+    inner: std::sync::Arc<std::sync::RwLock<Option<std::sync::Arc<WhitelistManager>>>>,
+}
+
+impl SharedWhitelist {
+    /// A new, empty handle (nothing published yet).
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    /// The handle the `StateManager` publishes into.
+    pub fn global() -> &'static SharedWhitelist {
+        static GLOBAL: std::sync::OnceLock<SharedWhitelist> = std::sync::OnceLock::new();
+        GLOBAL.get_or_init(SharedWhitelist::new)
+    }
+
+    /// Replace the published copy with `wl` (configured + immutable entries).
+    pub fn publish(&self, wl: &WhitelistManager) {
+        let snapshot = std::sync::Arc::new(wl.clone());
+        match self.inner.write() {
+            Ok(mut g) => *g = Some(snapshot),
+            Err(poisoned) => *poisoned.into_inner() = Some(snapshot),
+        }
+    }
+
+    /// Is `ip` covered by the published whitelist (configured or immutable
+    /// entries)? `false` while nothing has been published.
+    pub fn contains(&self, ip: &IpAddr) -> bool {
+        let snapshot = match self.inner.read() {
+            Ok(g) => g.clone(),
+            Err(poisoned) => poisoned.into_inner().clone(),
+        };
+        snapshot.is_some_and(|wl| wl.is_whitelisted(ip))
     }
 }
 
@@ -134,6 +207,30 @@ impl Default for WhitelistManager {
 mod tests {
     use super::*;
 
+    #[test]
+    fn shared_whitelist_reflects_published_copy() {
+        let shared = SharedWhitelist::new();
+        let ip: IpAddr = "100.64.3.4".parse().unwrap();
+        assert!(!shared.contains(&ip), "nothing published yet");
+        assert!(!shared.contains(&"127.0.0.1".parse().unwrap()));
+
+        let mut wl = WhitelistManager::new();
+        wl.add("100.64.3.0/24".parse().unwrap());
+        shared.publish(&wl);
+        assert!(shared.contains(&ip));
+        assert!(
+            shared.contains(&"127.0.0.1".parse().unwrap()),
+            "immutable ranges too"
+        );
+        assert!(!shared.contains(&"100.64.4.4".parse().unwrap()));
+
+        // Later changes are invisible until published again.
+        wl.remove(&"100.64.3.0/24".parse().unwrap());
+        assert!(shared.contains(&ip));
+        shared.publish(&wl);
+        assert!(!shared.contains(&ip));
+    }
+
     /// Defect B: a whitelist entry narrower than the ban subject.
     /// `is_whitelisted(ban.addr())` misses it — `overlaps` must not.
     #[test]
@@ -149,7 +246,7 @@ mod tests {
         assert!(wl.overlaps(&ban));
 
         // A neighbouring /24 with no protected address stays bannable.
-        let other: IpNet = "77.252.230.0/24".parse().unwrap();
+        let other: IpNet = "100.64.230.0/24".parse().unwrap();
         assert!(!wl.overlaps(&other));
     }
 
@@ -363,6 +460,17 @@ mod tests {
     // ----- Immutable protection tests -----
 
     #[test]
+    fn ipv4_mapped_entry_matches_the_canonical_ipv4_source() {
+        let mut wl = WhitelistManager::new();
+        wl.add("::ffff:100.64.1.2/128".parse().unwrap());
+        assert!(wl.is_whitelisted(&"100.64.1.2".parse().unwrap()));
+        assert!(wl.remove(&"::ffff:100.64.1.2/128".parse().unwrap()));
+        assert!(!wl.is_whitelisted(&"100.64.1.2".parse().unwrap()));
+        assert!(wl.add_protected("::ffff:100.64.9.0/120".parse().unwrap()));
+        assert!(wl.is_whitelisted(&"100.64.9.7".parse().unwrap()));
+    }
+
+    #[test]
     fn loopback_always_protected() {
         let wl = WhitelistManager::new();
         assert!(wl.is_immutably_protected(&"127.0.0.1".parse().unwrap()));
@@ -429,5 +537,17 @@ mod tests {
         let wl = WhitelistManager::new();
         assert!(wl.is_immutably_protected(&"169.254.1.1".parse().unwrap()));
     }
-}
 
+    #[test]
+    fn protected_layer_blocks_bans_but_is_not_an_entry() {
+        let mut wl = WhitelistManager::new();
+        assert!(wl.add_protected("100.64.90.5/32".parse().unwrap()));
+        assert!(!wl.add_protected("100.64.90.5/32".parse().unwrap()));
+        assert!(wl.is_whitelisted(&"100.64.90.5".parse().unwrap()));
+        assert!(wl.overlaps(&"100.64.90.0/24".parse().unwrap()));
+        assert!(!wl.overlaps(&"100.64.91.0/24".parse().unwrap()));
+        assert!(wl.entries().is_empty());
+        // A persistent entry for the same address must still be recorded.
+        assert!(!wl.covers(&"100.64.90.5/32".parse().unwrap()));
+    }
+}

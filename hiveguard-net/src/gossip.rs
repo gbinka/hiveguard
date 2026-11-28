@@ -287,6 +287,8 @@ impl GossipEngine {
         let mut seen = self.accepted.lock().unwrap_or_else(|e| e.into_inner());
         seen.retain(|_, expiry| *expiry > now);
         let mut batch_seen = HashSet::new();
+        let mut bad_signature = RejectSummary::default();
+        let mut unknown_signer = RejectSummary::default();
         for signed in records {
             // Never promote a re-signed remote observation into an independent
             // vote. Legacy daemons used to re-sign replicated records.
@@ -310,26 +312,18 @@ impl GossipEngine {
                 continue;
             }
 
-            // 3. Signature verification — use signer's public key if known
+            // 3. Signature verification — use signer's public key if known.
+            // `signer_id` is peer-controlled and unverified here: it is only
+            // logged sanitised, and rejections are summarised once per batch
+            // so a hostile peer cannot flood the journal (A-11).
             if let Some(pub_key) = peer_public_keys.get(&signed.signer_id) {
                 if let Err(e) = signed.verify(pub_key) {
-                    warn!(
-                        sender = sender_id,
-                        signer = %signed.signer_id,
-                        subject = %signed.record.subject,
-                        error = %e,
-                        "Signature verification failed — dropping ban record"
-                    );
+                    bad_signature.note(&signed.signer_id, &signed.record.subject, &e.to_string());
                     continue;
                 }
             } else {
                 // Unknown signer: no public key to verify against — drop record
-                warn!(
-                    sender = sender_id,
-                    signer = %signed.signer_id,
-                    subject = %signed.record.subject,
-                    "Unknown signer (no public key) — dropping ban record"
-                );
+                unknown_signer.note(&signed.signer_id, &signed.record.subject, "");
                 continue;
             }
 
@@ -392,6 +386,9 @@ impl GossipEngine {
             accepted.push(record);
         }
 
+        bad_signature.emit(sender_id, "Signature verification failed — dropping ban records");
+        unknown_signer.emit(sender_id, "Unknown signer (no public key) — dropping ban records");
+
         if accepted.is_empty() {
             info!(sender = sender_id, "All ban records filtered out");
             return None;
@@ -413,6 +410,66 @@ impl GossipEngine {
     /// Get the local node ID.
     pub fn local_node_id(&self) -> &str {
         &self.local_node_id
+    }
+}
+
+/// Maximum characters of a peer-supplied identifier kept in a log line.
+pub const LOG_ID_MAX_CHARS: usize = 80;
+
+/// Make a peer-controlled string safe for a single log field / UI cell:
+/// control characters, bidi overrides and other invisible format characters
+/// become `?`, and the result is cut to `max_chars` characters (plus `…`).
+pub fn log_safe(s: &str, max_chars: usize) -> String {
+    let mut out = String::with_capacity(s.len().min(max_chars.saturating_mul(4) + 4));
+    for (n, c) in s.chars().enumerate() {
+        if n >= max_chars {
+            out.push('…');
+            break;
+        }
+        let unsafe_char = c.is_control()
+            || matches!(
+                c,
+                '\u{200b}'..='\u{200f}'
+                    | '\u{2028}'..='\u{202e}'
+                    | '\u{2060}'..='\u{2069}'
+                    | '\u{feff}'
+            );
+        out.push(if unsafe_char { '?' } else { c });
+    }
+    out
+}
+
+/// Per-batch summary of rejected records: one log line instead of one per record.
+#[derive(Default)]
+struct RejectSummary {
+    count: usize,
+    example: Option<(String, String, String)>,
+}
+
+impl RejectSummary {
+    fn note(&mut self, signer: &str, subject: &impl std::fmt::Display, error: &str) {
+        self.count += 1;
+        if self.example.is_none() {
+            self.example = Some((
+                log_safe(signer, LOG_ID_MAX_CHARS),
+                subject.to_string(),
+                log_safe(error, 200),
+            ));
+        }
+    }
+
+    fn emit(&self, sender_id: &str, msg: &'static str) {
+        let Some((signer, subject, error)) = &self.example else {
+            return;
+        };
+        warn!(
+            sender = sender_id,
+            dropped = self.count,
+            example_signer = %signer,
+            example_subject = %subject,
+            example_error = %error,
+            "{msg}"
+        );
     }
 }
 
@@ -1223,5 +1280,43 @@ mod tests {
             )
             .is_none());
         assert!(rl.check_and_record("sender-1"));
+    }
+
+    #[test]
+    fn log_safe_strips_control_and_bidi_and_truncates() {
+        assert_eq!(log_safe("abc", 10), "abc");
+        assert_eq!(
+            log_safe("a\nINFO fake\r\x1b[31m\u{202e}x", 100),
+            "a?INFO fake??[31m?x"
+        );
+        let long = "z".repeat(500);
+        let cut = log_safe(&long, LOG_ID_MAX_CHARS);
+        assert_eq!(cut.chars().count(), LOG_ID_MAX_CHARS + 1);
+        assert!(cut.ends_with('…'));
+    }
+
+    #[test]
+    fn unknown_signer_rejections_are_summarised_and_dropped() {
+        let engine = GossipEngine::new("local".into(), GossipConfig::default());
+        let trust = make_trusted_manager_with_threshold(&["sender-1"], 0.1);
+        let mut rl = RateLimiter::new(100, chrono::Duration::minutes(1));
+        // Records with hostile, unknown signer ids: all dropped, no panic.
+        let records: Vec<SignedBanRecord> = (0..4u8)
+            .map(|i| {
+                let mut s = make_ban(&format!("100.64.0.{i}/32"));
+                s.signer_id = format!("evil\n{}", "y".repeat(10_000));
+                s
+            })
+            .collect();
+        let action = engine.handle_ban_sync_filtered_with_policy(
+            records,
+            "sender-1",
+            &trust,
+            &mut rl,
+            &HashMap::new(),
+            &HashMap::new(),
+            |_| true,
+        );
+        assert!(action.is_none());
     }
 }

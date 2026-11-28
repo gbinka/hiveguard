@@ -57,6 +57,17 @@ could mass-ban stale source IPs. With `true` the plugin follows only new lines.
 After the first run an offset is persisted under the plugin data dir, so
 restarts resume where they left off regardless of this flag.
 
+### Tailing and rotation
+
+The file is followed by inotify plus a 1 s poll. Rotation is detected by a
+changed i-node (`mv` + create, even if the new file is already longer than the
+old offset) or by truncation; the offset then restarts at 0. While the file is
+missing (the gap between `mv` and create) the source keeps running and retries;
+read errors are logged and retried instead of ending the task. Reads are capped
+at 8 MiB per chunk, and an incomplete last line is left for the next read. The
+offset is also checkpointed every 30 s. Lines still unread in the renamed old
+file at rotation time are not read.
+
 ## Parsed line format
 
 Standard UFW/iptables kernel log line:

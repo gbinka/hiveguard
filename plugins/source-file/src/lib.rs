@@ -33,6 +33,10 @@ struct FileConfig {
     max_chunk_bytes: u64,
     #[serde(default = "default_max_lag_bytes")]
     max_lag_bytes: u64,
+    /// `source.file.ssh` only (no other schema allows the key). See
+    /// [`ssh_tag_trust`].
+    #[serde(default)]
+    trust_sshd_tag: Option<bool>,
 }
 
 #[derive(Debug, Clone, Deserialize)]
@@ -76,6 +80,53 @@ fn source_key(kind: &str, path: &Path) -> String {
         .map(|c| if c.is_ascii_alphanumeric() { c.to_ascii_lowercase() } else { '_' })
         .collect();
     format!("{kind}_{sanitized}")
+}
+
+/// How far `source.file.ssh` trusts the `sshd[pid]:` program tag of a line.
+///
+/// In a plain-text log the tag is whatever the writer claimed: any local
+/// user can run `logger -p auth.info -t sshd "Failed password for root from
+/// <IP> port 22 ssh2"` and rsyslog stores it exactly like a line from the
+/// real sshd, so a compromised web application could get any address banned.
+/// `source.journald` checks the kernel-attested `_COMM` and `_UID` instead.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum SshTagTrust {
+    /// `trust_sshd_tag` not set: parse, warn at startup.
+    Unacknowledged,
+    /// `trust_sshd_tag: true`: parse, the operator accepted the risk.
+    Acknowledged,
+    /// `trust_sshd_tag: false`: do not read the file at all.
+    Refused,
+}
+
+fn ssh_tag_trust(cfg: &FileConfig) -> SshTagTrust {
+    match cfg.trust_sshd_tag {
+        None => SshTagTrust::Unacknowledged,
+        Some(true) => SshTagTrust::Acknowledged,
+        Some(false) => SshTagTrust::Refused,
+    }
+}
+
+fn log_ssh_tag_trust(cfg: &FileConfig) {
+    let path = cfg.path.display();
+    match ssh_tag_trust(cfg) {
+        SshTagTrust::Unacknowledged => warn!(
+            plugin = SSH_PLUGIN_ID, path = %path,
+            "sshd lines in a log file are trusted by their program tag alone: any local user \
+             can forge them with logger(1) and get an arbitrary address banned. Prefer \
+             source.journald (verifies _COMM and _UID=0); set trust_sshd_tag: true to keep \
+             this source and silence the warning, or false to disable it"
+        ),
+        SshTagTrust::Acknowledged => info!(
+            plugin = SSH_PLUGIN_ID, path = %path,
+            "trust_sshd_tag: true, sshd program tag in the file accepted without verification"
+        ),
+        SshTagTrust::Refused => warn!(
+            plugin = SSH_PLUGIN_ID, path = %path,
+            "trust_sshd_tag: false, source disabled and the file is not read; \
+             use source.journald for SSH events"
+        ),
+    }
 }
 
 #[derive(Debug)]
@@ -207,7 +258,11 @@ impl Plugin for FileSourcePlugin {
     }
 
     async fn init(&mut self, cfg: serde_json::Value) -> PluginResult<()> {
-        self.config = Some(Self::parse_config(self.manifest.id, cfg)?);
+        let config = Self::parse_config(self.manifest.id, cfg)?;
+        if let SourceConfig::Ssh(cfg) = &config {
+            log_ssh_tag_trust(cfg);
+        }
+        self.config = Some(config);
         Ok(())
     }
 
@@ -226,6 +281,11 @@ impl LogSourcePlugin for FileSourcePlugin {
             .ok_or_else(|| PluginError::Runtime("log source used before init".into()))?;
 
         match config {
+            SourceConfig::Ssh(cfg) if ssh_tag_trust(cfg) == SshTagTrust::Refused => {
+                // Disabled by the operator; stay up (no restart loop) until shutdown.
+                shutdown.cancelled().await;
+                Ok(())
+            }
             SourceConfig::Ssh(cfg) => run_file_source(
                 cfg.path.clone(),
                 &source_key("ssh", &cfg.path),
@@ -319,11 +379,20 @@ where
     };
 
     let lag_gauge = Gauge::<i64>::default();
+    // Access-log lines should all parse; a line that does not is invisible
+    // to every HTTP detector, so nginx sources warn about them (`source_key`
+    // prefixes the kind). SSH / postfix logs are mostly unrelated lines.
+    let mut unparsed = UnparsedLines::new(offset_key.starts_with("nginx_"));
     metrics.registry.with_registry(|registry| {
         registry.register(
             format!("source_lag_bytes_{offset_key}"),
             "Unread bytes between the watched file's end and the source's read offset",
             lag_gauge.clone(),
+        );
+        registry.register(
+            format!("source_unparsed_lines_{offset_key}"),
+            "Non-empty lines the source's parser rejected",
+            unparsed.counter.clone(),
         );
     });
 
@@ -365,7 +434,17 @@ where
                 while notify_rx.try_recv().is_ok() {}
             }
         }
-        if let Err(error) = drain_to_eof(&mut watcher, limits, &sink, &shutdown, &parser, &lag_gauge).await {
+        if let Err(error) = drain_to_eof(
+            &mut watcher,
+            limits,
+            &sink,
+            &shutdown,
+            &parser,
+            &lag_gauge,
+            &mut unparsed,
+        )
+        .await
+        {
             if sink.is_closed() {
                 checkpoint_offset(&data_dir, offset_key, watcher.offset()).await;
                 return Ok(());
@@ -389,6 +468,7 @@ async fn drain_to_eof<F>(
     shutdown: &CancellationToken,
     parser: &F,
     lag_gauge: &Gauge<i64>,
+    unparsed: &mut UnparsedLines,
 ) -> PluginResult<()>
 where
     F: Fn(&str) -> Option<NormalizedEvent> + Send + Sync + 'static,
@@ -399,7 +479,11 @@ where
         lag_gauge.set(outcome.file_len.saturating_sub(outcome.offset) as i64);
 
         for line in &outcome.lines {
-            if let Some(event) = parser(line) {
+            let parsed = parser(line);
+            if parsed.is_none() {
+                unparsed.record(line);
+            }
+            if let Some(event) = parsed {
                 tokio::select! {
                     _ = shutdown.cancelled() => {
                         // Never checkpoint undelivered lines from this batch.
@@ -417,9 +501,60 @@ where
             }
         }
 
+        unparsed.maybe_warn(&watcher.path);
         if !outcome.more || shutdown.is_cancelled() {
             return Ok(());
         }
+    }
+}
+
+/// Lines a source's parser rejected: a counter plus, for access logs, a
+/// warning at most every [`UNPARSED_WARN_EVERY`] (count only: the line
+/// content is attacker-controlled and stays out of the journal).
+struct UnparsedLines {
+    counter: prometheus_client::metrics::counter::Counter<u64>,
+    warn: bool,
+    since_warn: u64,
+    last_warn: Option<Instant>,
+}
+
+const UNPARSED_WARN_EVERY: std::time::Duration = std::time::Duration::from_secs(300);
+
+impl UnparsedLines {
+    fn new(warn: bool) -> Self {
+        Self {
+            counter: Default::default(),
+            warn,
+            since_warn: 0,
+            last_warn: None,
+        }
+    }
+
+    fn record(&mut self, line: &str) {
+        if line.trim().is_empty() {
+            return;
+        }
+        self.counter.inc();
+        self.since_warn += 1;
+    }
+
+    /// Returns whether a warning was logged.
+    fn maybe_warn(&mut self, path: &Path) -> bool {
+        if !self.warn || self.since_warn == 0 {
+            return false;
+        }
+        if self.last_warn.is_some_and(|t| t.elapsed() < UNPARSED_WARN_EVERY) {
+            return false;
+        }
+        warn!(
+            path = %path.display(),
+            lines = self.since_warn,
+            total = self.counter.get(),
+            "access-log lines did not match the nginx combined format and were not analysed"
+        );
+        self.since_warn = 0;
+        self.last_warn = Some(Instant::now());
+        true
     }
 }
 
@@ -656,11 +791,7 @@ fn ssh_patterns() -> &'static SshPatterns {
 
 fn parse_ssh_normalized(line: &str) -> Option<NormalizedEvent> {
     let event = parse_ssh_line(line, ssh_patterns())?;
-    let mut metadata = HashMap::new();
-    metadata.insert("user".to_string(), event.user);
-    if event.invalid_user {
-        metadata.insert("invalid_user".to_string(), "true".to_string());
-    }
+    let metadata = event.metadata();
 
     Some(NormalizedEvent {
         timestamp: parse_syslog_timestamp(&event.timestamp_str).unwrap_or_else(Utc::now),
@@ -680,6 +811,8 @@ struct NginxEvent {
     path: String,
     status_code: u16,
     user_agent: String,
+    /// `$remote_user` as logged (`-` = no credentials).
+    remote_user: String,
     vhost: Option<String>,
     raw_line: String,
 }
@@ -691,7 +824,7 @@ struct NginxPattern {
 impl NginxPattern {
     fn new() -> Self {
         Self {
-            combined: Regex::new(r#"^([0-9a-fA-F.:]+) - [^\s]+ \[([^\]]+)\] "([^"]*)" (\d{3}) (\d+) "[^"]*" "([^"]*)""#).unwrap(),
+            combined: Regex::new(hiveguard_plugin_utils::nginx::COMBINED_PATTERN).unwrap(),
         }
     }
 }
@@ -705,12 +838,13 @@ fn parse_nginx_timestamp(ts: &str) -> Option<DateTime<Utc>> {
 fn parse_nginx_line(line: &str, pattern: &NginxPattern) -> Option<NginxEvent> {
     let captures = pattern.combined.captures(line)?;
     let source_ip = captures[1].parse().ok()?;
-    let timestamp = parse_nginx_timestamp(&captures[2]).unwrap_or_else(Utc::now);
+    let remote_user = captures[2].to_string();
+    let timestamp = parse_nginx_timestamp(&captures[3]).unwrap_or_else(Utc::now);
     // A malformed request line (`""`, `"-"`, TLS garbage) still yields an
     // event (method "-", empty path) so the rate / 4xx detectors see floods.
-    let (method, path, _) = hiveguard_plugin_utils::nginx::split_request_line(&captures[3]);
-    let status_code = captures[4].parse().ok()?;
-    let user_agent = captures[6].to_string();
+    let (method, path, _) = hiveguard_plugin_utils::nginx::split_request_line(&captures[4]);
+    let status_code = captures[5].parse().ok()?;
+    let user_agent = captures[7].to_string();
     let vhost = hiveguard_plugin_utils::nginx::trailing_vhost(&line[captures.get(0)?.end()..]);
 
     Some(NginxEvent {
@@ -720,6 +854,7 @@ fn parse_nginx_line(line: &str, pattern: &NginxPattern) -> Option<NginxEvent> {
         path,
         status_code,
         user_agent,
+        remote_user,
         vhost,
         raw_line: line.to_string(),
     })
@@ -743,6 +878,7 @@ fn parse_nginx_normalized(line: &str) -> Option<NormalizedEvent> {
     metadata.insert("method".to_string(), event.method);
     metadata.insert("user_agent".to_string(), event.user_agent);
     metadata.insert("status_code".to_string(), event.status_code.to_string());
+    metadata.insert("remote_user".to_string(), event.remote_user);
     if let Some(vhost) = event.vhost {
         metadata.insert("vhost".to_string(), vhost);
     }
@@ -974,6 +1110,26 @@ mod tests {
         assert_eq!(event.metadata.get("invalid_user").map(String::as_str), Some("true"));
     }
 
+    #[test]
+    fn ssh_source_marks_preauth_closes_with_connection_identity() {
+        let line = "Nov 20 10:00:00 host sshd[4242]: Connection closed by authenticating user root 203.0.113.7 port 55555 [preauth]";
+        let event = parse_ssh_normalized(line).unwrap();
+        assert_eq!(event.event_type, EventType::AuthFailure);
+        assert_eq!(event.source_ip, "203.0.113.7".parse::<IpAddr>().unwrap());
+        assert_eq!(
+            event.metadata.get("preauth_close").map(String::as_str),
+            Some("true")
+        );
+        assert_eq!(
+            event.metadata.get("src_port").map(String::as_str),
+            Some("55555")
+        );
+        assert_eq!(
+            event.metadata.get("sshd_pid").map(String::as_str),
+            Some("4242")
+        );
+    }
+
     #[tokio::test]
     async fn init_accepts_ssh_config() {
         let tempdir = tempfile::tempdir().unwrap();
@@ -1008,6 +1164,7 @@ mod tests {
                 seek_to_end: false,
                 max_chunk_bytes: default_max_chunk_bytes(),
                 max_lag_bytes: default_max_lag_bytes(),
+                trust_sshd_tag: None,
             })),
         };
 
@@ -1034,6 +1191,67 @@ mod tests {
         assert_eq!(event.event_type, EventType::AuthFailure);
         assert_eq!(event.metadata.get("user").unwrap(), "admin");
 
+        shutdown.cancel();
+        handle.await.unwrap().unwrap();
+    }
+
+    #[test]
+    fn ssh_tag_trust_follows_config() {
+        let trust = |extra: serde_json::Value| {
+            let mut cfg = serde_json::json!({ "path": "/var/log/auth.log" });
+            cfg.as_object_mut().unwrap().extend(extra.as_object().unwrap().clone());
+            match FileSourcePlugin::parse_config(SSH_PLUGIN_ID, cfg).unwrap() {
+                SourceConfig::Ssh(cfg) => ssh_tag_trust(&cfg),
+                other => panic!("{other:?}"),
+            }
+        };
+        assert_eq!(trust(serde_json::json!({})), SshTagTrust::Unacknowledged);
+        assert_eq!(trust(serde_json::json!({ "trust_sshd_tag": true })), SshTagTrust::Acknowledged);
+        assert_eq!(trust(serde_json::json!({ "trust_sshd_tag": false })), SshTagTrust::Refused);
+    }
+
+    #[test]
+    fn trust_sshd_tag_is_an_ssh_only_schema_key() {
+        use hiveguard_plugin_api::schema::validate_against_schema;
+        let cfg = serde_json::json!({ "path": "/var/log/x.log", "trust_sshd_tag": false });
+        validate_against_schema(include_str!("../schema-ssh.json"), &cfg).unwrap();
+        for schema in [include_str!("../schema-nginx.json"), include_str!("../schema-postfix.json")] {
+            assert!(validate_against_schema(schema, &cfg).is_err());
+        }
+        let bad = serde_json::json!({ "path": "/var/log/auth.log", "trust_sshd_tag": "no" });
+        assert!(validate_against_schema(include_str!("../schema-ssh.json"), &bad).is_err());
+    }
+
+    /// With `trust_sshd_tag: false` a forged `logger -t sshd` line in
+    /// auth.log never becomes an event, and the source stays up until shutdown.
+    #[tokio::test]
+    async fn refused_sshd_tag_reads_nothing_and_waits_for_shutdown() {
+        let tempdir = tempfile::tempdir().unwrap();
+        let log_path = tempdir.path().join("auth.log");
+        std::fs::write(
+            &log_path,
+            "Apr  8 14:30:22 host sshd[123]: Failed password for root from 100.64.30.1 port 22 ssh2\n",
+        )
+        .unwrap();
+        let mut plugin = FileSourcePlugin::create_ssh(
+            test_context(SSH_PLUGIN_ID, tempdir.path().join("state")),
+            serde_json::json!({ "path": log_path, "seek_to_end": false, "trust_sshd_tag": false }),
+        )
+        .await
+        .unwrap();
+        let (tx, mut rx) = mpsc::channel(4);
+        let shutdown = CancellationToken::new();
+        let shutdown_task = shutdown.clone();
+        let handle = tokio::spawn(async move { plugin.run(tx, shutdown_task).await });
+
+        let mut file = std::fs::OpenOptions::new().append(true).open(&log_path).unwrap();
+        writeln!(file, "Apr  8 14:30:23 host sshd[123]: Failed password for root from 100.64.30.1 port 22 ssh2").unwrap();
+        file.flush().unwrap();
+        assert!(
+            tokio::time::timeout(std::time::Duration::from_millis(1500), rx.recv()).await.is_err(),
+            "no event may be emitted"
+        );
+        assert!(!handle.is_finished(), "an early return would make the supervisor restart it");
         shutdown.cancel();
         handle.await.unwrap().unwrap();
     }
@@ -1174,6 +1392,56 @@ mod tests {
         assert_eq!(event.event_type, EventType::Http4xx);
         assert_eq!(event.metadata.get("path").unwrap(), "/wp-login.php");
         assert!(event.metadata.get("vhost").is_none());
+    }
+
+    /// Basic-Auth usernames with spaces, brackets or escaped quotes used to
+    /// make the whole line unparseable (invisible to http_auth_failure).
+    #[test]
+    fn odd_remote_users_parse_and_are_kept() {
+        for user in [
+            "-",
+            "admin",
+            "a b",
+            r"x\x22y",
+            "a]b [c",
+            "u [01/Jan/2026:00:00:00 +0000] q",
+        ] {
+            let line = format!(
+                r#"100.64.90.1 - {user} [20/Nov/2026:10:00:00 +0000] "GET /admin/ HTTP/1.1" 401 179 "-" "Mozilla/5.0" "panel.node-a.example.org""#
+            );
+            let event = parse_nginx_normalized(&line).unwrap_or_else(|| panic!("{line}"));
+            assert_eq!(
+                event.metadata.get("remote_user").map(String::as_str),
+                Some(user)
+            );
+            assert_eq!(event.metadata.get("path").unwrap(), "/admin/");
+            assert_eq!(event.metadata.get("status_code").unwrap(), "401");
+            assert_eq!(
+                event.metadata.get("vhost").unwrap(),
+                "panel.node-a.example.org"
+            );
+            assert_eq!(event.timestamp.to_rfc3339(), "2026-11-20T10:00:00+00:00");
+        }
+    }
+
+    #[test]
+    fn unparsed_lines_are_counted_and_warned_about_for_access_logs() {
+        let mut u = UnparsedLines::new(true);
+        u.record("");
+        assert!(!u.maybe_warn(Path::new("/var/log/nginx/access.log")));
+        u.record("not an access log line");
+        u.record("another");
+        assert_eq!(u.counter.get(), 2);
+        assert!(u.maybe_warn(Path::new("/var/log/nginx/access.log")));
+        u.record("third");
+        assert!(
+            !u.maybe_warn(Path::new("/var/log/nginx/access.log")),
+            "rate-limited"
+        );
+        let mut quiet = UnparsedLines::new(false);
+        quiet.record("sshd noise");
+        assert_eq!(quiet.counter.get(), 1);
+        assert!(!quiet.maybe_warn(Path::new("/var/log/auth.log")));
     }
 
     #[test]

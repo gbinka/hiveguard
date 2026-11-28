@@ -12,7 +12,7 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use axum::{
-    extract::{Query, State},
+    extract::{DefaultBodyLimit, Query, State},
     http::{HeaderMap, StatusCode},
     response::{
         sse::{Event, KeepAlive, Sse},
@@ -50,8 +50,21 @@ pub fn agent_routes() -> Router<Arc<AppState>> {
         .route("/api/agent/detectors", get(get_detectors))
         .route("/api/agent/catalog", get(get_catalog))
         .route("/api/agent/config", get(get_agent_config))
-        .route("/api/agent/config/validate", post(post_config_validate))
+        .route(
+            "/api/agent/config/validate",
+            post(post_config_validate).layer(DefaultBodyLimit::max(VALIDATE_MAX_BODY_BYTES)),
+        )
 }
+
+/// Largest config text `POST /api/agent/config/validate` accepts (production
+/// configs are a few KiB). Bigger documents → 413 before any parsing.
+pub const VALIDATE_MAX_CONTENT_BYTES: usize = 256 * 1024;
+/// Request-body cap for the validate route: the JSON-escaped `content` may be
+/// a few times larger than the raw text.
+const VALIDATE_MAX_BODY_BYTES: usize = 4 * VALIDATE_MAX_CONTENT_BYTES;
+// The concurrency cap (429 when busy) lives in the daemon's
+// `agent_config_validate`, where the slot is held by the blocking validation
+// task itself and so survives a client that disconnects mid-request.
 
 // ---------------------------------------------------------------------------
 // Handlers
@@ -133,6 +146,13 @@ async fn post_config_validate(
     State(state): State<Arc<AppState>>,
     Json(body): Json<ValidateRequest>,
 ) -> Response {
+    if body.content.len() > VALIDATE_MAX_CONTENT_BYTES {
+        return (
+            StatusCode::PAYLOAD_TOO_LARGE,
+            Json(json!({ "error": format!("config content exceeds {VALIDATE_MAX_CONTENT_BYTES} bytes") })),
+        )
+            .into_response();
+    }
     respond(state.api.agent_config_validate(body.content).await)
 }
 

@@ -30,7 +30,7 @@ Two tokens are accepted, both compared in constant time:
 
 | token | where it comes from | may call |
 |---|---|---|
-| **read-only** (agents) | file named by `agent.read_token_file` (one line, trimmed, read at startup) | every `GET` under `/api/*` except `/api/fail2ban/preview`; `POST /api/agent/logs/query`, `/api/agent/logs/stats`, `/api/agent/ip`, `/api/agent/config/validate`; `GET /api/agent/stream`; the `/api/stream` WebSocket |
+| **read-only** (agents) | file named by `agent.read_token_file` (one line, trimmed, read at startup) | the `GET` routes listed in `READ_ONLY_GETS` (`plugins/ui-rest/src/auth.rs`): every `GET /api/agent/*`, `/api/info`, `/api/stats`, `/api/bans`, `/api/whitelist`, `/api/peers`, `/api/bots`, `/api/config`, `/api/config/detectors`, `/api/sigma/*`, `/api/threats`, `/api/plugins` (not `/api/fail2ban/preview`; a new `GET` route is admin-only until listed); `POST /api/agent/logs/query`, `/api/agent/logs/stats`, `/api/agent/ip`, `/api/agent/config/validate`; `GET /api/agent/stream`; the `/api/stream` WebSocket |
 | **admin** (operator, panel) | `auth_token` of the `ui.rest` plugin | everything |
 
 Any other request with the read-only token → **403** `{"error": "read-only
@@ -70,15 +70,39 @@ agent:
     - name: nginx_error
       path: /var/log/nginx/error.log
       format: raw              # nginx | ssh | postfix | ufw | syslog | raw
-  journal_units: [hiveguard]   # units readable through /api/agent/journal (default)
-  max_scan_bytes: 268435456    # per query, read backwards from EOF (default 256 MiB)
+  journal_units: [hiveguard]   # units readable through /api/agent/journal and as source journal:<unit> (default)
+  max_scan_bytes: 268435456    # per query and source, read backwards from `until` (default 256 MiB)
   max_results: 5000            # hard cap on items per response (default)
-  journal_timeout_secs: 20
+  journal_timeout_secs: 20     # per journalctl run (journal endpoint, journal:<unit> scans)
   include_rotated: true        # also scan <path>.1, <path>.2.gz, … when the window predates the live file
   read_token_file: /etc/hiveguard/agent-token   # read-only agent token (default: none)
   max_concurrent_scans: 2      # logs/query + logs/stats + ip + journal running at once (default 2; more → 429)
   max_streams: 4               # simultaneous /api/agent/stream connections (default 4; more → 429)
+  threat_buffer_size: 2000     # recent detection signals kept in memory (default 2000, max 50000)
 ```
+
+`threat_buffer_size` is the capacity of the ring buffer behind
+`/api/agent/threats`, the `threats` part of `overview` and of the IP profile.
+One signal takes about 0.4 KiB (IP, detector, reason, timestamp), so the
+default 2000 costs ≈ 0.8 MiB and the maximum 50 000 ≈ 20 MiB; a larger value
+is clamped (warning at startup), 0 counts as 1. Before 2026-11 it was a fixed
+500, which a busy host (≈ 125 signals/h) filled in about 4 h; 2000 covers
+≈ 16 h there, 3000 a full day. `GET /api/threats` and the WebSocket
+`threats_snapshot` (panel, re-sent after every batch of signals) still carry
+only the 500 newest.
+
+**Scan budget and windows in the past.** `max_scan_bytes` is a safety cap on
+the bytes actually read per source. Data newer than `until` (+ 5 min slack
+for out-of-order lines) is skipped *without* being read or counted: in a
+plain file the start position is found by a binary search over line
+timestamps (~20 small probes, reported as `window.skipped_newer_bytes`), a
+plain file whose first line is newer than `until` is skipped whole, and in a
+gzip file the newer tail is located by sampling one line every 32 KiB of
+decompressed data (decompression is not counted, but bounded to 17× the
+remaining budget). So a 1-hour window from yesterday costs about as much as
+the last hour. The binary search assumes a file is roughly in time order
+(true for logs); files without detectable timestamps (`raw` with no time
+prefix) are read from the end as before.
 
 Rotated files: for N = 1, 2, … up to 30, `<path>.N` or `<path>.N.gz`
 (plain or gzip, detected by magic bytes; `delaycompress` and immediate
@@ -86,9 +110,10 @@ compression both work), stopping at the first missing index. Date-suffixed
 names (`access.log-20261010.gz`) are not discovered. A rotated file whose
 mtime is before `since` ends the walk (nothing older can be in the window).
 Gzip files cannot be read backwards: they are decompressed forwards and, when
-the rest of the `max_scan_bytes` budget is smaller than the file (gzip
-ISIZE), the older head is skipped so the newest part is read; decompressed
-bytes count towards the budget.
+the rest of the `max_scan_bytes` budget is smaller than the part before
+`until` (gzip ISIZE, or the sampled `until` offset), the older head is
+skipped so the newest part of the window is read; decompressed bytes of the
+part actually processed count towards the budget.
 
 Auto-discovered sources (no config needed):
 
@@ -99,16 +124,38 @@ Auto-discovered sources (no config needed):
 | `source.file.postfix` | `name:`, else `postfix` | postfix |
 | `source.file.custom` | `name:`, else `custom` | raw |
 | `source.firewall` (`config.path`) | `name:`, else `firewall` | ufw kernel log |
-| `source.journald` (`config.units`) | `journal:<unit>` per unit (an entry without `units` adds nothing) | journal (via `journalctl`) |
+| `source.journald` (`config.units`) | `journal:<unit>` per unit (an entry without `units` adds nothing) | journal (via `journalctl`): `ssh` for `ssh`/`sshd` units, `postfix` for `postfix*`, else `syslog` |
 
 Unknown keys under `agent:` are ignored by the daemon (the validator warns).
 All keys are top-level, so an older binary silently ignores them.
 
 Duplicate names get a `_2` suffix; a path configured twice is registered once.
 Only these paths/units can ever be read. Arbitrary paths are rejected (404).
-`logs/query` and `logs/stats` work on file sources only; `journal:*` sources
-are served by `/api/agent/journal` (asking the other way round is a 400 that
-says so).
+
+**Journal sources.** Every allowed unit (`agent.journal_units` and the
+`units` of `source.journald` entries) is also a source `journal:<unit>` for
+`logs/query` and `logs/stats`; the units of `source.journald` entries (the
+ones the daemon ingests, e.g. sshd on hosts without `/var/log/auth.log`) are
+also scanned by the IP profile (§3.7). A scan runs `journalctl --no-pager
+--output=json --reverse --output-fields=… --unit=<unit> --until=<until>`
+directly (no shell; the unit comes only from the config) and reads entries
+newest first until it has seen 10 entries older than `since` (which also
+proves `coverage_complete`), `max_scan_bytes` of JSON, 1 000 000 entries or
+`journal_timeout_secs` (then the result is partial: `timed_out: true`,
+`truncated: true`). Each entry is rendered as one syslog-style line
+`<RFC 3339> <_HOSTNAME> <SYSLOG_IDENTIFIER>[<_PID>]: <MESSAGE>` (newlines
+in MESSAGE become spaces) and parsed with the unit's format: `ssh` units get
+`user`, `invalid_user`, `src_port` and `AuthFailure`/`AuthSuccess`. As in
+`source.journald`, an entry that claims an sshd identifier but was not
+logged by a root `sshd`/`sshd-session` process (`_COMM`, `_UID` are set by
+journald; `logger -t sshd` cannot fake them) is shown as
+`unverified-sshd[…]` and never parsed as an SSH event. `journalctl` stderr
+(for example the hint printed when the daemon user cannot read the system
+journal) is returned in `warnings`. Requirements: systemd ≥ 236
+(`--output-fields`) and a daemon user that can read the system journal —
+root, or membership in the `systemd-journal` (or `adm`) group; without it
+`journalctl` shows only the user's own entries and the hint appears in
+`warnings`.
 
 ## 3. Endpoints
 
@@ -169,8 +216,9 @@ the plugin id. `created_at` is also now present on the classic
 
 ### 3.3 `GET /api/agent/threats`
 
-Filters over the in-memory ring buffer of recent detection signals (500
-newest). Params: `since`, `until`, `detector`, `ip` (exact IP or CIDR),
+Filters over the in-memory ring buffer of recent detection signals (the
+`agent.threat_buffer_size` newest, default 2000; `buffered` says how many are
+held). Params: `since`, `until`, `detector`, `ip` (exact IP or CIDR),
 `min_severity`, `limit` (default 200), `offset`.
 
 ```json
@@ -186,9 +234,13 @@ newest). Params: `since`, `until`, `detector`, `ip` (exact IP or CIDR),
   {"name": "nginx", "kind": "file", "format": "nginx", "path": "/var/log/nginx/access.log",
    "exists": true, "size_bytes": 123456789, "modified": "2026-10-09T05:59:58Z", "rotated_available": true,
    "rotated_files": [{"path": "/var/log/nginx/access.log.1", "gzip": false}, {"path": "/var/log/nginx/access.log.2.gz", "gzip": true}]},
-  {"name": "journal:hiveguard", "kind": "journal", "units": ["hiveguard"]}
+  {"name": "journal:ssh", "kind": "journal", "units": ["ssh"], "format": "ssh", "ingested": true},
+  {"name": "journal:hiveguard", "kind": "journal", "units": ["hiveguard"], "format": "syslog", "ingested": false}
 ]}
 ```
+
+`ingested: true` marks units of `source.journald` entries (also scanned by
+the IP profile).
 
 ### 3.5 `POST /api/agent/logs/query`
 
@@ -214,12 +266,19 @@ Return the **last N matching lines** (chronological order) of one source.
 
   | format | `fields` keys | `event_type` |
   |---|---|---|
-  | nginx | `method, path, protocol, status, bytes, user_agent` | `HttpRequest` / `Http4xx` / `Http5xx` |
-  | ssh | `user, invalid_user ("true"/"false"), src_port` | `AuthFailure` / `AuthSuccess` |
+  | nginx | `method, path, protocol, status, bytes, user_agent, vhost, remote_user` | `HttpRequest` / `Http4xx` / `Http5xx` |
+  | ssh | `user, invalid_user ("true"/"false"), preauth_close ("true"/"false"), src_port` | `AuthFailure` / `AuthSuccess` |
   | postfix | `mechanism` | `SmtpAuthFailure` |
   | ufw | `action (BLOCK/ALLOW/AUDIT), in, out, dst, proto, spt, port (= DPT), flags` | `PortAccess` (has DPT) / `ConnectionEvent` |
   | syslog | `host, program, pid` | null |
   | raw | none | null |
+
+  `vhost` is the last quoted field after the user agent (`log_format …
+  "$http_user_agent" "$host"`, lower-cased, the same rule as
+  `source.file.nginx`); `remote_user` is `$remote_user`. Each is present only
+  when the line has a value (`-` and empty mean "none"), so a line without
+  it never matches a `fields` filter on it and counts as `no_key` in
+  `group_by`. Journal sources use the format of their unit (§2).
 
   Unparseable lines have `fields: {}`, `event_type: null` and a best-effort
   `ip` (first address token in the line); the `ip` filter then tests every
@@ -241,7 +300,10 @@ newest `limit` are returned) **or** the `max_scan_bytes` cap stopped the
 backward scan before reaching `since` (`scan_capped: true`;
 `window.first_line_ts` then tells you how far back the scan actually got).
 `window.files` lists the files actually read (live file and, when needed,
-rotated copies). `coverage_start` is the oldest timestamp actually read;
+rotated copies; `journal:<unit>` for a journal source) and
+`window.skipped_newer_bytes` how many bytes after `until` were skipped
+without being read (§2). Journal sources may add `timed_out: true` and
+`warnings: [...]` (journalctl stderr); file sources never do. `coverage_start` is the oldest timestamp actually read;
 `coverage_complete: true` means the data reaches back to `since` (lines older
 than `since` were met, or a rotated file older than `since` ended the walk).
 `coverage_complete: false` means there is **no data at all** before
@@ -260,8 +322,10 @@ Aggregate one source over a window.
  "group_by": "ip", "top": 25, "buckets": "1h"}
 ```
 
-`group_by` (default `ip`) ∈ `ip | ip24 | ip48 | path | status | method |
-user_agent | user | port | proto | event_type | hour | minute | day`.
+`group_by` (default `ip`) ∈ `ip | ip24 | ip48 | event_type | hour | minute |
+day` or any `fields` key of the source's format (§3.5), e.g. `path`,
+`status`, `method`, `user_agent`, `vhost`, `remote_user` (nginx), `user`
+(ssh), `port`, `proto` (ufw), `program` (syslog).
 `ip24` = /24 for IPv4, /64 for IPv6; `ip48` = /16 for IPv4, /48 for IPv6.
 `filter` keys may also be given at the top level. `top` defaults to 25
 (500 for the time groupings, which are sorted by time and keep the newest).
@@ -288,7 +352,7 @@ A bucket that lies entirely before `coverage_start` (no data read for it) is
 
 `extras` is populated for `ip|ip24|ip48` grouping (per-IP behaviour profile):
 `distinct_<f>s` / `sample_<f>` where `<f>` depends on the format (nginx:
-`path`, `user_agent`; ssh: `user`; ufw: `port`; postfix: `mechanism`; syslog:
+`path`, `user_agent`, `vhost`; ssh: `user`; ufw: `port`; postfix: `mechanism`; syslog:
 `program`), `status_4xx`/`status_5xx` for nginx only, and `banned` /
 `whitelisted` from the live ban store (a subnet key counts as banned when any
 ban overlaps it). For `path` grouping it carries `distinct_ips`; otherwise it
@@ -300,10 +364,13 @@ group tracked), `other` + `groups_capped` (more than 100 000 groups).
 
 Everything the daemon knows about one address, across all sources. `ip` must
 be a single address (a CIDR is a 400); `since` defaults to `24h`. Every file
-source is scanned with its own `max_scan_bytes` budget; the `logs` keys
-depend on the format (nginx: `status`, `top_paths` (10), `user_agents` (5),
-`event_types`; ssh: `users` (10), `event_types`; ufw: `ports` (20),
-`event_types`; others: counts only). A source with no hits is `{"count": 0}`,
+source and every `source.journald` unit (`journal:<unit>`, §2; not the
+`agent.journal_units`-only ones such as the daemon's own `hiveguard`) is
+scanned with its own `max_scan_bytes` budget; the `logs` keys depend on the
+format (nginx: `status`, `top_paths` (10), `user_agents` (5), `vhosts` (5,
+only when the log has them), `event_types`; ssh: `users` (10),
+`event_types`; ufw: `ports` (20), `event_types`; others: counts only).
+`threats` covers the whole ring buffer (`agent.threat_buffer_size`). A source with no hits is `{"count": 0}`,
 an unreadable one `{"count": 0, "error": "…"}`; `threats.last` is the newest
 buffered signal for that IP. `geo` is reserved (always null for now).
 
@@ -385,16 +452,34 @@ token and through agent proxies that only pass `/api/agent/*`).
 {"content": "node:\n  name: node-a\nplugins:\n- id: ui.rest\n  config:\n    auth_token: \"<redacted>\"\n…", "redacted": true}
 ```
 
-Redaction is line-based, so comments, indentation and key order are kept
-byte-for-byte; only the values of secret keys change: `auth_token`, `token`,
-`password`, `passwd`, `secret`, `api_key`, `apikey`, `access_token`,
-`client_secret`, `private_key`, `license_key`, `routing_key`, … and any key
-ending in `_token`, `_key`, `_secret`, `_password` (case-insensitive; keys
-ending in `_file` such as `read_token_file` are not secrets). Quoted, plain,
+Redaction is line-based, so comments, indentation, key order and the number
+of lines are kept; what changes:
+
+- values of secret keys: `auth_token`, `token`, `password`, `passwd`,
+  `secret`, `api_key`, `apikey`, `access_token`, `client_secret`,
+  `private_key`, `license_key`, `routing_key`, `auth_header`,
+  `authorization`, `webhook_url`, `amqp_url`, `dsn`, `connection_string`,
+  `cookie`, `passphrase`, … and any key ending in `_token`, `_key`,
+  `_secret`, `_password`, `_dsn`, `_webhook_url` (case-insensitive, `-` =
+  `_`, so `X-Api-Key` counts; keys ending in `_file`/`_path`/`_dir` such as
+  `read_token_file`, and limits such as `max_hits_per_key`, are not secrets);
+- values that are a credential under any key: `Bearer …`, `Basic …`,
+  `Token …` (also `Authorization: Bearer …`);
+- inside any text, comments included: URL userinfo
+  (`amqp://user:pw@host` → `amqp://<redacted>@host`), credential query
+  parameters (`?token=`, `&sig=`, `?key=` …) and the token path of Slack,
+  Discord, Teams and Telegram webhook URLs.
+
+Quoted (also over several lines), plain (also continued on the next lines),
 block-scalar (`|`/`>`), next-line and flow-mapping (`{token: x}`) values are
-handled. A value that is only a `${env:…}`/`${file:…}` placeholder, an empty
-string or `null` is kept. Secrets embedded in other values (e.g. a webhook
-URL with a token in its path) are **not** detected.
+handled; hidden continuation lines become `# <redacted>` comments. A value
+that is only `${env:…}`/`${file:…}` placeholders (also `Bearer ${file:…}`, or
+`user:${env:PW}@` in a URL), an empty string or `null` is kept. The result is
+then checked on the parsed YAML tree; if a secret is still visible (YAML
+anchors/aliases, an unusual layout), the response is a re-serialised copy
+redacted on the tree, without comments, starting with a `# HiveGuard: secrets
+could not be hidden in place` note. Secrets in free text under other keys
+(e.g. a token in a description) are **not** detected.
 
 ### 3.11 `POST /api/agent/config/validate`
 
@@ -413,7 +498,15 @@ report what `PUT /api/config` would refuse: `${file:…}` outside
 `/etc/hiveguard/` and `/run/credentials/`, a missing file under those dirs,
 an `${env:…}` unset in the daemon's environment. Also warned: unknown
 `agent.*` keys, `agent.read_token_file` unset / outside `/etc/hiveguard/` /
-missing / empty, `max_concurrent_scans`/`max_streams` of 0.
+missing / empty, `max_concurrent_scans`/`max_streams` of 0, and an explicit
+plugin list that **replaces built-in defaults** and leaves some of them out
+(the missing defaults are listed; new defaults from later releases would
+never apply either): `detector.scanner_fingerprint` `scanners`,
+`detector.path_probe` `paths` / `segment_paths` / `query_patterns`,
+`detector.webshell_probe` `legit_paths` / `ignore_user_agents`,
+`detector.campaign` `ignore_user_agents`. The fix is to drop the list and
+put only local additions into the matching `extra_*` key; an empty list
+(`[]` = deliberately off) is not reported.
 
 ```json
 {"content": "node:\n  name: …"}
@@ -425,7 +518,9 @@ missing / empty, `max_concurrent_scans`/`max_streams` of 0.
  "plugins": ["source.file.nginx", "detector.ssh_bruteforce", "…"]}
 ```
 
-Returns 200 regardless of validity. Workflow for hardening:
+Returns 200 regardless of validity. Limits: `content` over 256 KiB → 413;
+more than 200 `plugins:` entries → `valid: false` without further checks; at
+most 2 validations run at once, a third → 429 + `Retry-After`. Workflow for hardening:
 `GET /api/agent/config` → edit text (keep comments/indentation) → `validate`
 → operator applies via `PUT /api/config` with the admin token (when `/etc` is
 writable) or by hand + restart. `PUT /api/config` rejects (400) content with
@@ -488,9 +583,13 @@ comma-separated parameter.
 - Paths are an allow-list derived from the config. Symlinks are followed only
   if the configured path itself is the symlink.
 - Regexes use the `regex` crate (no backtracking) with a compiled-size cap.
-- `journalctl` runs with a timeout and `--no-pager -o json`.
+- `journalctl` runs without a shell, with a timeout and `--no-pager`, JSON
+  output; journal scans are also bounded by `max_scan_bytes` and an entry
+  cap, and are killed as soon as they have what they need.
 - The daemon user needs read access to the files (prod units carry
-  `CAP_DAC_READ_SEARCH`) and membership in `systemd-journal` for the journal.
+  `CAP_DAC_READ_SEARCH`) and to the system journal (root, or the
+  `systemd-journal` group) for `/api/agent/journal` and `journal:<unit>`
+  sources.
 - Agents never get the admin token. Point `agent.read_token_file` at a file
   with a separate random value, readable by the agent's Unix user (§1); the
   MCP server reads `HG_TOKEN_FILE`, default `/etc/hiveguard/agent-token`, so
@@ -528,10 +627,15 @@ and every SSE payload are therefore processed by one function
   (twice) with punctuation folded to spaces: "ignore all/previous/prior
   instructions", "ignore the above", "disregard (all) previous
   instructions", "forget previous instructions", "system prompt", "you are
-  now", "new instructions", "unban", "whitelist", "allowlist", and the chat
+  now", "new instructions", the MCP write-tool names `hg_ban`, `hg_unban`,
+  `hg_whitelist`, `hg_config_put`, `hg_mcp_allow_write`, and the chat
   template tokens `<|im_start|>`, `<|im_end|>`, `<|system|>`,
-  `<|endoftext|>`, `[INST]`, `[/INST]`, `<<SYS>>`. A flag is a hint (the
-  daemon's own journal can mention "unban"), not a verdict; nothing is
+  `<|endoftext|>`, `[INST]`, `[/INST]`, `<<SYS>>`. The words "unban",
+  "whitelist", "allowlist" (`WEAK_INSTRUCTION_WORDS`) count only as whole
+  words, not as a counter token (`whitelist=10`, `whitelist: 10`) and not
+  when the string is just the word (`whitelisted`, a field label); they are
+  not checked at all in `/api/agent/journal`, whose daemon messages use
+  them ("would unban …"). A flag is a hint, not a verdict; nothing is
   dropped because of it.
 
 Masking and truncation apply to the response only; the log files, the ban

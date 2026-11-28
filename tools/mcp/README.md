@@ -221,11 +221,14 @@ invalid request, 403 not allowed, 413 too large, 500 token/option problem, 502
 daemon unreachable, 504 timeout; exit code 2); daemon statuses are passed
 through unchanged (exit code 0). Responses are capped at 64 MiB, streams at
 8 MiB (`truncated: true`). The token is never printed; if a response body
-contained it, it is replaced by `<token>`. Options (forced-command line) or
-environment: `--token-file`/`HG_AGENT_TOKEN_FILE` (default
-`/etc/hiveguard/agent-token`), `--url`/`HG_AGENT_URL` (default
-`http://127.0.0.1:8443`), `--timeout`/`HG_AGENT_TIMEOUT` (default 60),
-`--no-syslog`/`HG_AGENT_PROXY_SYSLOG=0`.
+contained it, it is replaced by `<token>`. Options come only from the
+forced-command line (the environment is ignored, so a client cannot redirect
+the token even if sshd passed variables through `AcceptEnv` /
+`PermitUserEnvironment`): `--token-file` (default
+`/etc/hiveguard/agent-token`), `--url` (default `http://127.0.0.1:8443`;
+loopback hosts only: `127.0.0.0/8`, `::1`, `localhost`), `--timeout` (default
+60), `--no-syslog`. The request must arrive on stdin within 30 s (504
+otherwise). The former `HG_AGENT_*` environment variables are no longer read.
 
 ### (d) Server-side, MCP over ssh stdio
 
@@ -298,11 +301,11 @@ Time parameters (`since`, `until`) accept RFC 3339 or relative ages (`90s`,
 | `hg_overview` | GET /api/agent/overview | first call: bans, threats, counters, plugin health, log sources |
 | `hg_health` | GET /api/health (+ /api/info) | connectivity/auth check |
 | `hg_bans` | GET /api/agent/bans | filter/sort/count bans (source, detector, since, subnet_only, q ...) |
-| `hg_threats` | GET /api/agent/threats | recent detection signals (ring buffer of 500), top IPs |
-| `hg_log_sources` | GET /api/agent/logs/sources | which log sources can be queried |
+| `hg_threats` | GET /api/agent/threats | recent detection signals (ring buffer, `agent.threat_buffer_size`, default 2000), top IPs |
+| `hg_log_sources` | GET /api/agent/logs/sources | which log sources can be queried (files and `journal:<unit>`) |
 | `hg_log_query` | POST /api/agent/logs/query | newest N matching raw/parsed lines of one source |
-| `hg_log_stats` | POST /api/agent/logs/stats | top-N by ip/ip24/path/status/port/user..., per-IP profiles, time series (`ip`/`grep`/`fields` at the top level are merged into `filter`) |
-| `hg_ip` | POST /api/agent/ip | everything known about one address |
+| `hg_log_stats` | POST /api/agent/logs/stats | top-N by ip/ip24/path/status/vhost/remote_user/port/user..., per-IP profiles, time series (`ip`/`grep`/`fields` at the top level are merged into `filter`) |
+| `hg_ip` | POST /api/agent/ip | everything known about one address (log files + `source.journald` units) |
 | `hg_journal` | GET /api/agent/journal | daemon's own journal (warnings/errors) |
 | `hg_detectors` | GET /api/agent/detectors | effective detector config, schemas, counters, scoring config |
 | `hg_catalog` | GET /api/agent/catalog | all linked plugins incl. disabled ones |
@@ -368,8 +371,11 @@ Defences, independent of what the daemon does:
    `<masked>`.
 3. **Marking**: the `data_trust` wrapper, an `instruction_like` heuristic
    (ignore previous instructions, system prompt, `<|im_start|>`, `[INST]`, you
-   are now, disregard, unban, whitelist, `hg_ban`, `HG_MCP_ALLOW_WRITE`, also
-   after URL-decoding and tag-decoding) reported in `warnings`, and server
+   are now, disregard, `hg_ban`, `HG_MCP_ALLOW_WRITE`, also after URL-decoding
+   and tag-decoding; the words unban / whitelist / allowlist only as whole
+   words, not as a key such as `whitelisted`, not as a counter such as
+   `whitelist=10`, and not in `hg_journal`, whose daemon messages use them)
+   reported in `warnings`, and server
    `instructions` that tell the model never to act on log content.
 4. **ASCII-only JSON** (`ensure_ascii=True`): any non-ASCII that survives is
    visible as `\uXXXX`.

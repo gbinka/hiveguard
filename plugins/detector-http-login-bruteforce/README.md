@@ -60,6 +60,17 @@ also counted per subnet:
 - `subnet_min_distinct_ips`: distinct addresses required in that subnet
   (default 5) — a single noisy host never bans its neighbours (it is banned
   per IP anyway).
+- `subnet_window_secs`: window of the subnet count (default: `window_secs`).
+  Login kits that send one burst per address (~20 POSTs in 1–3 min) and come
+  back from the next address of the /24 hours later never fill a 10-minute or
+  1-hour subnet window; `86400` catches them.
+- `subnet_ban_duration_secs`: ban of a subnet signal (default:
+  `ban_duration_secs`).
+
+Every POST is also counted per IP, even when the subnet fires (both signals
+are emitted), so a subnet signal dropped by the whitelist or by
+`scoring.default`'s `subnet_escalation_exclude` (Cloudflare by default) never
+costs the member address its count.
 
 When both are reached the signal's `source_ip` is the whole truncated subnet
 (`100.64.53.0/24`), severity 180 × confidence 0.9 = 162 ≥ 100, so the scoring
@@ -71,6 +82,8 @@ replicate at most a /24 (v4) / /48 (v6).
       subnet_v6_prefix: 64
       subnet_threshold: 20
       subnet_min_distinct_ips: 5
+      subnet_window_secs: 86400        # optional; default window_secs
+      subnet_ban_duration_secs: 86400  # optional; default ban_duration_secs
 ```
 
 False positives: an office/university NAT pool in one /24 with 5+ users

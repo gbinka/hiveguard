@@ -152,6 +152,10 @@ def nft_state(document, prerouting=False):
         if rule and rule.get("family") == "inet" and rule.get("table") == TABLE:
             require(rule.get("chain") in CHAINS, "nft rule outside the managed chains")
             rules[rule["chain"]].append(rule)
+    # enforcer.nftables accept_outbound_replies: one exact accept rule first in input.
+    replies = [i for i, r in enumerate(rules["input"]) if is_outbound_reply_rule(r)]
+    require(replies in ([], [0]), "nft outbound-reply accept rule duplicated or not first in input")
+    rules["input"] = rules["input"][len(replies):]
     require(seen_sets == set(SETS), "nft is missing one or more managed sets")
     require(("prerouting" in chains) == bool(prerouting),
             "nft prerouting chain presence does not match enforcer.nftables prerouting_hook")
@@ -179,6 +183,20 @@ def nft_state(document, prerouting=False):
             matched_sets.append(set_name)
         require(set(matched_sets) == set(SETS), "nft drop rules are duplicated or missing")
     return {version: merge_intervals(values) for version, values in intervals.items()}
+
+
+def is_outbound_reply_rule(rule):
+    """`ct state established,related ct direction reply accept` (see upgrade.py)."""
+    expr = rule.get("expr", [])
+    if len(expr) != 3 or expr[2] != {"accept": None}:
+        return False
+    state, direction = expr[0].get("match", {}), expr[1].get("match", {})
+    right = state.get("right")
+    if isinstance(right, dict):
+        right = right.get("set")
+    return (state.get("left") == {"ct": {"key": "state"}} and state.get("op") in ("in", "==")
+            and isinstance(right, list) and sorted(right) == ["established", "related"]
+            and direction == {"op": "==", "left": {"ct": {"key": "direction"}}, "right": "reply"})
 
 
 def missing_coverage(bans, coverage, now):

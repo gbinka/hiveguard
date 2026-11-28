@@ -13,6 +13,9 @@ pub struct RateLimiter {
     entries: HashMap<String, Vec<DateTime<Utc>>>,
     /// Maximum number of distinct keys to track (prevents OOM from peer flood).
     max_keys: usize,
+    /// Last time a rejection was logged; rejections are logged at most once
+    /// per window so a flooding peer cannot flood the journal.
+    last_warn: Option<DateTime<Utc>>,
 }
 
 /// Default maximum number of distinct keys in the rate limiter.
@@ -26,6 +29,7 @@ impl RateLimiter {
             window,
             entries: HashMap::new(),
             max_keys: DEFAULT_MAX_KEYS,
+            last_warn: None,
         }
     }
 
@@ -40,6 +44,10 @@ impl RateLimiter {
             self.cleanup();
             // If still at capacity after cleanup, reject new keys
             if self.entries.len() >= self.max_keys {
+                if self.last_warn.is_some_and(|t| t > cutoff) {
+                    return false;
+                }
+                self.last_warn = Some(now);
                 warn!(
                     key = key,
                     max_keys = self.max_keys,
@@ -55,7 +63,14 @@ impl RateLimiter {
         timestamps.retain(|t| *t > cutoff);
 
         if timestamps.len() >= self.max_per_window {
-            warn!(key = key, limit = self.max_per_window, "Rate limit exceeded");
+            if self.last_warn.is_none_or(|t| t <= cutoff) {
+                self.last_warn = Some(now);
+                warn!(
+                    key = key,
+                    limit = self.max_per_window,
+                    "Rate limit exceeded (further rejections suppressed for one window)"
+                );
+            }
             return false;
         }
 

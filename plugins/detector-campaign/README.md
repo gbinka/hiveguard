@@ -25,7 +25,10 @@ When one fingerprint reaches `min_distinct_ips` distinct IPs **and**
 - every IP seen in the window is banned retroactively (`retro_ban`, at most
   `max_retro_bans`, drained `retro_batch` per processed event so a 400-IP
   campaign does not stall the pipeline with 400 consecutive nft syncs);
-- every new IP with that fingerprint is banned on its first hit while hot.
+- every new IP with that fingerprint is banned on its first hit while hot —
+  with the full `ban_duration_secs` for a *tool* fingerprint (`Goosee-Audit/1.0`,
+  `python-requests/…`, empty UA), see "shared fingerprints" below for stock
+  browser User-Agents and the vhost key.
 
 Bans are host-scoped (`/32`, `/128`) — never subnets. Signal severity 200 ×
 confidence 0.9 = 180, i.e. one signal is enough for `scoring.default`
@@ -38,11 +41,32 @@ Protections against false positives:
   `Googlebot, bingbot, Jetpack, WordPress/, UptimeRobot`
   (`WordPress/` = the site's own loopback / cron). `extra_ignore_user_agents`
   appends without retyping the defaults — add your own uptime monitor's UA there.
+  Since 2026-11 a match only exempts a **verified** source: when the event
+  carries the GeoIP ASN (`cti.geoip`, metadata `geo_asn`), the ASN must be in
+  `ignore_user_agents_asns` (default `15169` Google, `8075` Microsoft, `13238`
+  Yandex, `714` Apple, `2635` Automattic/Jetpack); a copied `Jetpack` UA from a
+  hosting ASN is counted like any other. An empty `ignore_user_agents_asns`
+  restores the plain substring match. Without GeoIP enrichment nothing can be verified, so by default
+  (`ignore_user_agents_unverified: true`) the substring alone still exempts —
+  the list then remains a bypass for anybody who copies the string. Enable
+  `cti.geoip` (ASN database) to close it, or set
+  `ignore_user_agents_unverified: false` where no listed service is used.
+  Services outside those ASNs (UptimeRobot, your own monitor) need their ASN
+  added to `ignore_user_agents_asns`, or their addresses in the whitelist.
 - `ignore_vhosts`: vhosts never counted.
-- While a campaign keyed on a very common browser UA is hot, a real user with
-  that exact UA who *fails* a login would be banned too — keep
-  `min_distinct_ips` well above the number of distinct people failing a login
-  in `window_secs` across all your sites.
+- **Shared fingerprints** (since 2026-11). A failed WordPress login answers
+  `200` like an attack, and since Chrome's UA reduction millions of real users
+  send byte-identical browser strings. While a campaign keyed on such a string
+  (`Mozilla/5.0 (…) … Chrome/…|Firefox/…|Safari/…|Edg/…|OPR/…`) — or any vhost
+  key — is hot, a participant seen fewer than `participant_min_requests`
+  (default 2) times in the window gets only `single_hit_ban_secs` (default
+  3600, capped at `ban_duration_secs`); its next attempt during the hot period
+  (e.g. after that short ban expired) gets the full `ban_duration_secs`. The
+  same grading applies to retro bans. A real user who mistypes a password once
+  therefore loses at most an hour, and an attacker can no longer turn a hot
+  browser fingerprint into 24 h replicated bans of ordinary visitors with one
+  failed login each. Tool fingerprints keep the full ban on the first hit.
+  `participant_min_requests: 1` restores the old behaviour.
 
 Memory: `max_keys` fingerprints (LRU-ish eviction, hot keys kept), each with at
 most `max_hits_per_key` remembered hits; flagged sets ≤ 50k IPs per campaign;
@@ -62,6 +86,10 @@ plugins:
       hot_secs: 21600                            # default (6 h)
       ban_duration_secs: 86400                   # default (24 h, still replicates to peers)
       extra_ignore_user_agents: []
+      ignore_user_agents_asns: [15169, 8075, 13238, 714, 2635]  # default; [] = no ASN check
+      ignore_user_agents_unverified: true        # default; false = no exemption without geo_asn
+      participant_min_requests: 2                # default; 1 = full ban on first hit (old)
+      single_hit_ban_secs: 3600                  # default; shared-fingerprint single attempt
       ignore_vhosts: []
       ignore_redirects: true
       vhost_min_distinct_ips: 0                  # 0 = off
@@ -73,6 +101,10 @@ plugins:
 ```
 
 All keys are optional. `ignore_user_agents` *replaces* the default list.
+`ignore_user_agents_asns`, `ignore_user_agents_unverified`,
+`participant_min_requests` and `single_hit_ban_secs` exist since 2026-11: an
+older binary rejects them (unknown key → daemon exits with code 1), so deploy
+the binary before the config.
 
 ## Pipeline contract
 

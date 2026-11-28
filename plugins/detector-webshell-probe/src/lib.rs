@@ -24,6 +24,10 @@ struct Config {
     ignore_user_agents: Option<Vec<String>>,
     #[serde(default)]
     extra_ignore_user_agents: Vec<String>,
+    /// ASNs that verify an ignore_user_agents match (empty list = no check).
+    ignore_user_agents_asns: Option<Vec<u32>>,
+    /// Honour an ignore_user_agents match on events without `geo_asn`.
+    ignore_user_agents_unverified: Option<bool>,
     ignore_vhosts: Option<Vec<String>>,
     shared_path_min_ips: Option<usize>,
     /// How long campaign paths / signalled IPs count for the shared bonus.
@@ -82,6 +86,12 @@ impl WebshellProbePlugin {
                 .unwrap_or(d.ban_duration),
             legit_paths: legit,
             ignore_user_agents: ignore_ua,
+            ignore_user_agents_asns: cfg
+                .ignore_user_agents_asns
+                .unwrap_or(d.ignore_user_agents_asns),
+            ignore_user_agents_unverified: cfg
+                .ignore_user_agents_unverified
+                .unwrap_or(d.ignore_user_agents_unverified),
             ignore_vhosts: cfg.ignore_vhosts.unwrap_or(d.ignore_vhosts),
             shared_path_min_ips: cfg.shared_path_min_ips.unwrap_or(d.shared_path_min_ips),
             shared_path_memory: cfg
@@ -208,6 +218,8 @@ mod tests {
                 "extra_legit_paths": ["/stats/awstats.php"],
                 "ignore_user_agents": ["Googlebot", "bingbot"],
                 "extra_ignore_user_agents": ["site-monitor"],
+                "ignore_user_agents_asns": [15169, 8075],
+                "ignore_user_agents_unverified": true,
                 "ignore_vhosts": ["legacy.example"],
                 "shared_path_min_ips": 3,
                 "shared_path_memory_secs": 259200,
@@ -269,6 +281,16 @@ mod tests {
             validate_against_schema(schema, &serde_json::json!({ "shared_path_memory": 1 }))
                 .is_err()
         );
+        validate_against_schema(
+            schema,
+            &serde_json::json!({ "ignore_user_agents_asns": [], "ignore_user_agents_unverified": false }),
+        )
+        .unwrap();
+        assert!(validate_against_schema(
+            schema,
+            &serde_json::json!({ "ignore_user_agents_asns": [0] })
+        )
+        .is_err());
     }
 
     #[tokio::test]

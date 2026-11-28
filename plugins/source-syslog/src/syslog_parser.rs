@@ -177,27 +177,31 @@ fn parse_structured_data(input: &str) -> (Vec<StructuredDataElement>, &str) {
             }
             rest = &rest[1..];
 
+            // Collect raw bytes and decode once at the end: pushing single
+            // bytes as `char` would mangle multi-byte UTF-8 into Latin-1.
+            // Dropping an escaping backslash (ASCII) keeps the bytes valid
+            // UTF-8, and `"` is ASCII, so `consumed` is always a char boundary.
             let bytes = rest.as_bytes();
-            let mut value = String::new();
+            let mut value = Vec::new();
             let mut idx = 0usize;
             let consumed = loop {
                 if idx >= bytes.len() {
-                    break idx;
+                    break bytes.len();
                 }
                 match bytes[idx] {
                     b'\\' if idx + 1 < bytes.len() => {
-                        value.push(bytes[idx + 1] as char);
+                        value.push(bytes[idx + 1]);
                         idx += 2;
                     }
                     b'"' => break idx + 1,
                     byte => {
-                        value.push(byte as char);
+                        value.push(byte);
                         idx += 1;
                     }
                 }
             };
-            rest = &rest[consumed..];
-            params.push((param_name, value));
+            rest = rest.get(consumed..).unwrap_or("");
+            params.push((param_name, String::from_utf8_lossy(&value).into_owned()));
         }
 
         if rest.starts_with(']') {
@@ -241,17 +245,23 @@ pub fn parse_rfc3164(input: &str) -> Option<SyslogMessage> {
     if rest.len() < 16 {
         return None;
     }
-    let ts_str = &rest[..15];
+    // The timestamp is 15 bytes ("Mmm dd hh:mm:ss"). A multi-byte character
+    // straddling byte 15 means this is not a valid RFC 3164 header; slicing
+    // with `[..15]` would panic there (A-07), so reject the line instead.
+    let ts_str = rest.get(..15)?;
     let timestamp = parse_rfc3164_timestamp(ts_str);
-    let rest = rest[15..].trim_start_matches(' ');
+    let rest = rest.get(15..)?.trim_start_matches(' ');
     let (hostname_str, rest) = split_sp(rest)?;
     let hostname = Some(hostname_str.to_string());
     let colon_pos = rest.find(':')?;
     let tag_part = &rest[..colon_pos];
     let (app_name, procid) = if let Some(bracket) = tag_part.find('[') {
         let app = &tag_part[..bracket];
-        let pid_end = tag_part.find(']').unwrap_or(tag_part.len());
-        let pid = &tag_part[bracket + 1..pid_end];
+        // Look for the closing bracket only after the opening one: a tag like
+        // `a]b[` would otherwise give `pid_end < bracket + 1` and panic (A-07).
+        let pid_start = bracket + 1;
+        let pid_end = tag_part[pid_start..].find(']').map_or(tag_part.len(), |p| pid_start + p);
+        let pid = &tag_part[pid_start..pid_end];
         (
             if app.is_empty() { None } else { Some(app.to_string()) },
             if pid.is_empty() { None } else { Some(pid.to_string()) },
@@ -340,6 +350,137 @@ mod tests {
         let msg = parse_syslog("<34>Oct 11 22:14:15 mymachine su[100]: test message").unwrap();
         assert_eq!(msg.app_name.as_deref(), Some("su"));
         assert!(msg.message.contains("test message"));
+    }
+
+    // ── A-07 regressions: crafted lines must never panic ──────────────────
+
+    #[test]
+    fn rfc3164_tag_with_reversed_brackets_does_not_panic() {
+        let msg = parse_syslog("<13>Oct 11 22:14:15 h a]b[: x").unwrap();
+        assert_eq!(msg.hostname.as_deref(), Some("h"));
+        assert_eq!(msg.app_name.as_deref(), Some("a]b"));
+        assert_eq!(msg.procid, None);
+        assert_eq!(msg.message, "x");
+
+        let msg = parse_rfc3164("<13>Oct 11 22:14:15 h a]b[42]: x").unwrap();
+        assert_eq!(msg.app_name.as_deref(), Some("a]b"));
+        assert_eq!(msg.procid.as_deref(), Some("42"));
+
+        let msg = parse_rfc3164("<13>Oct 11 22:14:15 h ]]a[: x").unwrap();
+        assert_eq!(msg.app_name.as_deref(), Some("]]a"));
+        assert_eq!(msg.procid, None);
+    }
+
+    #[test]
+    fn rfc3164_unclosed_pid_bracket_takes_rest_of_tag() {
+        let msg = parse_rfc3164("<13>Oct 11 22:14:15 h su[100: x").unwrap();
+        assert_eq!(msg.app_name.as_deref(), Some("su"));
+        assert_eq!(msg.procid.as_deref(), Some("100"));
+    }
+
+    #[test]
+    fn rfc3164_multibyte_char_across_timestamp_boundary_does_not_panic() {
+        // 'ż' is two bytes; at byte offset 14 it straddles the 15-byte timestamp.
+        let line = "<13>Oct 11 22:14:1ż h app: x";
+        assert!(!line[4..].is_char_boundary(15));
+        assert!(parse_rfc3164(line).is_none());
+        assert!(parse_syslog(line).is_none());
+    }
+
+    #[test]
+    fn rfc3164_multibyte_char_at_every_offset_does_not_panic() {
+        let base = "<13>Oct 11 22:14:15 host su[100]: message body";
+        for ch in ['ż', '€', '😀'] {
+            for pos in 0..=base.len() {
+                if !base.is_char_boundary(pos) {
+                    continue;
+                }
+                let mut line = String::from(&base[..pos]);
+                line.push(ch);
+                line.push_str(&base[pos..]);
+                let _ = parse_syslog(&line);
+                // Replacing instead of inserting keeps the length fixed so the
+                // multi-byte char lands on the 15-byte timestamp boundary too.
+                let mut replaced = String::from(&base[..pos]);
+                replaced.push(ch);
+                if let Some(tail) = base.get(pos + 1..) {
+                    replaced.push_str(tail);
+                }
+                let _ = parse_syslog(&replaced);
+            }
+        }
+    }
+
+    #[test]
+    fn rfc3164_valid_line_with_multibyte_hostname_and_message() {
+        let msg = parse_syslog("<34>Oct 11 22:14:15 hóst sshd[7]: zażółć gęślą").unwrap();
+        assert_eq!(msg.hostname.as_deref(), Some("hóst"));
+        assert_eq!(msg.procid.as_deref(), Some("7"));
+        assert_eq!(msg.message, "zażółć gęślą");
+    }
+
+    #[test]
+    fn rfc5424_structured_data_keeps_utf8_values() {
+        let msg = parse_syslog(r#"<14>1 2024-01-01T00:00:00Z host app 1 ID [ex@1 a="zażółć" b="x\ż\"y"] msg"#).unwrap();
+        assert_eq!(msg.structured_data.len(), 1);
+        let params = &msg.structured_data[0].params;
+        assert_eq!(params[0], ("a".to_string(), "zażółć".to_string()));
+        assert_eq!(params[1], ("b".to_string(), "xż\"y".to_string()));
+        assert_eq!(msg.message, "msg");
+    }
+
+    #[test]
+    fn rfc5424_unterminated_structured_data_does_not_panic() {
+        for line in [
+            "<14>1 - h a p m [x",
+            "<14>1 - h a p m [x a=\"",
+            "<14>1 - h a p m [x a=\"\\",
+            "<14>1 - h a p m [x a=\"ż\\",
+            "<14>1 - h a p m [x a=\"\\ż",
+            "<14>1 - h a p m [x a=ż",
+            "<14>1 - h a p m [ż ż=\"ż\"",
+        ] {
+            let _ = parse_syslog(line);
+        }
+    }
+
+    /// Deterministic pseudo-random inputs (no `proptest` in this crate, build
+    /// is offline): syslog-shaped prefixes followed by tokens that stress the
+    /// slicing code paths (brackets, colons, quotes, escapes, multi-byte chars).
+    #[test]
+    fn random_inputs_never_panic() {
+        const PREFIXES: &[&str] = &[
+            "<13>",
+            "<13>Oct 11 22:14:1",
+            "<13>Oct 11 22:14:15 ",
+            "<13>Oct 11 22:14:15 h ",
+            "<14>1 ",
+            "<14>1 2024-01-01T00:00:00Z h a p m ",
+            "<14>1 - - - - - [",
+            "",
+        ];
+        const TOKENS: &[&str] = &[
+            "[", "]", ":", " ", "\"", "\\", "=", "<", ">", "-", "1", "9", "a", "Oct", "ż", "€", "😀", "\u{0}", "\n",
+        ];
+        let mut state: u64 = 0x9E37_79B9_7F4A_7C15;
+        let mut next = move || {
+            state ^= state << 13;
+            state ^= state >> 7;
+            state ^= state << 17;
+            state
+        };
+        for _ in 0..200_000 {
+            let mut line = String::from(PREFIXES[(next() % PREFIXES.len() as u64) as usize]);
+            let n = next() % 24;
+            for _ in 0..n {
+                line.push_str(TOKENS[(next() % TOKENS.len() as u64) as usize]);
+            }
+            if let Some(msg) = parse_syslog(&line) {
+                let _ = extract_ip_from_message(&msg.message);
+            }
+            let _ = parse_rfc3164(&line);
+            let _ = parse_rfc5424(&line);
+        }
     }
 
     #[test]

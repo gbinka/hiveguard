@@ -48,6 +48,22 @@ class SimulatorTests(unittest.TestCase):
         with self.assertRaisesRegex(simulate.CheckFailed, "duplicated or missing"):
             simulate.nft_state(document)
 
+    def test_outbound_reply_rule_allowed_once_first_in_input(self):
+        reply = {"rule": {"family": "inet", "table": "hiveguard", "chain": "input", "expr": [
+            {"match": {"op": "in", "left": {"ct": {"key": "state"}}, "right": ["established", "related"]}},
+            {"match": {"op": "==", "left": {"ct": {"key": "direction"}}, "right": "reply"}},
+            {"accept": None}]}}
+        document = nft_document()
+        document["nftables"].insert(1, dict(reply))
+        self.assertEqual(simulate.nft_state(document), {4: [], 6: []})
+        document["nftables"].insert(1, dict(reply))
+        with self.assertRaisesRegex(simulate.CheckFailed, "outbound-reply"):
+            simulate.nft_state(document)
+        document = nft_document()
+        document["nftables"].append(dict(reply))
+        with self.assertRaisesRegex(simulate.CheckFailed, "outbound-reply"):
+            simulate.nft_state(document)
+
     def test_prerouting_chain_must_match_configured_layout(self):
         self.assertEqual(simulate.nft_state(nft_document(prerouting=True), True), {4: [], 6: []})
         with self.assertRaisesRegex(simulate.CheckFailed, "prerouting chain presence"):

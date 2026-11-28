@@ -37,3 +37,6 @@ __pycache__/
 # === Private operator notes (real hosts, users, IPs) — never commit ===
 README.local.md
 *.local.md
+
+# === Claude Code local state (agent worktrees, sessions) — never commit ===
+.claude/

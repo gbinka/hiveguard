@@ -1,5 +1,20 @@
 //! nginx access-log helpers shared by `source-file` and `source-syslog`.
 
+/// Regex of the nginx `combined` format (optionally followed by more
+/// fields, e.g. a trailing `"$host"`). Groups: 1 `$remote_addr`,
+/// 2 `$remote_user`, 3 `$time_local`, 4 `$request`, 5 `$status`,
+/// 6 `$body_bytes_sent`, 7 `$http_user_agent`.
+///
+/// `$remote_user` is whatever the client put into a Basic `Authorization`
+/// header: nginx escapes `"`, `\` and control bytes (`\x22`…) but not
+/// spaces, `[` or `]`. The field is therefore matched lazily up to the
+/// first ` [<time>] "` (the time itself contains no brackets) — since the
+/// user cannot contain a raw `"`, only the real timestamp is followed by the
+/// quoted request. A stricter `\S+` made every line with a spaced username
+/// (`"a b:pw"`) unparseable, i.e. invisible to all HTTP detectors.
+pub const COMBINED_PATTERN: &str =
+    r#"^([0-9a-fA-F.:]+) - (.*?) \[([^\[\]]+)\] "([^"]*)" (\d{3}) (\d+) "[^"]*" "([^"]*)""#;
+
 /// Extract the virtual host from the text that follows the `combined` part
 /// of an nginx access-log line.
 ///
@@ -60,6 +75,44 @@ pub fn split_request_line(request: &str) -> (String, String, String) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn combined(line: &str) -> Option<(String, String, String, String)> {
+        let re = regex::Regex::new(COMBINED_PATTERN).unwrap();
+        let c = re.captures(line)?;
+        Some((
+            c[2].to_string(),
+            c[3].to_string(),
+            c[4].to_string(),
+            c[7].to_string(),
+        ))
+    }
+
+    #[test]
+    fn combined_pattern_tolerates_odd_remote_users() {
+        let tail =
+            r#" [20/Nov/2026:10:00:00 +0000] "GET /admin/ HTTP/1.1" 401 179 "-" "Mozilla/5.0""#;
+        for user in [
+            "-",
+            "admin",
+            "a b",
+            "John Smith  jr",
+            r"x\x22y",                                   // escaped quote
+            "a]b [c",                                    // brackets
+            "u [01/Jan/2026:00:00:00 +0000] q",          // fake timestamp
+            "u [01/Jan/2026:00:00:00 +0000] \\x22GET /", // fake request start
+        ] {
+            let line = format!("100.64.90.1 - {user}{tail}");
+            let (u, ts, req, ua) = combined(&line).unwrap_or_else(|| panic!("{line}"));
+            assert_eq!(u, user);
+            assert_eq!(ts, "20/Nov/2026:10:00:00 +0000");
+            assert_eq!(req, "GET /admin/ HTTP/1.1");
+            assert_eq!(ua, "Mozilla/5.0");
+        }
+        // IPv6 and a trailing vhost field.
+        let line = r#"2001:db8::7 - a b [20/Nov/2026:10:00:00 +0000] "GET / HTTP/1.1" 401 0 "-" "UA" "panel.node-a.example.org""#;
+        assert_eq!(combined(line).unwrap().0, "a b");
+        assert!(combined("garbage").is_none());
+    }
 
     #[test]
     fn splits_normal_request_lines() {

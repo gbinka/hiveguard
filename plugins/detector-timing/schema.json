@@ -3,6 +3,8 @@
   "type": "object",
   "additionalProperties": false,
   "properties": {
+    "max_tracked_ips": { "type": "integer", "minimum": 1, "maximum": 10000000, "description": "Cap of sources tracked at once (memory bound). Sources idle longer than the window are swept; when full, new sources are not counted until room frees up (fail-open). Default 50000." },
+    "ipv6_prefix": { "type": "integer", "minimum": 0, "maximum": 128, "description": "IPv6 sources are counted (and banned) per this prefix (address rotation inside a /64). 0 or 128 = per address; otherwise 48..128. Default 64. IPv4 is always per address." },
     "window_secs": { "type": "integer", "minimum": 1, "maximum": 31536000 },
     "min_samples": { "type": "integer", "minimum": 1, "maximum": 1000000 },
     "stddev_threshold_ms": { "type": "number", "minimum": 0.0, "maximum": 1000000.0 }

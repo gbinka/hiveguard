@@ -46,6 +46,7 @@ use ipnet::IpNet;
 
 use crate::detector::Detector;
 use crate::detectors::netkey::{source_key, DEFAULT_IPV6_PREFIX};
+use crate::detectors::ua_ignore::{default_ignore_user_agent_asns, UaIgnore};
 use crate::http_path::normalize_path;
 use crate::models::{Action, DetectionSignal, EventType, NormalizedEvent};
 
@@ -65,8 +66,14 @@ pub struct WebshellProbeConfig {
     /// slash) = any path containing that segment; `/x.php` = exact path;
     /// `x.php` (no slash) = that basename at any depth outside `/wp-content/`.
     pub legit_paths: Vec<String>,
-    /// Case-insensitive User-Agent substrings never counted (crawlers).
+    /// Case-insensitive User-Agent substrings never counted (crawlers) —
+    /// only when the source is verified (see [`UaIgnore`]).
     pub ignore_user_agents: Vec<String>,
+    /// ASNs that verify an `ignore_user_agents` match (empty = no check).
+    pub ignore_user_agents_asns: Vec<u32>,
+    /// Honour an `ignore_user_agents` match when the event has no ASN
+    /// (GeoIP disabled), i.e. without verification.
+    pub ignore_user_agents_unverified: bool,
     /// Vhosts (exact, lower-case) never counted (e.g. a legacy PHP site).
     pub ignore_vhosts: Vec<String>,
     /// Bonus when that many other IPs probed the same path (0 = off).
@@ -123,6 +130,8 @@ impl Default for WebshellProbeConfig {
             ban_duration: Duration::from_secs(72 * 3600),
             legit_paths: default_legit_php_paths(),
             ignore_user_agents: default_webshell_ignore_user_agents(),
+            ignore_user_agents_asns: default_ignore_user_agent_asns(),
+            ignore_user_agents_unverified: true,
             ignore_vhosts: Vec::new(),
             shared_path_min_ips: 3,
             shared_path_memory: Duration::from_secs(72 * 3600),
@@ -212,7 +221,7 @@ struct Inner {
 pub struct WebshellProbeDetector {
     cfg: WebshellProbeConfig,
     legit: Vec<LegitRule>,
-    ignore_ua_lower: Vec<String>,
+    ua_ignore: UaIgnore,
     inner: Mutex<Inner>,
 }
 
@@ -303,12 +312,11 @@ impl WebshellProbeDetector {
                 }
             })
             .collect();
-        let ignore_ua_lower = cfg
-            .ignore_user_agents
-            .iter()
-            .map(|u| u.to_ascii_lowercase())
-            .filter(|u| !u.is_empty())
-            .collect();
+        let ua_ignore = UaIgnore::new(
+            &cfg.ignore_user_agents,
+            &cfg.ignore_user_agents_asns,
+            cfg.ignore_user_agents_unverified,
+        );
         cfg.ignore_vhosts = cfg
             .ignore_vhosts
             .iter()
@@ -320,7 +328,7 @@ impl WebshellProbeDetector {
         Self {
             cfg,
             legit,
-            ignore_ua_lower,
+            ua_ignore,
             inner: Mutex::new(Inner::default()),
         }
     }
@@ -417,15 +425,8 @@ impl Detector for WebshellProbeDetector {
             .get("user_agent")
             .map(String::as_str)
             .unwrap_or("");
-        if !self.ignore_ua_lower.is_empty() {
-            let lower = ua.to_ascii_lowercase();
-            if self
-                .ignore_ua_lower
-                .iter()
-                .any(|u| lower.contains(u.as_str()))
-            {
-                return None;
-            }
+        if self.ua_ignore.exempt(ua, event) {
+            return None;
         }
         if let Some(v) = event.metadata.get("vhost") {
             if !self.cfg.ignore_vhosts.is_empty()
@@ -791,6 +792,36 @@ mod tests {
             let gb = "Mozilla/5.0 (compatible; Googlebot/2.1; +http://www.google.com/bot.html)";
             assert!(d.process(&req("1.2.3.5", p, 404, gb, "a.pl", ts)).is_none());
         }
+    }
+
+    /// A-08: the crawler exemption needs the crawler's ASN when GeoIP
+    /// enrichment is present; a spoofed Googlebot UA from elsewhere counts.
+    #[test]
+    fn spoofed_crawler_ua_from_foreign_asn_is_counted() {
+        let d = WebshellProbeDetector::new();
+        let gb = "Mozilla/5.0 (compatible; Googlebot/2.1; +http://www.google.com/bot.html)";
+        let mut fired = false;
+        for (i, p) in PROBES.iter().enumerate() {
+            let ts = base() + chrono::Duration::seconds(i as i64);
+            let mut real = req("100.64.0.5", p, 404, gb, "a.pl", ts);
+            real.metadata.insert("geo_asn".into(), "15169".into());
+            assert!(d.process(&real).is_none(), "verified Googlebot ignored");
+            let mut fake = req("100.64.0.6", p, 404, gb, "a.pl", ts);
+            fake.metadata.insert("geo_asn".into(), "64496".into());
+            fired |= d.process(&fake).is_some();
+        }
+        assert!(fired, "spoofed Googlebot must be detected");
+        // GeoIP disabled + unverified matches refused → counted as well.
+        let d = WebshellProbeDetector::with_config(WebshellProbeConfig {
+            ignore_user_agents_unverified: false,
+            ..Default::default()
+        });
+        let fired = PROBES.iter().enumerate().any(|(i, p)| {
+            let ts = base() + chrono::Duration::seconds(i as i64);
+            d.process(&req("100.64.0.7", p, 404, gb, "a.pl", ts))
+                .is_some()
+        });
+        assert!(fired);
     }
 
     #[test]

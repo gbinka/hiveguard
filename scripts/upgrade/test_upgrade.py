@@ -53,6 +53,19 @@ def prerouting_rules(document):
     return [i for i, item in enumerate(document["nftables"]) if item.get("rule", {}).get("chain") == "prerouting"]
 
 
+class ResourceDropinTests(unittest.TestCase):
+    def test_dropin_matches_repository_unit(self):
+        # Every directive of the drop-in must be set identically in the
+        # repository unit, so a fresh install and an upgrade converge.
+        unit = (Path(__file__).resolve().parents[2] / "hiveguard.service").read_text().splitlines()
+        for line in upgrade.RESOURCE_DROPIN.splitlines():
+            if line.startswith("[") or line.startswith("CPUQuota="):
+                continue  # section headers; CPUQuota is host policy, not in the unit
+            self.assertIn(line, unit, line)
+        self.assertIn("RestrictAddressFamilies=AF_UNIX AF_INET AF_INET6 AF_NETLINK", upgrade.RESOURCE_DROPIN)
+        self.assertTrue(upgrade.RESOURCE_DROPIN.startswith("[Unit]\n"))
+
+
 class BanPreservationTests(unittest.TestCase):
     def test_missing_live_subject_is_rejected_even_if_another_subject_covers_it(self):
         with self.assertRaisesRegex(RuntimeError, "active bans disappeared"):
@@ -114,6 +127,31 @@ class FirewallGuardTests(unittest.TestCase):
         document["nftables"].append({"chain": {"family": "inet", "table": "hiveguard", "name": "administrator_rules"}})
         with self.assertRaisesRegex(RuntimeError, "Unexpected chain"):
             upgrade.inspect_nft(document)
+
+    def test_outbound_reply_rule_is_tolerated_only_first_and_once_in_input(self):
+        reply = {"rule": {"family": "inet", "table": "hiveguard", "chain": "input", "expr": [
+            {"match": {"op": "in", "left": {"ct": {"key": "state"}}, "right": ["established", "related"]}},
+            {"match": {"op": "==", "left": {"ct": {"key": "direction"}}, "right": "reply"}},
+            {"accept": None}]}}
+        nets = [ipaddress.ip_network("192.0.2.1/32")]
+        document = nft_fixture(nets)
+        first_rule = next(i for i, item in enumerate(document["nftables"]) if "rule" in item)
+        document["nftables"].insert(first_rule, copy.deepcopy(reply))
+        self.assertEqual(upgrade.inspect_nft(document, exactly_six=True), nets)
+        # Older nft JSON may encode the state list as an anonymous set.
+        alt = copy.deepcopy(document)
+        alt["nftables"][first_rule]["rule"]["expr"][0]["match"]["right"] = {"set": ["related", "established"]}
+        self.assertEqual(upgrade.inspect_nft(alt, exactly_six=True), nets)
+        for mutate in (
+                lambda d: d["nftables"].insert(first_rule, copy.deepcopy(reply)),  # duplicated
+                lambda d: d["nftables"].append(d["nftables"].pop(first_rule)),  # after drops
+                lambda d: d["nftables"][first_rule]["rule"].update(chain="prerouting"),
+                lambda d: d["nftables"][first_rule]["rule"]["expr"][1]["match"].update(right="original"),
+                lambda d: d["nftables"][first_rule]["rule"]["expr"][0]["match"].update(right=["established", "new"])):
+            bad = copy.deepcopy(document)
+            mutate(bad)
+            with self.assertRaises(RuntimeError):
+                upgrade.inspect_nft(bad)
 
     def test_kernel_only_guard_checks_whole_ranges_and_both_families(self):
         report = {"bans": [ban("192.0.2.0/25"), ban("192.0.2.128/25"), ban("2001:db8::/64")]}

@@ -33,6 +33,19 @@ sees a sample of each scan; a short window with a high threshold (the old
 from DNS/HTTPS servers (to random ephemeral ports) can look like scans.
 - `ban_duration_secs`: suggested ban duration in seconds.
 
+### Spoofable evidence: short, local-only bans
+
+A `[UFW BLOCK]` line needs no handshake, so its `SRC=` can be forged by
+anyone who can send packets with a fake source address. With the default
+`scoring.default` settings (`unverified_source_detectors: [port_scan,
+port_scan_slow]`) a ban that rests only on this detector's signals is capped
+at 1 h whatever `ban_duration_secs` / `long_ban_duration_secs` say, never
+counts for repeat offences or subnet escalation, and is not replicated to the
+cluster (`trust.local_only_detectors`). When the same source also has
+verified evidence (nginx, sshd) that bans on its own, that evidence alone
+decides the ban. The configured durations apply as such only with
+`unverified_source_detectors: []` (or `unverified_source_max_ban_secs: 0`).
+
 ### Long-window ("slow scan") tier
 
 Scanners that probe a couple of ports per 10 minutes for a whole day (one

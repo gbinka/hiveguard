@@ -25,6 +25,11 @@ pub struct NginxEvent {
     pub status_code: u16,
     pub body_bytes_sent: u64,
     pub user_agent: String,
+    /// `$remote_user` (`-` when not authenticated).
+    pub remote_user: String,
+    /// Virtual host from an extra trailing quoted field (`... "$http_user_agent" "$host"`),
+    /// lower-cased; `None` when absent, empty or `-`.
+    pub vhost: Option<String>,
     pub raw_line: String,
 }
 
@@ -43,10 +48,10 @@ impl NginxPattern {
     pub fn new() -> Self {
         // Nginx combined log format:
         // $remote_addr - $remote_user [$time_local] "$request" $status $body_bytes_sent "$http_referer" "$http_user_agent"
+        // Shared with source-file / source-syslog: `$remote_user` may contain
+        // spaces and brackets (audit A-01), see `COMBINED_PATTERN`.
         Self {
-            combined: Regex::new(
-                r#"^([0-9a-fA-F.:]+) - [^\s]+ \[([^\]]+)\] "([^"]*)" (\d{3}) (\d+) "[^"]*" "([^"]*)""#
-            ).unwrap(),
+            combined: Regex::new(hiveguard_plugin_utils::nginx::COMBINED_PATTERN).unwrap(),
         }
     }
 }
@@ -81,13 +86,13 @@ pub fn parse_nginx_line(line: &str, pattern: &NginxPattern) -> Option<NginxEvent
         }
     };
 
-    let timestamp = parse_nginx_timestamp(&caps[2]).unwrap_or_else(Utc::now);
+    let timestamp = parse_nginx_timestamp(&caps[3]).unwrap_or_else(Utc::now);
 
     // Malformed request lines (`""`, `"-"`, TLS garbage) yield method "-"
     // and an empty path instead of being dropped (same as source-file).
-    let (method, path, protocol) = hiveguard_plugin_utils::nginx::split_request_line(&caps[3]);
+    let (method, path, protocol) = hiveguard_plugin_utils::nginx::split_request_line(&caps[4]);
 
-    let status_code: u16 = match caps[4].parse() {
+    let status_code: u16 = match caps[5].parse() {
         Ok(s) => s,
         Err(_) => {
             warn!(line = line, "Failed to parse status code");
@@ -95,8 +100,10 @@ pub fn parse_nginx_line(line: &str, pattern: &NginxPattern) -> Option<NginxEvent
         }
     };
 
-    let body_bytes_sent: u64 = caps[5].parse().unwrap_or(0);
-    let user_agent = caps[6].to_string();
+    let body_bytes_sent: u64 = caps[6].parse().unwrap_or(0);
+    let user_agent = caps[7].to_string();
+    let remote_user = caps[2].to_string();
+    let vhost = hiveguard_plugin_utils::nginx::trailing_vhost(&line[caps.get(0)?.end()..]);
 
     Some(NginxEvent {
         source_ip,
@@ -107,6 +114,8 @@ pub fn parse_nginx_line(line: &str, pattern: &NginxPattern) -> Option<NginxEvent
         status_code,
         body_bytes_sent,
         user_agent,
+        remote_user,
+        vhost,
         raw_line: line.to_string(),
     })
 }
@@ -120,6 +129,9 @@ pub fn nginx_event_to_normalized(event: NginxEvent) -> NormalizedEvent {
     metadata.insert("method".to_string(), event.method);
     metadata.insert("user_agent".to_string(), event.user_agent);
     metadata.insert("status_code".to_string(), event.status_code.to_string());
+    if let Some(vhost) = event.vhost {
+        metadata.insert("vhost".to_string(), vhost);
+    }
 
     NormalizedEvent {
         timestamp: event.timestamp,
@@ -316,6 +328,41 @@ mod tests {
     }
 
     #[test]
+    fn test_remote_user_with_space_and_brackets() {
+        // A-01: Basic-auth user names with spaces / brackets must not make
+        // the line unparseable.
+        for user in ["a b", "x]y", "[z", "q [w] e"] {
+            let line = format!(
+                r#"203.0.113.7 - {user} [08/Apr/2026:14:20:20 +0000] "GET /admin HTTP/1.1" 401 12 "-" "curl/8""#
+            );
+            let event = parse_nginx_line(&line, &NginxPattern::new()).expect(user);
+            assert_eq!(event.remote_user, user);
+            assert_eq!(event.status_code, 401);
+            assert_eq!(event.path, "/admin");
+            assert_eq!(event.user_agent, "curl/8");
+        }
+    }
+
+    #[test]
+    fn test_parse_remote_user_and_trailing_vhost() {
+        let line = r#"203.0.113.7 - alice [08/Apr/2026:14:20:20 +0000] "GET /admin HTTP/1.1" 401 12 "-" "curl/8" "Shop.Example.ORG""#;
+        let event = parse_nginx_line(line, &pattern()).unwrap();
+        assert_eq!(event.remote_user, "alice");
+        assert_eq!(event.vhost.as_deref(), Some("shop.example.org"));
+        let normalized = nginx_event_to_normalized(event);
+        assert_eq!(
+            normalized.metadata.get("vhost").unwrap(),
+            "shop.example.org"
+        );
+
+        let plain =
+            r#"203.0.113.7 - - [08/Apr/2026:14:20:20 +0000] "GET / HTTP/1.1" 200 12 "-" "curl/8""#;
+        let event = parse_nginx_line(plain, &pattern()).unwrap();
+        assert_eq!(event.remote_user, "-");
+        assert!(event.vhost.is_none());
+    }
+
+    #[test]
     fn test_parse_wp_login() {
         let line = r#"172.16.0.100 - - [08/Apr/2026:14:20:20 +0000] "GET /wp-login.php HTTP/1.1" 404 4567 "-" "Mozilla/5.0 (Windows NT 6.1; WOW64; rv:40.0) Gecko/20100101 Firefox/40.1""#;
         let event = parse_nginx_line(line, &pattern()).unwrap();
@@ -442,6 +489,8 @@ mod tests {
             status_code: 403,
             body_bytes_sent: 289,
             user_agent: "Nikto/2.1.6".to_string(),
+            remote_user: "-".to_string(),
+            vhost: None,
             raw_line: "test line".to_string(),
         };
         let normalized = nginx_event_to_normalized(event);
@@ -465,6 +514,8 @@ mod tests {
             status_code: 502,
             body_bytes_sent: 0,
             user_agent: "webhookd/1.0".to_string(),
+            remote_user: "-".to_string(),
+            vhost: None,
             raw_line: "test line".to_string(),
         };
         let normalized = nginx_event_to_normalized(event);
@@ -483,6 +534,8 @@ mod tests {
             status_code: 200,
             body_bytes_sent: 5123,
             user_agent: "Mozilla/5.0".to_string(),
+            remote_user: "-".to_string(),
+            vhost: None,
             raw_line: "test line".to_string(),
         };
         let normalized = nginx_event_to_normalized(event);
@@ -596,6 +649,8 @@ mod tests {
             status_code: 403,
             body_bytes_sent: 250,
             user_agent: "test-agent".to_string(),
+            remote_user: "-".to_string(),
+            vhost: None,
             raw_line: "test".to_string(),
         };
         let normalized = nginx_event_to_normalized(event);
