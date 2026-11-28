@@ -477,6 +477,10 @@ impl Pipeline {
                                 severity: ban_severity,
                                 reason: ban_reason.clone(),
                                 geo: ban_geo.clone(),
+                                detector: Some(sig.provider.to_string()),
+                                // CTI bans repeat someone else's verdict: no
+                                // local evidence (reporters must not echo them).
+                                evidence: Vec::new(),
                             });
                         }
                         // Fan-out CTI ban to all SIEM sink plugins.
@@ -605,7 +609,8 @@ impl Pipeline {
                     decisions.push((followup, name));
                 }
 
-                for (decision, detector_name) in decisions {
+                for (mut decision, detector_name) in decisions {
+                    let ban_evidence = std::mem::take(&mut decision.evidence);
                     let mut ban_record = decision_to_record(decision);
                     // Attach GeoIP enrichment to the ban record — only when the
                     // ban is about this event's source (campaign detectors can
@@ -635,6 +640,10 @@ impl Pipeline {
                     let ban_severity = ban_record.severity;
                     let ban_reason = ban_record.reason.clone();
                     let ban_geo = ban_record.geo_info.clone();
+                    let ban_attributed_to = match &ban_record.source {
+                        BanSource::LocalDetector(n) => n.clone(),
+                        _ => detector_name.clone(),
+                    };
                     // Compute ban_duration for SIEM export before ban_record is moved
                     let ban_duration_str = match ban_record.expires_at {
                         None => "permanent".to_string(),
@@ -719,6 +728,8 @@ impl Pipeline {
                                 severity: ban_severity,
                                 reason: ban_reason,
                                 geo: ban_geo,
+                                detector: Some(ban_attributed_to),
+                                evidence: ban_evidence,
                             });
                         }
                     }

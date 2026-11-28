@@ -440,6 +440,8 @@ mod tests {
             severity: 200,
             reason: "test".into(),
             geo: None,
+            detector: None,
+            evidence: vec![],
         }
     }
 

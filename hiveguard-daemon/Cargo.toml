@@ -30,6 +30,7 @@ distribution-standard = [
     "source-syslog",
     "source-journald",
     "notifier-webhook",
+    "notifier-abuseipdb-report",
     "enforcer-observe",
     "cti-geoip",
     "ui-rest",
@@ -78,6 +79,7 @@ enforcer-observe    = ["dep:hiveguard-plugin-enforcer-observe"]
 
 # --- Notifiers -----------------------------------------------------------
 notifier-webhook = ["dep:hiveguard-plugin-notifier-webhook"]
+notifier-abuseipdb-report = ["dep:hiveguard-plugin-notifier-abuseipdb-report"]
 
 # --- SIEM sinks ----------------------------------------------------------
 sink-elastic = ["dep:hiveguard-plugin-sink-elastic"]
@@ -184,6 +186,7 @@ hiveguard-plugin-enforcer-cloudflare = { path = "../plugins/enforcer-cloudflare"
 hiveguard-plugin-enforcer-observe    = { path = "../plugins/enforcer-observe", optional = true }
 
 hiveguard-plugin-notifier-webhook = { path = "../plugins/notifier-webhook", optional = true }
+hiveguard-plugin-notifier-abuseipdb-report = { path = "../plugins/notifier-abuseipdb-report", optional = true }
 
 hiveguard-plugin-sink-elastic = { path = "../plugins/sink-elastic", optional = true }
 hiveguard-plugin-sink-splunk  = { path = "../plugins/sink-splunk", optional = true }

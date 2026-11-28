@@ -22,6 +22,7 @@ members = [
     # PREP phase — utilities + reference plugin.
     "hiveguard-plugin-utils",
     "plugins/notifier-webhook",
+    "plugins/notifier-abuseipdb-report",
     # Phase A3 — built-in detectors + scoring.
     "plugins/detector-ssh-bruteforce",
     "plugins/detector-path-probe",

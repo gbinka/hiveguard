@@ -11,6 +11,32 @@ use hiveguard_core::models::{BanSource, DetectionSignal};
 use crate::error::PluginResult;
 use crate::traits::Plugin;
 
+/// One detection signal that contributed to a [`BanDecision`], reduced to
+/// what downstream consumers (alerts, threat-intel reporters) need.
+///
+/// `reason` is the detector's own text and may quote request paths or user
+/// names: treat it as internal data, never publish it verbatim.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct SignalSummary {
+    /// Core detector name (`DetectionSignal::detector_name`, e.g. `path_probe`).
+    pub detector: String,
+    pub reason: String,
+    pub severity: u8,
+}
+
+impl SignalSummary {
+    /// Longest `reason` kept (characters); longer texts are cut.
+    pub const MAX_REASON_CHARS: usize = 300;
+
+    pub fn from_signal(s: &DetectionSignal) -> Self {
+        SignalSummary {
+            detector: s.detector_name.clone(),
+            reason: s.reason.chars().take(Self::MAX_REASON_CHARS).collect(),
+            severity: s.severity,
+        }
+    }
+}
+
 /// Output of a scoring engine — a concrete instruction to issue a ban.
 ///
 /// The pipeline takes this and writes the corresponding [`BanRecord`] into
@@ -44,6 +70,12 @@ pub struct BanDecision {
 
     /// Decision timestamp.
     pub timestamp: DateTime<Utc>,
+
+    /// The signals the decision was built from (deduplicated, at most a few
+    /// dozen). Empty when the engine does not track them (older engines,
+    /// subnet follow-ups).
+    #[serde(default)]
+    pub evidence: Vec<SignalSummary>,
 }
 
 /// Scoring engine — combines detection signals into ban decisions.

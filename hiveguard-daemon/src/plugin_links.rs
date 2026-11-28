@@ -48,6 +48,8 @@ extern crate hiveguard_plugin_enforcer_observe as _;
 // --- Notifiers -----------------------------------------------------------
 #[cfg(feature = "notifier-webhook")]
 extern crate hiveguard_plugin_notifier_webhook as _;
+#[cfg(feature = "notifier-abuseipdb-report")]
+extern crate hiveguard_plugin_notifier_abuseipdb_report as _;
 
 // --- SIEM sinks ----------------------------------------------------------
 #[cfg(feature = "sink-datadog")]

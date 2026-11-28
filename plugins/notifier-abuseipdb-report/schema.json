@@ -1,0 +1,115 @@
+{
+  "$schema": "http://json-schema.org/draft-07/schema#",
+  "title": "notifier.abuseipdb_report",
+  "description": "Reports high-confidence local bans to AbuseIPDB. Dry run by default; delayed; re-checked against the live ban store before sending.",
+  "type": "object",
+  "additionalProperties": false,
+  "properties": {
+    "dry_run": {
+      "type": "boolean",
+      "default": true,
+      "description": "true = never contact AbuseIPDB; every would-be report is appended to <data_dir>/reports.jsonl."
+    },
+    "api_key": {
+      "type": "string",
+      "description": "AbuseIPDB API key (required when dry_run is false). Use ${file:/path} or ${env:VAR}."
+    },
+    "api_url": {
+      "type": "string",
+      "default": "https://api.abuseipdb.com/api/v2/report",
+      "description": "Report endpoint (override for tests)."
+    },
+    "delay_secs": {
+      "type": "integer",
+      "minimum": 0,
+      "default": 3600,
+      "description": "Wait this long after the ban; report only if the ban is still active and the address is not whitelisted then."
+    },
+    "check_interval_secs": {
+      "type": "integer",
+      "minimum": 1,
+      "maximum": 3600,
+      "default": 60,
+      "description": "How often due reports are processed."
+    },
+    "report_cooldown_secs": {
+      "type": "integer",
+      "minimum": 0,
+      "default": 604800,
+      "description": "Do not report the same address again within this period."
+    },
+    "max_reports_per_day": {
+      "type": "integer",
+      "minimum": 0,
+      "default": 200,
+      "description": "Cap per UTC day (AbuseIPDB free plan: 1000)."
+    },
+    "control_socket": {
+      "type": "string",
+      "default": "/run/hiveguard/hiveguard.sock",
+      "description": "Daemon control socket used to re-check the ban and the whitelist."
+    },
+    "timeout_secs": {
+      "type": "integer",
+      "minimum": 1,
+      "maximum": 120,
+      "default": 15,
+      "description": "HTTP and control-socket timeout."
+    },
+    "comment_prefix": {
+      "type": "string",
+      "maxLength": 100,
+      "default": "HiveGuard",
+      "description": "Prefix of the report comment (the rest is the matched rules' labels)."
+    },
+    "rules": {
+      "type": "array",
+      "minItems": 1,
+      "description": "Replaces the built-in rules (honeypot; path_probe payloads; webshell_probe; SSH user spray / enumeration).",
+      "items": {
+        "type": "object",
+        "additionalProperties": false,
+        "required": [
+          "detector",
+          "categories",
+          "label"
+        ],
+        "properties": {
+          "detector": {
+            "type": "string",
+            "minLength": 1,
+            "description": "Core detector name, e.g. honeypot, path_probe, ssh_bruteforce."
+          },
+          "reason_contains": {
+            "type": "array",
+            "items": {
+              "type": "string"
+            },
+            "description": "Case-insensitive fragments of the signal reason (any). Empty = every signal of the detector."
+          },
+          "categories": {
+            "type": "array",
+            "minItems": 1,
+            "items": {
+              "type": "integer",
+              "minimum": 1,
+              "maximum": 23
+            },
+            "description": "AbuseIPDB category ids."
+          },
+          "label": {
+            "type": "string",
+            "minLength": 1,
+            "maxLength": 200,
+            "description": "Generic text sent in the comment — no paths or user names."
+          },
+          "sqli_category": {
+            "type": "boolean",
+            "default": false,
+            "description": "Add category 16 (SQL Injection) when the reason quotes an SQL pattern."
+          }
+        }
+      }
+    }
+  }
+}

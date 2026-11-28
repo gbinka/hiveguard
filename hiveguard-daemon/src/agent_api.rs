@@ -1521,6 +1521,7 @@ plugins:
         // (key, why it is not redacted as a whole)
         const REVIEWED_NOT_SECRET: &[(&str, &str)] = &[
             ("url", "endpoint URL; userinfo, credential query params and webhook token paths are redacted inline"),
+            ("api_url", "notifier.abuseipdb_report endpoint; the key travels in `api_key`, inline URL redaction applies"),
             ("preauth_threshold", "ssh pre-auth tier: a count, `auth` is part of `preauth`"),
             ("preauth_window_secs", "ssh pre-auth tier: a duration"),
             ("preauth_ban_duration_secs", "ssh pre-auth tier: a duration"),

@@ -2657,6 +2657,7 @@ dependencies = [
  "hiveguard-plugin-enforcer-ipset",
  "hiveguard-plugin-enforcer-nftables",
  "hiveguard-plugin-enforcer-observe",
+ "hiveguard-plugin-notifier-abuseipdb-report",
  "hiveguard-plugin-notifier-webhook",
  "hiveguard-plugin-scoring-default",
  "hiveguard-plugin-sink-datadog",
@@ -3121,6 +3122,25 @@ dependencies = [
  "serde",
  "tokio",
  "tracing",
+]
+
+[[package]]
+name = "hiveguard-plugin-notifier-abuseipdb-report"
+version = "0.1.0"
+dependencies = [
+ "async-trait",
+ "chrono",
+ "hiveguard-core",
+ "hiveguard-plugin-api",
+ "hiveguard-plugin-utils",
+ "ipnet",
+ "reqwest",
+ "serde",
+ "serde_json",
+ "tempfile",
+ "tokio",
+ "tracing",
+ "wiremock",
 ]
 
 [[package]]

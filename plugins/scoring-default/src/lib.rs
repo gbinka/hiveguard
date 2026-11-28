@@ -308,6 +308,27 @@ fn chrono_dur(d: Duration) -> chrono::Duration {
     chrono::Duration::from_std(d).unwrap_or(chrono::Duration::days(3650))
 }
 
+/// Contributing signals of a decision, deduplicated on (detector, reason)
+/// and capped at [`EVIDENCE_MAX`] (highest severity first).
+fn evidence_of(basis: &[&DetectionSignal]) -> Vec<SignalSummary> {
+    let mut out: Vec<SignalSummary> = Vec::new();
+    let mut sorted: Vec<&&DetectionSignal> = basis.iter().collect();
+    sorted.sort_by(|a, b| b.severity.cmp(&a.severity));
+    for s in sorted {
+        if out.len() >= EVIDENCE_MAX {
+            break;
+        }
+        let summary = SignalSummary::from_signal(s);
+        if !out.iter().any(|o| o.detector == summary.detector && o.reason == summary.reason) {
+            out.push(summary);
+        }
+    }
+    out
+}
+
+/// Most signals copied into [`BanDecision::evidence`].
+const EVIDENCE_MAX: usize = 16;
+
 fn fmt_secs(secs: u64) -> String {
     if secs >= 86_400 && secs.is_multiple_of(86_400) {
         format!("{}d", secs / 86_400)
@@ -554,6 +575,7 @@ impl DefaultScoringPlugin {
                 .max_by_key(|s| s.severity)
                 .map(|s| s.detector_name.clone())
         };
+        let evidence = evidence_of(&basis);
         drop(basis);
 
         let mut reason = format!(
@@ -584,6 +606,7 @@ impl DefaultScoringPlugin {
             evidence_hash: best_signal.evidence_hash,
             source,
             timestamp: now,
+            evidence,
         };
 
         if let Some(detector) = escalating_detector {
@@ -776,6 +799,9 @@ impl DefaultScoringPlugin {
             evidence_hash,
             source: BanSource::LocalDetector(SUBNET_ESCALATION_DETECTOR.to_string()),
             timestamp: now,
+            // A subnet follow-up summarises several host bans; their own
+            // decisions carried the evidence.
+            evidence: Vec::new(),
         };
         self.apply_recidive(&mut subnet_decision, now);
         Some(subnet_decision)
@@ -1031,6 +1057,27 @@ mod tests {
         plugin.record(make_signal("1.2.3.4", 60));
         let decision = plugin.evaluate("1.2.3.4".parse().unwrap());
         assert!(decision.is_some());
+    }
+
+    #[tokio::test]
+    async fn decision_carries_deduplicated_evidence_strongest_first() {
+        let plugin = DefaultScoringPlugin::create(test_ctx(), serde_json::json!({
+            "ban_severity_threshold": 100
+        }))
+        .await
+        .unwrap();
+        let mut probe = make_signal("1.2.3.4", 40);
+        probe.detector_name = "path_probe".into();
+        probe.reason = "Path probe: reconnaissance '/wp-json/wp/v2/users'".into();
+        let mut honeypot = make_signal("1.2.3.4", 90);
+        honeypot.detector_name = "honeypot".into();
+        honeypot.reason = "Honeypot path accessed: /backup.sql".into();
+        plugin.record(probe.clone());
+        plugin.record(probe);
+        plugin.record(honeypot);
+        let d = plugin.evaluate("1.2.3.4".parse().unwrap()).expect("ban");
+        let got: Vec<(&str, u8)> = d.evidence.iter().map(|e| (e.detector.as_str(), e.severity)).collect();
+        assert_eq!(got, vec![("honeypot", 90), ("path_probe", 40)], "deduplicated, highest severity first");
     }
 
     #[tokio::test]

@@ -190,7 +190,7 @@ fn event_context(event: &AlertEvent) -> HashMap<&'static str, String> {
     let mut ctx: HashMap<&'static str, String> = HashMap::new();
     ctx.insert("type", format!("{:?}", event.kind()));
     match event {
-        AlertEvent::IpBanned { ip, severity, reason, geo } => {
+        AlertEvent::IpBanned { ip, severity, reason, geo, .. } => {
             ctx.insert("ip", ip.to_string());
             ctx.insert("severity", severity.to_string());
             ctx.insert("reason", reason.clone());
@@ -305,6 +305,8 @@ mod tests {
             severity: 200,
             reason: "test".into(),
             geo: None,
+            detector: None,
+            evidence: vec![],
         };
         let payload = WebhookNotifier::build_payload(&cfg, &event).unwrap();
         assert_eq!(payload, "Banned 1.2.3.4/32 severity=200");

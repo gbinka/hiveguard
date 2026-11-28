@@ -577,6 +577,17 @@ plugins:
   # - id: notifier.webhook
   #   config:
   #     url: "https://example.com/hooks/hiveguard"
+  # Share high-confidence bans with AbuseIPDB (honeypot, exploit payloads,
+  # webshell probes, SSH user spray/enumeration). Dry run by default: would-be
+  # reports go to <data_dir>/plugins/notifier.abuseipdb_report/reports.jsonl.
+  # Sent only after delay_secs if the ban is still active and not whitelisted.
+  # See plugins/notifier-abuseipdb-report/README.md (GDPR notes) first.
+  # - id: notifier.abuseipdb_report
+  #   config:
+  #     dry_run: true
+  #     # api_key: "${file:/etc/hiveguard/abuseipdb-key}"   # needed when dry_run: false
+  #     # delay_secs: 3600
+  #     # max_reports_per_day: 200
 
   # ── Optional: CTI providers ─────────────────────────────────────────────
   # - id: cti.abuseipdb

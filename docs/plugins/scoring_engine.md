@@ -30,8 +30,19 @@ pub struct BanDecision {
     pub reason: String,
     pub severity: u8,
     pub evidence_hash: [u8; 32],
+    pub source: BanSource,
+    pub timestamp: DateTime<Utc>,
+    #[serde(default)]
+    pub evidence: Vec<SignalSummary>,   // { detector, reason, severity }
 }
 ```
+
+`evidence` lists the signals the decision was built from (`scoring.default`:
+deduplicated on detector + reason, highest severity first, at most 16; empty
+for subnet follow-ups). The pipeline forwards it, with the attributed
+detector, in `AlertEvent::IpBanned { detector, evidence }` so notifiers such
+as `notifier.abuseipdb_report` can decide on the kind of evidence rather than
+on the generic `reason` text.
 
 ## What the host guarantees
 

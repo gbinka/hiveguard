@@ -7,6 +7,7 @@ use serde::{Deserialize, Serialize};
 use hiveguard_core::models::GeoIpInfo;
 
 use crate::error::PluginResult;
+use crate::traits::scoring_engine::SignalSummary;
 use crate::traits::Plugin;
 
 /// Categorical alert type — used by destinations to opt in / out of specific
@@ -35,6 +36,14 @@ pub enum AlertEvent {
         severity: u8,
         reason: String,
         geo: Option<GeoIpInfo>,
+        /// Core name of the detector the ban is attributed to
+        /// (`BanSource::LocalDetector`), or the CTI provider for CTI bans.
+        #[serde(default)]
+        detector: Option<String>,
+        /// Signals the ban was built from (see [`SignalSummary`]); empty for
+        /// CTI bans and engines that do not report them.
+        #[serde(default)]
+        evidence: Vec<SignalSummary>,
     },
     SubnetBanned {
         subnet: IpNet,

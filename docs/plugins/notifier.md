@@ -32,6 +32,11 @@ pub trait NotifierPlugin: Plugin {
 
 ### 1. Render the payload
 
+`IpBanned` also carries `detector: Option<String>` (the detector the ban is
+attributed to, or the CTI provider) and `evidence: Vec<SignalSummary>` (the
+contributing signals; empty for CTI bans). Signal reasons can quote request
+paths and user names — do not forward them to third parties.
+
 `AlertEvent` is a tagged enum with seven variants. Use a `match` to render
 each one for your channel's format. The simplest plugins serialize to JSON
 and POST; richer ones produce a Markdown / BlockKit / AdaptiveCard payload.

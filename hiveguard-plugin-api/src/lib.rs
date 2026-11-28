@@ -62,7 +62,7 @@ pub use traits::{
     enforcer::EnforcerPlugin,
     log_source::{EventSink, LogSourcePlugin},
     notifier::{AlertEvent, AlertKind, NotifierPlugin},
-    scoring_engine::{BanDecision, ScoringEnginePlugin},
+    scoring_engine::{BanDecision, ScoringEnginePlugin, SignalSummary},
     siem_sink::{SiemBatch, SiemSinkPlugin},
     ui_server::{
         plugin_kind_name, AgentAccess, AgentEvent, BanInfo, BanRequest, Fail2banBanInfo, Fail2banImportInfo, NodeInfo,

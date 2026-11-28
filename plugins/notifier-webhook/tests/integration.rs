@@ -47,6 +47,8 @@ async fn delivers_json_payload_to_mock_server() {
         severity: 100,
         reason: "integration test".into(),
         geo: None,
+        detector: None,
+        evidence: vec![],
     };
     plugin.notify(&event).await.unwrap();
 }
@@ -96,6 +98,8 @@ async fn template_renders_into_body() {
         severity: 100,
         reason: "test".into(),
         geo: None,
+        detector: None,
+        evidence: vec![],
     };
     plugin.notify(&event).await.unwrap();
 }

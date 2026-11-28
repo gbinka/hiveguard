@@ -200,6 +200,8 @@ mod tests {
             severity: 200,
             reason: "test".into(),
             geo: None,
+            detector: None,
+            evidence: vec![],
         };
         let out = TeamsPlugin::format(&event);
         assert!(out.contains("1.2.3.4"));
