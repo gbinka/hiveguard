@@ -1,0 +1,56 @@
+{
+  "$schema": "http://json-schema.org/draft-07/schema#",
+  "type": "object",
+  "additionalProperties": false,
+  "description": "Honeytoken (canary token) detector. At least one of tokens / ip_token_prefix is required.",
+  "anyOf": [
+    { "required": ["tokens"] },
+    { "required": ["ip_token_prefix"] }
+  ],
+  "properties": {
+    "tokens": {
+      "type": "array",
+      "maxItems": 64,
+      "uniqueItems": true,
+      "items": { "type": "string", "minLength": 8, "maxLength": 128, "pattern": "^[A-Za-z0-9_.-]+$" },
+      "description": "Static canary strings (fake API key, fake user name, fake secret path component), case-sensitive substring match. Each item may be a ${file:/path} secret (one token per file). Never commit real tokens."
+    },
+    "ip_token_prefix": {
+      "type": "string",
+      "minLength": 3,
+      "maxLength": 32,
+      "pattern": "^[A-Za-z0-9_-]+$",
+      "description": "Recognise ip-tokens <prefix><a>x<b>x<c>x<d>z (the IPv4 address the lure was served to, built by nginx from $remote_addr)."
+    },
+    "lure_paths": {
+      "type": "array",
+      "maxItems": 64,
+      "items": { "type": "string", "minLength": 1, "maxLength": 512, "pattern": "^/" },
+      "description": "Path prefixes (normalised path) under which the web server serves lures. Fetchers are remembered for link_memory_secs; tokens in a lure fetch's own path are not sightings. Empty = the origin of an ip-token is never signalled. Default []."
+    },
+    "ban_duration_secs": {
+      "type": "integer", "minimum": 1, "maximum": 31536000,
+      "description": "Ban for a credential sighting (remote_user, SSH/SMTP user). Default 604800 (7 days)."
+    },
+    "url_ban_duration_secs": {
+      "type": "integer", "minimum": 1, "maximum": 31536000,
+      "description": "Ban for a URL sighting (path, referer, user_agent). Default 86400."
+    },
+    "origin_ban_secs": {
+      "type": "integer", "minimum": 0, "maximum": 31536000,
+      "description": "Ban for the origin address of a linked ip-token (only if it is a recorded lure fetcher). 0 = never signal the origin. Default 86400."
+    },
+    "link_memory_secs": {
+      "type": "integer", "minimum": 60, "maximum": 7776000,
+      "description": "How long a lure fetcher is remembered. Default 604800 (7 days)."
+    },
+    "max_lure_fetchers": {
+      "type": "integer", "minimum": 2, "maximum": 10000000,
+      "description": "Most lure fetchers remembered (two-generation rotation). Default 50000."
+    },
+    "ipv6_prefix": {
+      "type": "integer", "minimum": 0, "maximum": 128,
+      "description": "IPv6 ban prefix of the presenter. 0 or 128 = per address; otherwise 48..128. Default 64."
+    }
+  }
+}

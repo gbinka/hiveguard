@@ -150,7 +150,7 @@ pub struct Metrics {
     pub datadog_export_errors_total: Family<DatadogLabels, Counter>,
     pub datadog_flush_duration_seconds: Family<DatadogLabels, Histogram, fn() -> Histogram>,
 
-    // Non-banning "under attack" states (detector.distributed_crawl), copied
+    // "Under attack" states (detector.distributed_crawl, detector.distributed_scan), copied
     // from `hiveguard_core::detectors::attack_state` on every render.
     pub under_attack: Family<DetectorLabels, Gauge<i64, AtomicI64>>,
     pub under_attack_value: Family<DetectorLabels, Gauge<i64, AtomicI64>>,
@@ -384,13 +384,13 @@ impl Metrics {
         let under_attack = Family::<DetectorLabels, Gauge<i64, AtomicI64>>::default();
         registry.register(
             "hiveguard_under_attack",
-            "1 while a non-banning detector (e.g. distributed_crawl) reports the site under attack",
+            "1 while a state-publishing detector (distributed_crawl, distributed_scan) reports the site under attack",
             under_attack.clone(),
         );
         let under_attack_value = Family::<DetectorLabels, Gauge<i64, AtomicI64>>::default();
         registry.register(
             "hiveguard_under_attack_fresh_ips",
-            "Last measured value of the under-attack detector (distributed_crawl: fresh IPs in the window)",
+            "Last measured value of the under-attack detector (distributed_crawl: fresh IPs in the window; distributed_scan: participants of hot scan keys)",
             under_attack_value.clone(),
         );
 

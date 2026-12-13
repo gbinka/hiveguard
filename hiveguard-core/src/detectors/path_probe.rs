@@ -195,6 +195,10 @@ pub fn default_exact_paths() -> Vec<String> {
         "/wp-config.bak",
         "/solr/admin/info/system",
         "/_cat/indices",
+        // 2026-12: control request of the ARTEX LLM attack-agent framework
+        // before fuzzing (learns what a 404 looks like; FBI IC3 PSA
+        // 2026-12-05). A tool fingerprint nobody requests by accident.
+        "/zzz-nonexistent-xyz123",
     ]
     .iter()
     .map(|s| s.to_string())
@@ -1243,6 +1247,24 @@ mod tests {
             "/sse",
             "/v1/models/extra",
         ] {
+            assert!(hit(&det, p).is_none(), "{p} must not match");
+        }
+    }
+
+    #[test]
+    fn artex_control_request_is_an_exact_path() {
+        let det = PathProbeDetector::new();
+        for p in [
+            "/zzz-nonexistent-xyz123",
+            "/zzz-nonexistent-xyz123/",
+            "/ZZZ-Nonexistent-XYZ123",
+            "//zzz-nonexistent-xyz123?x=1",
+        ] {
+            let s = hit(&det, p).unwrap_or_else(|| panic!("{p} must match"));
+            assert!(s.reason.contains("exact path"), "{}", s.reason);
+            assert_eq!(s.suggested_action, Action::Ban(Duration::from_secs(259_200)));
+        }
+        for p in ["/zzz-nonexistent-xyz1234", "/blog/zzz-nonexistent-xyz123"] {
             assert!(hit(&det, p).is_none(), "{p} must not match");
         }
     }

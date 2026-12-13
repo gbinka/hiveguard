@@ -528,6 +528,22 @@ plugins:
       long_subnet_v4_prefix: 0        # e.g. 24: slow scans spread over a /24 (0 = off)
       long_subnet_threshold: 40       # distinct ports from the subnet in long_window_secs
       long_subnet_min_ips: 3
+  # Canary tokens planted by the web server in decoy responses (lures); bans
+  # whoever presents one (Basic-auth/SSH user name: 7 days, URL: 24 h) and,
+  # with ip-tokens, the address the lure was served to when it is a recorded
+  # lure fetcher. Lure snippet: docs/nginx/hiveguard-honeytoken.conf.example;
+  # see plugins/detector-honeytoken/README.md. Never commit real tokens.
+  # - id: detector.honeytoken
+  #   config:
+  #     tokens: ["${file:/etc/hiveguard/secrets/canary-1}"]   # one token per file
+  #     ip_token_prefix: "hgc"
+  #     lure_paths: ["/panel-backup/"]  # may cover the fake admin URL too
+  #     ban_duration_secs: 604800       # credential sighting
+  #     url_ban_duration_secs: 86400    # URL sighting
+  #     origin_ban_secs: 86400          # 0 = never ban the origin
+  #     link_memory_secs: 604800
+  #     max_lure_fetchers: 50000
+  #     ipv6_prefix: 64
   # Distributed crawl from residential proxies (≈1 request per IP): never bans,
   # raises an "under attack" flag file for nginx (challenge) + gauge
   # hiveguard_under_attack. See plugins/detector-distributed-crawl/README.md.
@@ -542,6 +558,26 @@ plugins:
   #     exclude_networks: []               # e.g. a search engine's crawler CIDRs
   #     exclude_user_agents: []            # regexes, spoofable — prefer networks
   #     flag_file: /run/hiveguard/under_attack
+  # Path scans through rotating proxies (≈1 request per address): a sequential
+  # test over never-live 404s per source and per (vhost, User-Agent) group;
+  # bans participants, raises its own flag file + hiveguard_under_attack
+  # {detector="distributed_scan"} for burst-speed scans. Do not list it in
+  # scoring's escalation_detectors (rotating exits would escalate to /24 bans).
+  # See plugins/detector-distributed-scan/README.md.
+  # - id: detector.distributed_scan
+  #   config:
+  #     window_secs: 600
+  #     slow_window_secs: 21600            # 0 = no slow horizon
+  #     hot_secs: 3600
+  #     source_min_paths: 6                # 0 disables the single-source level
+  #     group_min_sources: 4               # 0 disables the group level
+  #     group_min_networks: 3
+  #     group_min_paths: 5
+  #     participant_ban_secs: 3600         # 0 = conservative: single-path participants not banned
+  #     max_signals_per_hour: 600
+  #     extra_ignore_paths: []             # e.g. ["/api/"] for clients probing missing ids
+  #     flag_file: /run/hiveguard/under_attack_scan
+  #     state_on_slow: false               # flag only for burst-speed (fast-horizon) scans
 
   # ── UI server plugins ───────────────────────────────────────────────────
   # `ui.rest` is the single REST + WebSocket API for HiveGuard (REFACTOR 2.5).

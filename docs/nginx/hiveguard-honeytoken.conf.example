@@ -1,0 +1,67 @@
+# docs/nginx/hiveguard-honeytoken.conf.example — lures for HiveGuard's detector.honeytoken.
+#
+# The web server plants fake secrets ("lures"); HiveGuard only reads the access log and bans
+# whoever later PRESENTS one of them. Every value below is a placeholder: pick your own prefix,
+# paths and static tokens, keep real tokens out of any public repository.
+#
+# Matching HiveGuard config (plugins: list):
+#
+#   - id: detector.honeytoken
+#     config:
+#       ip_token_prefix: "hgc"            # = the literal "hgc" in the map below
+#       lure_paths: ["/panel-backup/"]    # covers the lure file AND the fake admin URL
+#       # tokens: ["${file:/etc/hiveguard/secrets/canary-1}"]   # optional static tokens
+#
+# `lure_paths` may cover the fake admin URL (/panel-backup/login?key=…): a request there is
+# recorded as a lure fetch, and the ip-token in its query still counts as a sighting (only
+# STATIC tokens are exempt on lure paths, because a lure URL may legitimately contain one).
+# To also ban whoever merely FETCHES the lure, list "/panel-backup/config.bak" in
+# detector.honeypot `paths` — but then the reader is banned before it can replay the token from
+# the same address; the linkage still appears when it replays it from another (proxy) address.
+#
+# Requirements:
+# - $remote_addr must be the real client address (behind a CDN / reverse proxy configure the
+#   real_ip module first), otherwise every lure encodes the proxy and no origin is ever banned.
+# - The access log must contain $remote_user, $http_referer and $http_user_agent (the standard
+#   "combined" format does), so that the nginx parser fills remote_user / referer / user_agent.
+#
+# Syntax notes (checked against the nginx documentation, nginx was not run on this example):
+# - `map` with a "~" regex key may use named captures; since nginx 1.11.0 the map VALUE may
+#   contain variables, including those captures. The map is evaluated lazily, only when
+#   $hg_canary is used (i.e. only in the lure location).
+# - Variables are interpolated in the text of `return <code> "<text>"`; "\n" in a quoted
+#   string is a newline.
+
+# ---- http {} context ----------------------------------------------------------------------
+# $hg_canary = "hgc<a>x<b>x<c>x<d>z" built from the client's IPv4 address, e.g. a client
+# 100.64.1.2 gets "hgc100x64x1x2z". IPv6 (and anything else) gets the default "hgc0x0x0x0z",
+# which HiveGuard treats as a sighting without an origin.
+map $remote_addr $hg_canary {
+    default                                                       "hgc0x0x0x0z";
+    "~^(?<hg_a>\d+)\.(?<hg_b>\d+)\.(?<hg_c>\d+)\.(?<hg_d>\d+)$"  "hgc${hg_a}x${hg_b}x${hg_c}x${hg_d}z";
+}
+
+# ---- server {} context --------------------------------------------------------------------
+# The decoy must be reachable only through something people do not follow: a Disallow line in
+# robots.txt (e.g. "Disallow: /panel-backup/") or a hidden link / HTML comment. Never link it
+# visibly from a real page.
+#
+# 1. The lure: a fake staging config. Each "secret" carries the reader's ip-token in a place
+#    where using it leaves a trace in the log: a DB/SSH user name (SSH log: user), a URL query
+#    parameter (access log: path).
+location = /panel-backup/config.bak {
+    default_type text/plain;
+    # Per-client content: must never be cached (a cached copy would carry another client's
+    # address and produce a false linkage).
+    add_header Cache-Control "no-store, private" always;
+    return 200 "# staging\nDB_HOST=127.0.0.1\nDB_USER=svc_$hg_canary\nDB_PASSWORD=change-me-placeholder\nADMIN_URL=/panel-backup/login?key=$hg_canary\nSSH_USER=deploy_$hg_canary\n";
+}
+
+# 2. The fake admin URL from the lure. Asking for Basic auth makes clients send a user name,
+#    which nginx logs as $remote_user (a credential sighting if it carries a token). The request
+#    itself (with ?key=<ip-token>) is already a URL sighting.
+location ^~ /panel-backup/login {
+    add_header Cache-Control "no-store, private" always;
+    add_header WWW-Authenticate 'Basic realm="staging"' always;
+    return 401;
+}

@@ -2638,9 +2638,11 @@ dependencies = [
  "hiveguard-plugin-cti-tor",
  "hiveguard-plugin-detector-campaign",
  "hiveguard-plugin-detector-distributed-crawl",
+ "hiveguard-plugin-detector-distributed-scan",
  "hiveguard-plugin-detector-distributed-slow",
  "hiveguard-plugin-detector-entropy",
  "hiveguard-plugin-detector-honeypot",
+ "hiveguard-plugin-detector-honeytoken",
  "hiveguard-plugin-detector-http-4xx-flood",
  "hiveguard-plugin-detector-http-auth-failure",
  "hiveguard-plugin-detector-http-flood",
@@ -2894,6 +2896,19 @@ dependencies = [
 ]
 
 [[package]]
+name = "hiveguard-plugin-detector-distributed-scan"
+version = "0.1.0"
+dependencies = [
+ "chrono",
+ "hiveguard-core",
+ "hiveguard-plugin-api",
+ "serde_json",
+ "tempfile",
+ "tokio",
+ "tracing",
+]
+
+[[package]]
 name = "hiveguard-plugin-detector-distributed-slow"
 version = "0.1.0"
 dependencies = [
@@ -2919,6 +2934,18 @@ dependencies = [
 
 [[package]]
 name = "hiveguard-plugin-detector-honeypot"
+version = "0.1.0"
+dependencies = [
+ "chrono",
+ "hiveguard-core",
+ "hiveguard-plugin-api",
+ "serde",
+ "serde_json",
+ "tokio",
+]
+
+[[package]]
+name = "hiveguard-plugin-detector-honeytoken"
 version = "0.1.0"
 dependencies = [
  "chrono",

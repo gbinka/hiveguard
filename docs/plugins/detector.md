@@ -14,7 +14,8 @@ pub trait DetectorPlugin: Plugin {
 
     /// Optional (default wraps `process`). Lets one event yield several
     /// signals, also for *other* source IPs — used by `detector.campaign`
-    /// to ban every participant of a cross-IP campaign. The daemon pipeline
+    /// to ban every participant of a cross-IP campaign (and by
+    /// `detector.honeytoken` for the origin of a linked canary). The daemon pipeline
     /// calls this method; GeoIP data of the event is attached only to
     /// signals/bans about `event.source_ip`.
     fn process_multi(&self, event: &NormalizedEvent) -> Vec<DetectionSignal> { .. }
@@ -92,6 +93,7 @@ contributes. Built-in values (2026-10):
 | Detector | Severity | Confidence | Weight | Bans alone? |
 |---|---|---|---|---|
 | honeypot | 250 | 1.0 | 250 | yes |
+| honeytoken (presenter / linked origin) | 250 | 1.0 / 0.9 | 250 / 225 | yes |
 | path_probe | 200 | 0.95 | 190 | yes |
 | webshell_probe, campaign, port_scan(_slow) | 200 | 0.9 | 180 | yes |
 | http_flood, scanner_fingerprint | 200 | 0.85 | 170 | yes |
@@ -100,6 +102,7 @@ contributes. Built-in values (2026-10):
 | ssh_bruteforce, smtp_bruteforce | 150 | 0.9 | 135 | yes |
 | bot_policy (`bots:` rule with `policy: block`) | 150 | 1.0 | 150 | yes |
 | http_4xx_flood | 120 | 0.85 | 102 | yes (was 0.8 = 96 before 2026-10) |
+| distributed_scan (source / group participant) | 130 | 0.9 / 0.85 | 117 / 110 | yes (also raises an under-attack flag) |
 | sigma (critical / high / medium) | 120 / 80 / 60 | 0.85 | 102 / 68 / 51 | critical only |
 | entropy | 30–80 | 0.5–0.85 | ≤ 68 | no (contributing) |
 | timing | 40 | 0.5 | 20 | no (contributing) |

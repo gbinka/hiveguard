@@ -46,7 +46,7 @@
         "type": "string",
         "minLength": 1
       },
-      "description": "Exact paths (query and trailing '/' ignored, case-insensitive). Default: /mcp /api/mcp /v1/models (MCP / LLM API reconnaissance) and root-level fingerprinting / secret files (/composer.json /composer.lock /package.json /package-lock.json /yarn.lock /server-status /server-info /phpinfo.php /info.php /actuator/env /actuator/heapdump /sftp-config.json /.vscode/sftp.json /docker-compose.yml /docker-compose.yaml /terraform.tfstate /wp-config.php.bak /wp-config.php~ /wp-config.bak /solr/admin/info/system /_cat/indices). A list here REPLACES the defaults (use extra_exact_paths to extend); [] = off."
+      "description": "Exact paths (query and trailing '/' ignored, case-insensitive). Default: /mcp /api/mcp /v1/models (MCP / LLM API reconnaissance) and root-level fingerprinting / secret files (/composer.json /composer.lock /package.json /package-lock.json /yarn.lock /server-status /server-info /phpinfo.php /info.php /actuator/env /actuator/heapdump /sftp-config.json /.vscode/sftp.json /docker-compose.yml /docker-compose.yaml /terraform.tfstate /wp-config.php.bak /wp-config.php~ /wp-config.bak /solr/admin/info/system /_cat/indices) and /zzz-nonexistent-xyz123 (control request of the ARTEX attack-agent framework). A list here REPLACES the defaults (use extra_exact_paths to extend); [] = off."
     },
     "extra_exact_paths": {
       "type": "array",

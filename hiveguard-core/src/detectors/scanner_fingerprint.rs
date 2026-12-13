@@ -39,6 +39,20 @@ pub fn default_scanner_signatures() -> Vec<String> {
         // 2026-10-22 review: misspelt UA of a slow webshell checker
         // ("Mozlila/5.0 (Linux; Android 7.0; … Bulid/NRD90M; wv)", 40 IPs).
         "mozlila",
+        // 2026-12: ARTEX LLM attack-agent framework (FBI IC3 PSA 2026-12-05
+        // and vendor reports). The tool names are listed one by one instead
+        // of a generic `artex-` / `artex/`: as substrings those also hit
+        // unrelated products whose names end in "artex" (`Cartex-…`,
+        // `Smartex/…`). ` artex` (leading space) covers `Mozilla/5.0 ARTeX`
+        // without matching such words. `norma/0.` is the framework's fetch
+        // tool (`norma/0.4`).
+        "artex-auth-pentest",
+        "artex-enrich",
+        "artex-pentest",
+        "artex-worker",
+        " artex",
+        "norma/0.",
+        "spa-api-recon",
         // payloads carried in the UA itself
         "jndi:",
         "/etc/passwd",
@@ -454,6 +468,40 @@ mod tests {
             "-",
         ] {
             let ev = make_http_event_with_ua("100.64.0.3", ua, EventType::HttpRequest);
+            assert!(det.process(&ev).is_none(), "UA {ua:?} must not match");
+        }
+    }
+
+    #[test]
+    fn artex_agent_user_agents_match() {
+        let det = ScannerFingerprintDetector::new();
+        for ua in [
+            "artex-auth-pentest",
+            "artex-enrich/1.0",
+            "artex-pentest/1.0",
+            "ARTEX-worker/1.0",
+            "Mozilla/5.0 ARTeX",
+            "norma/0.4",
+            "Mozilla/5.0 (spa-api-recon spider)",
+        ] {
+            let ev = make_http_event_with_ua("100.64.0.4", ua, EventType::HttpRequest);
+            assert!(det.process(&ev).is_some(), "UA {ua:?} must match");
+        }
+    }
+
+    #[test]
+    fn artex_patterns_do_not_hit_browsers_or_similar_words() {
+        let det = ScannerFingerprintDetector::new();
+        for ua in [
+            "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36",
+            "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36 Cartex/2.4",
+            "Cartex-Sync/3.1 (Linux)",
+            "Mozilla/5.0 (Linux; Android 14) Smartex/1.0 Mobile",
+            "Smartex-Client/5.2",
+            "SmartexWorker/1.0",
+            "Mozilla/5.0 (compatible; Normal/1.0)",
+        ] {
+            let ev = make_http_event_with_ua("100.64.0.4", ua, EventType::HttpRequest);
             assert!(det.process(&ev).is_none(), "UA {ua:?} must not match");
         }
     }

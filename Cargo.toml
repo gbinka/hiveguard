@@ -31,6 +31,7 @@ members = [
     "plugins/detector-scanner-fingerprint",
     "plugins/detector-smtp-bruteforce",
     "plugins/detector-honeypot",
+    "plugins/detector-honeytoken",
     "plugins/detector-entropy",
     "plugins/detector-timing",
     "plugins/detector-port-scan",
@@ -39,6 +40,7 @@ members = [
     "plugins/detector-campaign",
     "plugins/detector-webshell-probe",
     "plugins/detector-distributed-crawl",
+    "plugins/detector-distributed-scan",
     "plugins/detector-http-auth-failure",
     "plugins/scoring-default",
     # Phase A1 — log source plugins.

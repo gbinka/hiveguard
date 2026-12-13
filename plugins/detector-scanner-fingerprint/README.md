@@ -28,7 +28,11 @@ Matching is a case-insensitive substring of the `User-Agent`.
 Built-in defaults (used when `scanners` is absent): `nikto sqlmap nuclei
 nessus openvas w3af skipfish wpscan dirbuster gobuster masscan zgrab wp2shell
 cve-20 l9scan l9explore infrawatch pbx-scanner censysinspect odin-scanner
-modatscanner mozlila` (`Mozlila` = misspelt UA of a webshell checker), plus exploit payloads carried in the UA itself: `jndi:`
+modatscanner mozlila` (`Mozlila` = misspelt UA of a webshell checker), the
+ARTEX LLM attack-agent framework (2026-12, FBI IC3 PSA 2026-12-05):
+`artex-auth-pentest artex-enrich artex-pentest artex-worker`, ` artex` (with a
+leading space, for `Mozilla/5.0 ARTeX`), `norma/0.` (its fetch tool `norma/0.4`)
+and `spa-api-recon`, plus exploit payloads carried in the UA itself: `jndi:`
 (Log4Shell), `/etc/passwd`, `win.ini`, `boot.ini`, `() {` (Shellshock),
 `sleep(` (time-based SQLi), `<script` (XSS). None of these occurs in browser
 or search-engine UAs.
@@ -39,5 +43,13 @@ defaults.** Add them with `extra_scanners` (binary with this key first):
 ```yaml
       extra_scanners: ["wp2shell", "cve-20", "l9scan", "l9explore", "infrawatch",
                        "pbx-scanner", "censysinspect", "odin-scanner", "modatscanner", "mozlila",
+                       "artex-auth-pentest", "artex-enrich", "artex-pentest", "artex-worker",
+                       " artex", "norma/0.", "spa-api-recon",
                        "jndi:", "/etc/passwd", "win.ini", "boot.ini", "() {", "sleep(", "<script"]
 ```
+
+The ARTEX tool names are listed one by one on purpose: a generic `artex-` or
+`artex/` substring would also match unrelated products whose names end in
+"artex" (`Cartex-…`, `Smartex/…`); ` artex` needs the leading space for the same
+reason — keep it **quoted** in YAML (`" artex"`), unquoted YAML drops the
+space and a bare `artex` matches those words. A future `artex-<newtool>` UA is therefore not caught until it is added.

@@ -728,6 +728,9 @@ const SECRET_KEYS: &[&str] = &[
     // with `user:password@`, a DSN.
     "auth_header", "authorization", "proxy_authorization", "webhook_url", "amqp_url", "dsn",
     "connection_string", "credentials", "cookie", "passphrase",
+    // A list of secrets: the canary strings of `detector.honeytoken` (who
+    // knows them can avoid them or present them from somebody else's lure).
+    "tokens",
 ];
 /// Key suffixes that mark a secret (`*_token`, `*_key`, `*_secret`, `*_password` …).
 const SECRET_SUFFIXES: &[&str] = &[
@@ -1525,6 +1528,8 @@ plugins:
             ("preauth_threshold", "ssh pre-auth tier: a count, `auth` is part of `preauth`"),
             ("preauth_window_secs", "ssh pre-auth tier: a duration"),
             ("preauth_ban_duration_secs", "ssh pre-auth tier: a duration"),
+            ("ip_token_prefix", "detector.honeytoken: public by design, every lure the web server hands out shows it"),
+            ("url_ban_duration_secs", "detector.honeytoken: a duration (`url` = where the token was seen)"),
         ];
         const NAME_HINTS: &[&str] = &[
             "token", "secret", "passw", "apikey", "api_key", "auth", "credential", "dsn", "webhook", "cookie",
@@ -2345,6 +2350,36 @@ mod tests {
         assert!(w.contains("unknown key `agent.read_token_fil`"), "{w}");
         assert!(w.contains("agent.read_token_file is not set"), "{w}");
         assert!(w.contains("agent.max_streams: 0"), "{w}");
+    }
+
+    #[test]
+    fn honeytoken_canaries_are_redacted_in_both_list_forms() {
+        let cfg = "\
+plugins:
+- id: detector.honeytoken
+  config:
+    tokens: [\"HGTEST_canary_flow_1\", \"${file:/etc/hiveguard/secrets/canary-1}\"]
+    ip_token_prefix: hgc
+    lure_paths: [\"/panel-backup/\"]
+- id: detector.honeytoken
+  name: second
+  config:
+    tokens:
+      - HGTEST_canary_block_2
+      - \"${file:/etc/hiveguard/secrets/canary-2}\"
+    url_ban_duration_secs: 86400
+";
+        let out = redact_config_text(cfg);
+        for canary in ["HGTEST_canary_flow_1", "HGTEST_canary_block_2"] {
+            assert!(!out.contains(canary), "{canary} leaked:\n{out}");
+        }
+        // References, the public prefix and plain settings stay readable.
+        assert!(out.contains("${file:/etc/hiveguard/secrets/canary-1}"), "{out}");
+        assert!(out.contains("${file:/etc/hiveguard/secrets/canary-2}"), "{out}");
+        assert!(out.contains("ip_token_prefix: hgc"), "{out}");
+        assert!(out.contains("url_ban_duration_secs: 86400"), "{out}");
+        assert!(out.contains("/panel-backup/"), "{out}");
+        serde_yaml::from_str::<serde_yaml::Value>(&out).unwrap();
     }
 
     #[test]

@@ -105,6 +105,7 @@ detectors-builtin = [
     "detector-scanner-fingerprint",
     "detector-smtp-bruteforce",
     "detector-honeypot",
+    "detector-honeytoken",
     "detector-entropy",
     "detector-timing",
     "detector-port-scan",
@@ -113,6 +114,7 @@ detectors-builtin = [
     "detector-campaign",
     "detector-webshell-probe",
     "detector-distributed-crawl",
+    "detector-distributed-scan",
     "detector-http-auth-failure",
 ]
 detector-ssh-bruteforce       = ["dep:hiveguard-plugin-detector-ssh-bruteforce"]
@@ -122,6 +124,7 @@ detector-http-login-bruteforce = ["dep:hiveguard-plugin-detector-http-login-brut
 detector-scanner-fingerprint  = ["dep:hiveguard-plugin-detector-scanner-fingerprint"]
 detector-smtp-bruteforce      = ["dep:hiveguard-plugin-detector-smtp-bruteforce"]
 detector-honeypot             = ["dep:hiveguard-plugin-detector-honeypot"]
+detector-honeytoken           = ["dep:hiveguard-plugin-detector-honeytoken"]
 detector-entropy              = ["dep:hiveguard-plugin-detector-entropy"]
 detector-timing               = ["dep:hiveguard-plugin-detector-timing"]
 detector-port-scan            = ["dep:hiveguard-plugin-detector-port-scan"]
@@ -130,6 +133,7 @@ detector-http-flood           = ["dep:hiveguard-plugin-detector-http-flood"]
 detector-campaign             = ["dep:hiveguard-plugin-detector-campaign"]
 detector-webshell-probe       = ["dep:hiveguard-plugin-detector-webshell-probe"]
 detector-distributed-crawl    = ["dep:hiveguard-plugin-detector-distributed-crawl"]
+detector-distributed-scan     = ["dep:hiveguard-plugin-detector-distributed-scan"]
 detector-sigma                = ["dep:hiveguard-plugin-detector-sigma"]
 detector-http-auth-failure    = ["dep:hiveguard-plugin-detector-http-auth-failure"]
 
@@ -206,6 +210,7 @@ hiveguard-plugin-detector-http-login-bruteforce = { path = "../plugins/detector-
 hiveguard-plugin-detector-scanner-fingerprint   = { path = "../plugins/detector-scanner-fingerprint", optional = true }
 hiveguard-plugin-detector-smtp-bruteforce       = { path = "../plugins/detector-smtp-bruteforce", optional = true }
 hiveguard-plugin-detector-honeypot              = { path = "../plugins/detector-honeypot", optional = true }
+hiveguard-plugin-detector-honeytoken            = { path = "../plugins/detector-honeytoken", optional = true }
 hiveguard-plugin-detector-entropy               = { path = "../plugins/detector-entropy", optional = true }
 hiveguard-plugin-detector-timing                = { path = "../plugins/detector-timing", optional = true }
 hiveguard-plugin-detector-port-scan             = { path = "../plugins/detector-port-scan", optional = true }
@@ -214,6 +219,7 @@ hiveguard-plugin-detector-http-flood            = { path = "../plugins/detector-
 hiveguard-plugin-detector-campaign              = { path = "../plugins/detector-campaign", optional = true }
 hiveguard-plugin-detector-webshell-probe        = { path = "../plugins/detector-webshell-probe", optional = true }
 hiveguard-plugin-detector-distributed-crawl     = { path = "../plugins/detector-distributed-crawl", optional = true }
+hiveguard-plugin-detector-distributed-scan      = { path = "../plugins/detector-distributed-scan", optional = true }
 hiveguard-plugin-detector-sigma                 = { path = "../plugins/detector-sigma", optional = true }
 hiveguard-plugin-detector-http-auth-failure     = { path = "../plugins/detector-http-auth-failure", optional = true }
 

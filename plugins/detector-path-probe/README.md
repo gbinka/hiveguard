@@ -38,7 +38,7 @@ canonical forms. Attack patterns are also checked after a second decode
 | `paths` | `starts_with` on the raw target (query included) or on the normalised path, case-sensitive | `/wp-login.php /xmlrpc.php /.env /phpmyadmin /wp-admin` |
 | `segment_paths` | case-insensitive, anywhere in the normalised path (also after a second decode, and in the raw path), on a **segment boundary**: the pattern starts a segment and is followed by end, `/`, `.`, `-`, `_` or `~` | `/.git /.svn /.hg /.env /.aws /.ssh /.DS_Store /.htpasswd /vendor/phpunit /.claude /.docker /.npmrc /.netrc /.pypirc /.gitconfig /@fs/` |
 | `query_patterns` | case-insensitive substring of the query **and of the path**: raw, after one and two percent-decodes, and SQL-folded (`+` = space, `/**/` comments and whitespace runs = one space) | LFI/RCE: `pearcmd peclcmd allow_url_include auto_prepend_file /etc/passwd /proc/self/environ win.ini ..%2f php://filter php://input jndi:`; SQLi: `union all select`, `union distinct select`, `union select null`/`0x`/`1`/`'`/`"`/`(`/`@@`/`char(`/`concat`/`md5(`, `extractvalue(`, `updatexml(`, `information_schema`, `concat(0x`, `sleep(`, `benchmark(`, `waitfor delay`, `dbms_pipe.receive_message(`, `' or '1'='1`, `" or "1"="1`, `' or 1=1`; XSS: `<script` |
-| `exact_paths` | normalised path, trailing `/` ignored, case-insensitive, exact | `/mcp /api/mcp /v1/models` plus root-level fingerprinting / secret files (`/composer.json`, `/package.json`, `/server-status`, `/phpinfo.php`, `/actuator/env`, `/.vscode/sftp.json`, `/docker-compose.yml`, `/terraform.tfstate`, `/wp-config.php.bak` … full list in `schema.json`); extend with `extra_exact_paths` |
+| `exact_paths` | normalised path, trailing `/` ignored, case-insensitive, exact | `/mcp /api/mcp /v1/models` plus root-level fingerprinting / secret files (`/composer.json`, `/package.json`, `/server-status`, `/phpinfo.php`, `/actuator/env`, `/.vscode/sftp.json`, `/docker-compose.yml`, `/terraform.tfstate`, `/wp-config.php.bak` … full list in `schema.json`), and `/zzz-nonexistent-xyz123` (the ARTEX LLM attack-agent framework's control request before fuzzing, see below); extend with `extra_exact_paths` |
 | `upload_script_dirs` | a server-side script (`.php .phtml .phar .jsp .asp` …, also `x.php/extra`) requested anywhere below one of these directories — a webshell lookup or the use of a dropped one | `/wp-content/uploads/ /sites/default/files/ /pub/media/ /media/custom_options/` (`[]` = off) |
 | `detect_traversal` | a `..` segment that climbs above the root (after one or two decodes): `/cgi-bin/.%2e/.%2e/bin/sh`, `/../../etc/hosts` | `true` |
 
@@ -96,6 +96,14 @@ Why the defaults are safe (no false positives expected):
   an LLM API.** Not included on purpose: `/.well-known/mcp` and `/llms.txt`
   (legitimate discovery files AI agents fetch on behalf of users) and `/sse`
   (too generic, used by real streaming endpoints).
+- `/zzz-nonexistent-xyz123` (2026-12, FBI IC3 PSA 2026-12-05) is the request
+  the ARTEX LLM attack-agent framework sends before fuzzing to learn what a
+  404 looks like. It is in `exact_paths` (single hit = `ban_duration_secs`,
+  like the other single-purpose recon paths there) rather than in the soft
+  tier: it is a tool fingerprint nobody requests by accident, and exact
+  matching keeps e.g. `/zzz-nonexistent-xyz1234` out. Hosts whose config
+  sets `exact_paths:` explicitly add it with
+  `extra_exact_paths: ["/zzz-nonexistent-xyz123"]`.
 
 ```yaml
   - id: detector.path_probe

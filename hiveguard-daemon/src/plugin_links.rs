@@ -78,12 +78,16 @@ extern crate hiveguard_plugin_cti_tor as _;
 extern crate hiveguard_plugin_detector_campaign as _;
 #[cfg(feature = "detector-distributed-crawl")]
 extern crate hiveguard_plugin_detector_distributed_crawl as _;
+#[cfg(feature = "detector-distributed-scan")]
+extern crate hiveguard_plugin_detector_distributed_scan as _;
 #[cfg(feature = "detector-distributed-slow")]
 extern crate hiveguard_plugin_detector_distributed_slow as _;
 #[cfg(feature = "detector-entropy")]
 extern crate hiveguard_plugin_detector_entropy as _;
 #[cfg(feature = "detector-honeypot")]
 extern crate hiveguard_plugin_detector_honeypot as _;
+#[cfg(feature = "detector-honeytoken")]
+extern crate hiveguard_plugin_detector_honeytoken as _;
 #[cfg(feature = "detector-http-4xx-flood")]
 extern crate hiveguard_plugin_detector_http_4xx_flood as _;
 #[cfg(feature = "detector-http-auth-failure")]
@@ -140,5 +144,14 @@ mod tests {
                 "{id} not registered"
             );
         }
+    }
+
+    #[test]
+    #[cfg(feature = "detector-distributed-scan")]
+    fn distributed_scan_is_registered() {
+        assert!(
+            hiveguard_plugin_api::registry::find_descriptor("detector.distributed_scan").is_some(),
+            "detector.distributed_scan not registered"
+        );
     }
 }
