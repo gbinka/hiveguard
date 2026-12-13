@@ -820,8 +820,16 @@ mod tests {
             .collect()
     }
 
+    /// Anchor of the test timelines: the current hour. It must not be a fixed
+    /// date, because `persist()` prunes `last_reported` against the wall
+    /// clock (a fixed anchor older than `report_cooldown_secs` makes the
+    /// cooldown assertions fail once that much real time has passed).
     fn t0() -> DateTime<Utc> {
-        "2026-11-28T12:00:00Z".parse().unwrap()
+        static T0: std::sync::OnceLock<DateTime<Utc>> = std::sync::OnceLock::new();
+        *T0.get_or_init(|| {
+            let now = Utc::now().timestamp();
+            DateTime::from_timestamp(now - now % 3600, 0).unwrap()
+        })
     }
 
     fn test_ctx(dir: &Path) -> PluginContext {
