@@ -19,9 +19,10 @@
 //! files, sitemaps and broken-link artifacts (`mailto:` resolved as a
 //! relative URL …) and non-origin-form request targets (`-`, `*`,
 //! `host:443`, TLS bytes sent to the HTTP port) never count, nor do
-//! whitelisted sources and exempt crawler User-Agents ([`UaIgnore`]), nor
-//! dead links followed from a same-site page (Referer) that the same source
-//! loaded (an unverified Referer is attacker-controlled and counts).
+//! whitelisted sources and exempt crawler User-Agents ([`UaIgnore`]). A
+//! dead link followed from a same-site page that the same source loaded
+//! (Referer) is treated gently (a few free at the source level; no
+//! participant ban through a key), an unverified Referer counts.
 //! Self-declared crawlers (a User-Agent with an info URL — spoofable) are
 //! observed at the source level, never at the vhost level, and their group
 //! fires only when its sources are spread like a rotating egress.
@@ -146,6 +147,13 @@ const EVICT_TO: f64 = 0.9;
 /// Between sweeps a full map makes room for a new entry by evicting the
 /// lowest-score cold entry among this many (sampled eviction).
 const EVICT_SAMPLE: usize = 8;
+/// The random start of an eviction sample lies within this many entries
+/// (bounds the cost: hashbrown iterators have no fast `nth`).
+const EVICT_SAMPLE_SPAN: usize = 4096;
+/// Dead requests with a verified same-site Referer that one source may have
+/// exempted at the source level; later ones count (a scanner that fetched a
+/// page cannot keep presenting it as Referer).
+const REFERER_EXEMPT_PER_SOURCE: u8 = 3;
 /// Eviction order: least recently used first, where every source of a key
 /// beyond the first (every dead path of a source beyond the first) counts
 /// as this many seconds of recency. Junk keys of a random-User-Agent flood
@@ -261,11 +269,14 @@ pub struct DistributedScanConfig {
     /// Path prefixes never counted (case-insensitive).
     pub ignore_paths: Vec<String>,
     pub extra_ignore_paths: Vec<String>,
-    /// Skip a dead request linked from another page of the same site, but
-    /// only when the same source loaded that page (a live request for the
-    /// Referer's template): a forged Referer from a rotating exit that never
-    /// fetched the page still counts. With the source level off
-    /// (`source_min_paths: 0`) the Referer cannot be verified and is trusted.
+    /// A dead request linked from another page of the same site that the
+    /// same source loaded (a live request for the Referer's template) is a
+    /// clicked broken link: free at the source level for the first
+    /// `REFERER_EXEMPT_PER_SOURCE` of a source, and in group / vhost keys it
+    /// makes the source a live first contact (never a participant) while
+    /// still counting as evidence. An unverified Referer counts normally.
+    /// With the source level off (`source_min_paths: 0`) the Referer cannot
+    /// be verified and is trusted.
     pub trust_same_site_referer: bool,
     /// How long a template seen live stays "not novel" (two generations).
     pub live_memory_secs: u64,
@@ -609,6 +620,8 @@ struct SourceState {
     live: Vec<u64>,
     /// Recent live `(vhost, template)` hashes, for Referer verification.
     recent_live: VecDeque<u64>,
+    /// Dead requests exempted at this level by a verified Referer.
+    referer_exempt: u8,
     dead: Vec<(u64, f64)>,
     samples: VecDeque<Box<str>>,
     last: f64,
@@ -727,6 +740,8 @@ struct Obs {
     live_hash: u64,
     /// Self-declared crawler (`ignore_declared_bots`).
     declared_bot: bool,
+    /// Dead request with a same-site Referer that this source loaded.
+    referer_ok: bool,
     dead: bool,
 }
 
@@ -758,6 +773,7 @@ fn new_source(t: f64) -> SourceState {
         scores: Scores::default(),
         live: Vec::new(),
         recent_live: VecDeque::new(),
+        referer_exempt: 0,
         dead: Vec::new(),
         samples: VecDeque::new(),
         last: t,
@@ -1071,6 +1087,7 @@ impl DistributedScanDetector {
                 let h = self.hasher.hash_one((vhost.as_str(), "/"));
                 if let Some(s) = inner.sources.get_mut(&key) {
                     remember_live(s, h);
+                    s.last = s.last.max(secs(event.timestamp));
                 } else if inner.sources.len() < self.cfg.max_sources {
                     let mut s = new_source(secs(event.timestamp));
                     remember_live(&mut s, h);
@@ -1088,6 +1105,7 @@ impl DistributedScanDetector {
         let t = secs(event.timestamp);
         self.rotate_live(inner, t);
         let live_hash = self.hasher.hash_one((vhost.as_str(), template.as_str()));
+        let mut referer_ok = false;
         if dead {
             if inner.live_cur.contains(&live_hash) || inner.live_prev.contains(&live_hash) {
                 return None;
@@ -1098,11 +1116,13 @@ impl DistributedScanDetector {
                     .get("referer")
                     .and_then(|r| Self::same_site_link(r, &vhost, &template))
                 {
-                    // Trusted only when this source loaded the referring
+                    // Verified only when this source loaded the referring
                     // page: a Referer is attacker-controlled, and a rotating
                     // exit that never fetched the page cannot have clicked a
                     // link on it. Without the source level nothing is known
-                    // about the source: trust it (previous behaviour).
+                    // about the source: trust it. A verified link is still
+                    // evidence (a scanner may fetch the page first): see
+                    // `source_level` and `key_level`.
                     let verified = self.cfg.source_min_paths == 0 || {
                         let rh = self.hasher.hash_one((vhost.as_str(), rt.as_str()));
                         inner
@@ -1111,9 +1131,10 @@ impl DistributedScanDetector {
                             .is_some_and(|s| s.recent_live.contains(&rh))
                     };
                     if verified {
-                        return None;
+                        referer_ok = true;
+                    } else {
+                        inner.em.counters.referers_unverified += 1;
                     }
-                    inner.em.counters.referers_unverified += 1;
                 }
             }
         } else {
@@ -1127,6 +1148,7 @@ impl DistributedScanDetector {
             th: self.hasher.hash_one(template.as_str()),
             live_hash,
             declared_bot,
+            referer_ok,
             vhost,
             ua: ua.to_string(),
             template,
@@ -1233,10 +1255,11 @@ impl DistributedScanDetector {
         }
     }
 
-    fn sweep_keys(&self, inner: &mut Inner, t: f64, aggressive: bool) {
+    /// `keep`: a key that must survive (the one the current event updates).
+    fn sweep_keys(&self, inner: &mut Inner, t: f64, aggressive: bool, keep: Option<u64>) {
         let p = &self.p;
-        inner.keys.retain(|_, k| {
-            if !k.is_hot(t) {
+        inner.keys.retain(|id, k| {
+            if !k.is_hot(t) && Some(*id) != keep {
                 if t - k.last >= p.idle {
                     return false;
                 }
@@ -1256,7 +1279,7 @@ impl DistributedScanDetector {
             let mut v: Vec<(f64, u64, usize)> = inner
                 .keys
                 .iter()
-                .filter(|(_, k)| !k.is_hot(t))
+                .filter(|(id, k)| !k.is_hot(t) && Some(**id) != keep)
                 .map(|(id, k)| (evict_rank(k.last, k.entries.len()), *id, k.entries.len()))
                 .collect();
             v.sort_unstable_by(|a, b| a.0.total_cmp(&b.0));
@@ -1281,7 +1304,7 @@ impl DistributedScanDetector {
     fn sample_start(&self, inner: &mut Inner, len: usize) -> usize {
         inner.evict_seq = inner.evict_seq.wrapping_add(1);
         let r = self.hasher.hash_one(inner.evict_seq) as usize;
-        r % len.saturating_sub(EVICT_SAMPLE).max(1)
+        r % len.saturating_sub(EVICT_SAMPLE).clamp(1, EVICT_SAMPLE_SPAN)
     }
 
     /// Evict the first source by [`evict_rank`] among [`EVICT_SAMPLE`].
@@ -1305,14 +1328,14 @@ impl DistributedScanDetector {
     /// Evict the first cold key by [`evict_rank`] among [`EVICT_SAMPLE`]. `false` when
     /// all sampled keys are hot. The iteration order of the map is random
     /// per instance and changes as keys come and go.
-    fn evict_sampled_key(&self, inner: &mut Inner, t: f64) -> bool {
+    fn evict_sampled_key(&self, inner: &mut Inner, t: f64, keep: Option<u64>) -> bool {
         let skip = self.sample_start(inner, inner.keys.len());
         let victim = inner
             .keys
             .iter()
             .skip(skip)
             .take(EVICT_SAMPLE)
-            .filter(|(_, k)| !k.is_hot(t))
+            .filter(|(id, k)| !k.is_hot(t) && Some(**id) != keep)
             .map(|(id, k)| (evict_rank(k.last, k.entries.len()), *id))
             .min_by(|a, b| a.0.total_cmp(&b.0))
             .map(|v| v.1);
@@ -1351,6 +1374,12 @@ impl DistributedScanDetector {
                 s.scores.counter_evidence(p);
             }
             remember_live(s, obs.live_hash);
+            return false;
+        }
+        if obs.referer_ok && s.referer_exempt < REFERER_EXEMPT_PER_SOURCE {
+            // A visitor clicking a broken link on a page it loaded; only the
+            // first few such clicks are free.
+            s.referer_exempt += 1;
             return false;
         }
         if let Some(d) = s.dead.iter_mut().find(|(h, _)| *h == obs.th) {
@@ -1510,9 +1539,11 @@ impl DistributedScanDetector {
         if !inner.keys.contains_key(&id) {
             if inner.keys.len() >= self.cfg.max_keys {
                 if self.key_gate.ready() {
-                    self.sweep_keys(inner, obs.t, true);
+                    self.sweep_keys(inner, obs.t, true, None);
                 }
-                if inner.keys.len() >= self.cfg.max_keys && !self.evict_sampled_key(inner, obs.t) {
+                if inner.keys.len() >= self.cfg.max_keys
+                    && !self.evict_sampled_key(inner, obs.t, None)
+                {
                     return; // fail open (every sampled key is hot)
                 }
             }
@@ -1542,9 +1573,9 @@ impl DistributedScanDetector {
         let new_entry = !inner.keys[&id].entries.contains_key(&obs.source);
         if new_entry && inner.total_entries >= entry_cap {
             if self.entry_gate.ready() {
-                self.sweep_keys(inner, obs.t, true);
+                self.sweep_keys(inner, obs.t, true, Some(id));
             }
-            if inner.total_entries >= entry_cap && !self.evict_sampled_key(inner, obs.t) {
+            if inner.total_entries >= entry_cap && !self.evict_sampled_key(inner, obs.t, Some(id)) {
                 return; // fail open
             }
             if !inner.keys.contains_key(&id) {
@@ -1608,6 +1639,12 @@ impl DistributedScanDetector {
             }
             return;
         }
+        if obs.referer_ok {
+            // Followed a link on a page it loaded: not a participant (like a
+            // live first contact), but the dead request is evidence of the
+            // key — a scanner that fetches a page first is still stitched.
+            e.live = true;
+        }
         if let Some(d) = e.dead.iter_mut().find(|(h, _)| *h == obs.th) {
             d.1 = d.1.max(obs.t);
         } else if e.dead.len() < ENTRY_DEAD_CAP {
@@ -1633,10 +1670,12 @@ impl DistributedScanDetector {
         // observation that satisfies it again extends the hot period, so
         // background 404s on a popular User-Agent cannot keep a key hot).
         let mut fired = None;
-        // Large keys: at most one evaluation per STATS_MIN_INTERVAL_SECS
-        // (a first fire is delayed by at most that, a hot key re-fires —
-        // extends its hot period, runs the retro pass — at most that often).
-        let throttled = k.entries.len() > STATS_EXACT_ENTRIES
+        // Large hot keys re-evaluate at most once per STATS_MIN_INTERVAL_SECS
+        // (re-fire = hot period extension + retro pass; new participants of
+        // a hot key are signalled on their own request anyway). A first fire
+        // is always evaluated exactly.
+        let throttled = was_hot
+            && k.entries.len() > STATS_EXACT_ENTRIES
             && t - k.last_stats < STATS_MIN_INTERVAL_SECS
             && t >= k.last_stats;
         for (score, w, enabled) in [
@@ -1774,7 +1813,7 @@ impl DistributedScanDetector {
         inner.em.counters.observations += 1;
         if inner.em.counters.observations.is_multiple_of(SWEEP_EVERY) {
             self.sweep_sources(inner, obs.t, false);
-            self.sweep_keys(inner, obs.t, false);
+            self.sweep_keys(inner, obs.t, false, None);
         }
         let fired_source = self.cfg.source_min_paths > 0 && self.source_level(inner, &obs, out);
         if self.cfg.group_min_sources > 0 {
@@ -1833,7 +1872,7 @@ impl DistributedScanDetector {
             .is_none_or(|last| t - last >= EVAL_SWEEP_SECS || t < last)
         {
             self.sweep_sources(&mut inner, t, false);
-            self.sweep_keys(&mut inner, t, false);
+            self.sweep_keys(&mut inner, t, false, None);
             inner.last_eval_sweep = Some(t);
         }
         let state_on_slow = self.cfg.state_on_slow;
@@ -2266,28 +2305,72 @@ mod tests {
         assert_eq!(run(true), 4, "unverified same-site referers count");
         assert_eq!(run(false), 4);
 
-        // The same source loaded both referring pages first (a visitor
-        // clicking broken links): those two dead requests are skipped.
+        // The same source loaded the referring pages first (a visitor
+        // clicking broken links): the first three such clicks are free at
+        // the source level, later ones count (6 counted → fires at the 9th).
         let d = mk(DistributedScanConfig::default());
         d.process_multi(&req("100.64.6.1", "/blog/article", 200, UA, at(0.0)));
         d.process_multi(&req("100.64.6.1", "/", 200, UA, at(0.5)));
-        let before = d.counters().observations;
-        d.process_multi(&with_ref(
-            req("100.64.6.1", "/missing-1", 404, UA, at(1.0)),
-            "https://www.shop.example.org/blog/article",
-        ));
-        d.process_multi(&with_ref(
-            req("100.64.6.1", "/missing-3", 404, UA, at(2.0)),
-            "http://SHOP.example.org:8080/",
-        ));
-        assert_eq!(d.counters().observations, before, "verified links skipped");
+        let mut fired = None;
+        for i in 0..12 {
+            let r = if i % 2 == 0 {
+                "https://www.shop.example.org/blog/article"
+            } else {
+                "http://SHOP.example.org:8080/"
+            };
+            let out = d.process_multi(&with_ref(
+                req(
+                    "100.64.6.1",
+                    &format!("/missing-{i}"),
+                    404,
+                    UA,
+                    at(1.0 + i as f64),
+                ),
+                r,
+            ));
+            if fired.is_none() && out.iter().any(|s| s.reason.starts_with("Scan:")) {
+                fired = Some(i);
+            }
+        }
+        assert_eq!(fired, Some(8), "3 exempt clicks, then 6 counted");
+        assert_eq!(d.counters().referers_unverified, 0);
         // Another address presenting the same Referer did not load the page.
         d.process_multi(&with_ref(
-            req("100.64.6.2", "/missing-1", 404, UA, at(3.0)),
+            req("100.64.6.2", "/missing-1", 404, UA, at(30.0)),
             "https://shop.example.org/blog/article",
         ));
-        assert_eq!(d.counters().observations, before + 1);
         assert_eq!(d.counters().referers_unverified, 1);
+    }
+
+    // Visitors who follow a broken link from a page they loaded are never
+    // group participants, but a scan through rotating exits that fetch the
+    // home page first and then present it as Referer is still stitched.
+    #[test]
+    fn page_fetch_plus_forged_referer_is_still_stitched() {
+        let d = mk(DistributedScanConfig::default());
+        let mut participant_bans = 0;
+        for i in 0..20u32 {
+            let ip = exit(i);
+            d.process_multi(&req(&ip, "/", 200, UA, at(i as f64 * 2.0)));
+            participant_bans += d
+                .process_multi(&with_ref(
+                    req(
+                        &ip,
+                        &format!("/backup-{i}.zip"),
+                        404,
+                        UA,
+                        at(i as f64 * 2.0 + 0.5),
+                    ),
+                    "https://shop.example.org/",
+                ))
+                .len();
+        }
+        assert!(d.counters().keys_turned_hot > 0, "{:?}", d.counters());
+        assert!(d.evaluate(at(41.0)).under_attack);
+        assert_eq!(
+            participant_bans, 0,
+            "verified link followers are not banned as participants"
+        );
     }
 
     // A scanner that sends `Referer: https://<site>/` with every probe is

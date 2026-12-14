@@ -39,51 +39,23 @@ Never counted:
   documentation ranges);
 - crawler User-Agents in `ignore_user_agents`, verified by ASN like in
   `detector.campaign` (`ignore_user_agents_asns`, `ignore_user_agents_unverified`);
-- with `trust_same_site_referer` (default on): a dead request whose Referer
+- with `trust_same_site_referer` (default on), a dead request whose Referer
   is **another** page of the same site (host equal to the vhost modulo a
-  leading `www.`) — a visitor clicking a broken link — **provided the same
-  source loaded that page** (a live request for the Referer's path template,
-  the home page included, among its last 16 live templates). The Referer is
-  attacker-controlled: a scanner that sends `Referer: https://<site>/` with
-  every probe, from addresses that never fetched the page, is still counted
-  (`referers_unverified` counter). A Referer equal to the requested URL
-  (scanners following a redirect send that) always counts. With the source
-  level off (`source_min_paths: 0`) nothing is known about the source and
-  the Referer is trusted unverified;
-- request targets that are not origin-form after normalisation (not
-  starting with `/`): `-`, `*`, `CONNECT host:443` authority form, TLS or
-  SOCKS bytes sent to the HTTP port. This protocol noise comes from many
-  unrelated sources, mostly with an empty User-Agent, and would otherwise
-  stitch into a "scan" group on the default server;
-- `/`, static assets (`ignore_extensions`), well-known files
-  (`ignore_paths`: `/robots.txt`, `/favicon.ico`, `/.well-known/`, `/ads.txt`,
-  `/llms.txt`, `/security.txt`, `/manifest.json` …), any last segment
-  containing `sitemap`, and broken-link artifacts of crawlers resolving
-  `mailto:` / `javascript:` / bare host names as relative links (a last
-  segment with `@`, starting with `www.`, `mailto`, `tel:`, … or looking like
-  a host name such as `shop.example.org`, or `http:/` inside the path);
-
-**Sequential test.** The evidence feeds Wald's sequential probability ratio
-test in CUSUM form — the Threshold Random Walk idea of Jung, Paxson, Berger
-and Balakrishnan ("Fast Portscan Detection Using Sequential Hypothesis
-Testing", 2004), here over distinct never-live paths instead of failed
-connections:
-
-```
-a = ln(θ1/θ0)          added per novel dead observation     (defaults: 1.609)
-b = ln((1-θ0)/(1-θ1))  subtracted per live observation      (defaults: 1.224)
-h = ln((1-β)/α)        decision threshold                   (defaults: 9.159)
-```
-
-with θ0 = `p_dead_benign`, θ1 = `p_dead_scan`, α = `false_positive_rate`,
-β = `miss_rate`. Every accumulator keeps a *fast* and a *slow* score that
-leak `h` per `window_secs` resp. `slow_window_secs`, so a change is detected
-at any time and old evidence fades. Scores are capped at `2h` (CUSUM cap):
-after the evidence stops, the alarm condition ends within one horizon
-(fast: `window_secs`, slow: `slow_window_secs`), however long the scan ran.
-With the defaults six novel dead paths within a few seconds reach `h`; one
-new dead path every ten minutes reaches it through the slow horizon after
-seven probes.
+  leading `www.`) **that the same source loaded** (a live request for the
+  Referer's path template, the home page included, among its last 16 live
+  templates) — a visitor clicking a broken link — is treated gently: at the
+  source level the first 3 such requests of a source are free, later ones
+  count; in a group / vhost key it marks the source as a live first contact
+  (never a participant, never banned through the key) but still counts as
+  evidence of the key. The Referer is attacker-controlled: a scanner that
+  presents `Referer: https://<site>/` from addresses that never fetched the
+  page is counted like any other request (`referers_unverified` counter);
+  one that fetches the page first is still stitched (the key turns hot, the
+  state is raised) but its exits are not banned through the key — the same
+  limit as any exit that makes one live request first. A Referer equal to
+  the requested URL (scanners following a redirect send that) always counts.
+  With the source level off (`source_min_paths: 0`) nothing is known about
+  the source and the Referer is trusted unverified.
 
 **Self-declared crawlers** (`ignore_declared_bots`, default on: a
 User-Agent containing `http://` or `https://`) crawl stale links from many
@@ -222,7 +194,7 @@ All keys are optional.
 | `extra_ignore_extensions` | `[]` | appended |
 | `ignore_paths` | well-known files (see above) | prefixes, replaces the default |
 | `extra_ignore_paths` | `[]` | appended |
-| `trust_same_site_referer` | true | needs metadata `referer`; only when the source loaded the referring page |
+| `trust_same_site_referer` | true | needs metadata `referer`; see above |
 | `live_memory_secs` | 604800 | two generations: remembered ½..1× this |
 | `max_live_paths` | 400000 | |
 | `ipv6_prefix` | 64 | 0 = per address, else 48..128 |
