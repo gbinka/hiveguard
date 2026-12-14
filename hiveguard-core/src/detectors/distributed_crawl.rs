@@ -462,7 +462,7 @@ mod tests {
         })
     }
 
-    const SEARCH: &str = "/cgi-bin/koha/opac-search.pl?q=kw:etnografia";
+    const SEARCH: &str = "/cgi-bin/koha/opac-search.pl?q=kw:folklore";
 
     #[test]
     fn many_fresh_ips_switch_on_and_never_emit_signals() {

@@ -1222,7 +1222,7 @@ mod tests {
             assert!(s.reason.contains("query pattern"), "{p}: {}", s.reason);
         }
         for p in [
-            "/search?q=etnografia+polska",
+            "/search?q=folk+music+history",
             "/cgi-bin/koha/opac-search.pl?q=kw:passwords&sort_by=relevance",
             "/wp-json/batch/v1",
             "/?s=windows+ini+files",

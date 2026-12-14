@@ -185,12 +185,14 @@ fn main() {
     let _ = out.flush();
     let c = det.counters();
     eprintln!(
-        "events={events} bad_lines={bad_lines} observations={} signals_source={} signals_group={} suppressed={} keys_turned_hot={} transitions={transitions} pending_retro={}",
+        "events={events} bad_lines={bad_lines} observations={} signals_source={} signals_group={} suppressed={} keys_turned_hot={} transitions={transitions} pending_retro={} evicted={} referers_unverified={}",
         c.observations,
         per_level.get("source").copied().unwrap_or(0),
         per_level.get("group").copied().unwrap_or(0),
         c.signals_suppressed,
         c.keys_turned_hot,
-        c.pending_retro
+        c.pending_retro,
+        c.evicted,
+        c.referers_unverified
     );
 }

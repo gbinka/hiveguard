@@ -39,11 +39,17 @@ Never counted:
   documentation ranges);
 - crawler User-Agents in `ignore_user_agents`, verified by ASN like in
   `detector.campaign` (`ignore_user_agents_asns`, `ignore_user_agents_unverified`);
-- with `ignore_declared_bots` (default on): any User-Agent containing
-  `http://` or `https://`. Self-declared crawlers publish an info URL, crawl
-  stale links from many addresses and look exactly like a rotating-proxy scan.
-  **This is spoofable** — an attacker who puts a URL into the User-Agent is
-  invisible to this detector (all other detectors still see the traffic);
+- with `trust_same_site_referer` (default on): a dead request whose Referer
+  is **another** page of the same site (host equal to the vhost modulo a
+  leading `www.`) — a visitor clicking a broken link — **provided the same
+  source loaded that page** (a live request for the Referer's path template,
+  the home page included, among its last 16 live templates). The Referer is
+  attacker-controlled: a scanner that sends `Referer: https://<site>/` with
+  every probe, from addresses that never fetched the page, is still counted
+  (`referers_unverified` counter). A Referer equal to the requested URL
+  (scanners following a redirect send that) always counts. With the source
+  level off (`source_min_paths: 0`) nothing is known about the source and
+  the Referer is trusted unverified;
 - request targets that are not origin-form after normalisation (not
   starting with `/`): `-`, `*`, `CONNECT host:443` authority form, TLS or
   SOCKS bytes sent to the HTTP port. This protocol noise comes from many
@@ -56,10 +62,6 @@ Never counted:
   `mailto:` / `javascript:` / bare host names as relative links (a last
   segment with `@`, starting with `www.`, `mailto`, `tel:`, … or looking like
   a host name such as `shop.example.org`, or `http:/` inside the path);
-- with `trust_same_site_referer` (default on): a dead request whose Referer
-  is **another** page of the same site (host equal to the vhost modulo a
-  leading `www.`) — a visitor clicking a broken link. A Referer equal to the
-  requested URL (scanners following a redirect send that) still counts.
 
 **Sequential test.** The evidence feeds Wald's sequential probability ratio
 test in CUSUM form — the Threshold Random Walk idea of Jung, Paxson, Berger
@@ -82,6 +84,17 @@ after the evidence stops, the alarm condition ends within one horizon
 With the defaults six novel dead paths within a few seconds reach `h`; one
 new dead path every ten minutes reaches it through the slow horizon after
 seven probes.
+
+**Self-declared crawlers** (`ignore_declared_bots`, default on: a
+User-Agent containing `http://` or `https://`) crawl stale links from many
+addresses and would look like a rotating-proxy scan — but the info URL is
+spoofable, so they are not skipped. They are observed at the source level
+like everybody else; they never take part in the vhost level; and their
+group fires only when its sources are spread like a rotating residential
+egress: at least `declared_bot_min_networks` (default 10) /24 (/48) networks
+and at most 4 sources per 3 networks. A crawler's own few ranges never
+satisfy that; a scan through residential exits (one address per network)
+does.
 
 ## The three levels
 
@@ -153,9 +166,23 @@ looks like a distributed scan (banning on it produced false positives in an
 offline evaluation). It catches a scan with a random User-Agent per request
 and only raises the state.
 
-A global budget caps the signals at `max_signals_per_hour` (sliding hour);
-signals beyond it are dropped and counted, so a one-shot campaign through
-100 000 exits cannot flood the firewall.
+Budgets cap the signals per sliding hour: `max_signals_per_hour` for the
+source level and, separately, for every group key, and
+`max_total_signals_per_hour` for all of them together. Signals beyond a
+budget are dropped and counted (`signals_suppressed`); the under-attack
+state does not depend on budgets. A one-shot campaign through 100 000 exits
+cannot flood the firewall, and a noisy decoy scan cannot spend the budget of
+another scan (a single shared budget let one decoy silence the detector for
+an hour).
+
+**Memory pressure.** All maps are bounded. A full map is swept at most once
+a second down to 90 % (lowest by least-recent-use, where more sources of a
+key / more dead paths of a source buy time; hot keys are kept), and between
+sweeps a new entry evicts one sampled entry instead of being refused. A
+flood of random User-Agents or Host headers therefore cannot lock a real
+campaign out of the key map. Keys with more than 64 entries evaluate their
+firing condition at most once per second of event time (a first fire is at
+most a second late), which bounds the per-event cost under a 404 flood.
 
 ## Config
 
@@ -181,25 +208,27 @@ All keys are optional.
 | `participant_min_paths` | 2 | 1..16 |
 | `ban_duration_secs` | 86400 | |
 | `participant_ban_secs` | 3600 | 0 = conservative mode (see above) |
-| `max_signals_per_hour` | 600 | 0 = never signal (state only) |
+| `max_signals_per_hour` | 600 | per budget: source level, each group key; 0 = never signal (state only) |
+| `max_total_signals_per_hour` | 3000 | all signals together |
 | `retro_batch` | 20 | |
 | `max_retro_bans` | 500 | per trigger |
 | `ignore_user_agents` | `Googlebot, bingbot, Jetpack, WordPress/, UptimeRobot` | replaces the default |
 | `extra_ignore_user_agents` | `[]` | appended |
 | `ignore_user_agents_asns` | `[15169, 8075, 13238, 714, 2635]` | verification of UA matches |
 | `ignore_user_agents_unverified` | true | events without `geo_asn` |
-| `ignore_declared_bots` | true | UA with `http://` / `https://` |
+| `ignore_declared_bots` | true | UA with `http://` / `https://`: no vhost level, group needs a rotating egress |
+| `declared_bot_min_networks` | 10 | see above |
 | `ignore_extensions` | `.css .js .mjs .map .png .jpg .jpeg .gif .webp .avif .svg .ico .woff .woff2 .ttf .eot .mp4 .webm .pdf` | replaces the default |
 | `extra_ignore_extensions` | `[]` | appended |
 | `ignore_paths` | well-known files (see above) | prefixes, replaces the default |
 | `extra_ignore_paths` | `[]` | appended |
-| `trust_same_site_referer` | true | needs metadata `referer` |
+| `trust_same_site_referer` | true | needs metadata `referer`; only when the source loaded the referring page |
 | `live_memory_secs` | 604800 | two generations: remembered ½..1× this |
 | `max_live_paths` | 400000 | |
 | `ipv6_prefix` | 64 | 0 = per address, else 48..128 |
 | `max_sources` | 100000 | group/vhost entries: 2× this in total |
 | `max_keys` | 20000 | group + vhost keys |
-| `max_sources_per_key` | 2048 | oldest non-signalled (else oldest) entry dropped |
+| `max_sources_per_key` | 512 | oldest non-signalled (else oldest) entry dropped |
 | `flag_file` | `/run/hiveguard/under_attack_scan` | absolute, `""` = none |
 | `eval_interval_secs` | 5 | 1..300 |
 | `state_on_slow` | false | let slow-horizon firings raise the state too |

@@ -19,9 +19,12 @@
 //! files, sitemaps and broken-link artifacts (`mailto:` resolved as a
 //! relative URL …) and non-origin-form request targets (`-`, `*`,
 //! `host:443`, TLS bytes sent to the HTTP port) never count, nor do
-//! whitelisted sources, exempt crawler
-//! User-Agents ([`UaIgnore`]) and self-declared crawlers (a User-Agent with
-//! an info URL), nor dead links followed from a same-site page (Referer).
+//! whitelisted sources and exempt crawler User-Agents ([`UaIgnore`]), nor
+//! dead links followed from a same-site page (Referer) that the same source
+//! loaded (an unverified Referer is attacker-controlled and counts).
+//! Self-declared crawlers (a User-Agent with an info URL — spoofable) are
+//! observed at the source level, never at the vhost level, and their group
+//! fires only when its sources are spread like a rotating egress.
 //!
 //! **Test.** Wald's sequential probability ratio test in CUSUM form (the TRW
 //! idea of Jung, Paxson, Berger and Balakrishnan, 2004): every novel dead
@@ -128,8 +131,31 @@ const REASON_SAMPLES: usize = 3;
 const SEVERITY: u8 = 130;
 const SOURCE_CONFIDENCE: f32 = 0.9;
 const GROUP_CONFIDENCE: f32 = 0.85;
-/// Sliding window of the global signal budget.
+/// Sliding window of the signal budgets.
 const BUDGET_WINDOW_SECS: f64 = 3600.0;
+/// Live templates per source remembered for Referer verification.
+const SOURCE_RECENT_LIVE: usize = 16;
+/// Keys with more entries than this evaluate their firing condition at
+/// most once per [`STATS_MIN_INTERVAL_SECS`] of event time (the statistics
+/// walk every entry; a flood must not turn each dead request into a full
+/// scan of the key). Smaller keys are evaluated on every dead request.
+const STATS_EXACT_ENTRIES: usize = 64;
+const STATS_MIN_INTERVAL_SECS: f64 = 1.0;
+/// A full map is swept down to this share of its bound (lowest scores out).
+const EVICT_TO: f64 = 0.9;
+/// Between sweeps a full map makes room for a new entry by evicting the
+/// lowest-score cold entry among this many (sampled eviction).
+const EVICT_SAMPLE: usize = 8;
+/// Eviction order: least recently used first, where every source of a key
+/// beyond the first (every dead path of a source beyond the first) counts
+/// as this many seconds of recency. Junk keys of a random-User-Agent flood
+/// hold one source each and go first; a campaign's key gains a source per
+/// rotating exit and buys time; a fresh key is never behind older junk.
+const EVICT_BONUS_SECS: f64 = 60.0;
+
+fn evict_rank(last: f64, extra: usize) -> f64 {
+    last + EVICT_BONUS_SECS * extra.saturating_sub(1) as f64
+}
 /// `evaluate` sweeps idle state at most this often (seconds of `now`).
 const EVAL_SWEEP_SECS: f64 = 60.0;
 
@@ -203,8 +229,13 @@ pub struct DistributedScanConfig {
     /// conservative mode: such participants are not signalled at all until
     /// they reach `participant_min_paths` while the key is hot.
     pub participant_ban_secs: u64,
-    /// Global budget: signals per sliding hour (beyond: dropped, counted).
+    /// Signal budget per sliding hour, separately for the source level and
+    /// for every group key (beyond: dropped, counted). A noisy decoy scan
+    /// therefore cannot spend the budget of another scan.
     pub max_signals_per_hour: usize,
+    /// Budget of all signals together per sliding hour (bounds the firewall
+    /// load of a campaign through very many keys).
+    pub max_total_signals_per_hour: usize,
     /// Retro signals emitted per processed event.
     pub retro_batch: usize,
     /// Retro signals queued per group trigger.
@@ -214,15 +245,27 @@ pub struct DistributedScanConfig {
     pub extra_ignore_user_agents: Vec<String>,
     pub ignore_user_agents_asns: Vec<u32>,
     pub ignore_user_agents_unverified: bool,
-    /// Skip User-Agents carrying an info URL (`http://` / `https://`).
+    /// User-Agents carrying an info URL (`http://` / `https://`) —
+    /// self-declared crawlers — never take part in the vhost level, and
+    /// their group fires only when its sources are spread over at least
+    /// `declared_bot_min_networks` networks with at most 4 sources per 3
+    /// networks (a rotating residential egress, not a crawler's own ranges).
+    /// They are always observed at the source level: the info URL is
+    /// spoofable and must not hide a scan.
     pub ignore_declared_bots: bool,
+    /// See `ignore_declared_bots`.
+    pub declared_bot_min_networks: usize,
     /// Path suffixes never counted (case-insensitive).
     pub ignore_extensions: Vec<String>,
     pub extra_ignore_extensions: Vec<String>,
     /// Path prefixes never counted (case-insensitive).
     pub ignore_paths: Vec<String>,
     pub extra_ignore_paths: Vec<String>,
-    /// Skip dead requests linked from another page of the same site.
+    /// Skip a dead request linked from another page of the same site, but
+    /// only when the same source loaded that page (a live request for the
+    /// Referer's template): a forged Referer from a rotating exit that never
+    /// fetched the page still counts. With the source level off
+    /// (`source_min_paths: 0`) the Referer cannot be verified and is trusted.
     pub trust_same_site_referer: bool,
     /// How long a template seen live stays "not novel" (two generations).
     pub live_memory_secs: u64,
@@ -265,6 +308,7 @@ impl Default for DistributedScanConfig {
             ban_duration_secs: 86_400,
             participant_ban_secs: 3600,
             max_signals_per_hour: 600,
+            max_total_signals_per_hour: 3000,
             retro_batch: 20,
             max_retro_bans: 500,
             ignore_user_agents: default_campaign_ignore_user_agents(),
@@ -272,6 +316,7 @@ impl Default for DistributedScanConfig {
             ignore_user_agents_asns: default_ignore_user_agent_asns(),
             ignore_user_agents_unverified: true,
             ignore_declared_bots: true,
+            declared_bot_min_networks: 10,
             ignore_extensions: default_ignore_extensions(),
             extra_ignore_extensions: Vec::new(),
             ignore_paths: default_scan_ignore_paths(),
@@ -282,7 +327,7 @@ impl Default for DistributedScanConfig {
             ipv6_prefix: DEFAULT_IPV6_PREFIX,
             max_sources: 100_000,
             max_keys: 20_000,
-            max_sources_per_key: 2048,
+            max_sources_per_key: 512,
             state_on_slow: false,
         }
     }
@@ -484,6 +529,11 @@ pub struct ScanCounters {
     pub tracked_sources: usize,
     pub tracked_keys: usize,
     pub pending_retro: usize,
+    /// Same-site Referers that were not trusted: the source never loaded
+    /// the referring page (forged Referer or page served from cache).
+    pub referers_unverified: u64,
+    /// Sources / keys evicted (lowest score first) from a full map.
+    pub evicted: u64,
 }
 
 /// Derived, immutable parameters.
@@ -557,6 +607,8 @@ impl Scores {
 struct SourceState {
     scores: Scores,
     live: Vec<u64>,
+    /// Recent live `(vhost, template)` hashes, for Referer verification.
+    recent_live: VecDeque<u64>,
     dead: Vec<(u64, f64)>,
     samples: VecDeque<Box<str>>,
     last: f64,
@@ -602,6 +654,8 @@ struct KeyState {
     /// count dead requests after this time, so a few unrelated 404s on a
     /// busy User-Agent cannot re-ignite a key hours after a scan ended.
     episode_floor: f64,
+    /// Event time of the last evaluation of the firing condition.
+    last_stats: f64,
 }
 
 impl KeyState {
@@ -622,6 +676,8 @@ impl KeyState {
 }
 
 struct Pending {
+    /// Group key whose budget the signal spends.
+    key: u64,
     source: IpNet,
     reason: String,
     ban: Duration,
@@ -630,7 +686,12 @@ struct Pending {
 /// Signal output side: budget, counters, retro queue.
 #[derive(Default)]
 struct Emitter {
+    /// Source-level budget.
     budget: VecDeque<f64>,
+    /// Per group key budgets.
+    key_budgets: HashMap<u64, VecDeque<f64>>,
+    /// All signals.
+    total: VecDeque<f64>,
     counters: ScanCounters,
     pending: VecDeque<Pending>,
 }
@@ -647,6 +708,8 @@ struct Inner {
     on: bool,
     on_since: f64,
     last_eval_sweep: Option<f64>,
+    /// Sequence number feeding the random start of sampled evictions.
+    evict_seq: u64,
 }
 
 /// One accepted request.
@@ -660,6 +723,10 @@ struct Obs {
     template: String,
     /// Hash of the template (per-key distinct counting).
     th: u64,
+    /// Hash of `(vhost, template)` (live memory, Referer verification).
+    live_hash: u64,
+    /// Self-declared crawler (`ignore_declared_bots`).
+    declared_bot: bool,
     dead: bool,
 }
 
@@ -674,6 +741,28 @@ pub struct DistributedScanDetector {
     key_gate: FullSweepGate,
     entry_gate: FullSweepGate,
     inner: Mutex<Inner>,
+}
+
+/// Most recent live `(vhost, template)` hashes of a source (LRU ring).
+fn remember_live(s: &mut SourceState, h: u64) {
+    if let Some(i) = s.recent_live.iter().position(|x| *x == h) {
+        s.recent_live.remove(i);
+    } else if s.recent_live.len() >= SOURCE_RECENT_LIVE {
+        s.recent_live.pop_front();
+    }
+    s.recent_live.push_back(h);
+}
+
+fn new_source(t: f64) -> SourceState {
+    SourceState {
+        scores: Scores::default(),
+        live: Vec::new(),
+        recent_live: VecDeque::new(),
+        dead: Vec::new(),
+        samples: VecDeque::new(),
+        last: t,
+        quiet_until: f64::NEG_INFINITY,
+    }
 }
 
 /// Event time in fractional seconds.
@@ -925,17 +1014,16 @@ impl DistributedScanDetector {
         last.contains("sitemap") || is_link_artifact(&low, last)
     }
 
-    /// The Referer is another page of the same site (a broken link was
-    /// clicked or crawled), not the URL itself (a scanner following a
-    /// redirect sends the URL as Referer).
-    fn same_site_link(referer: &str, vhost: &str, template: &str) -> bool {
-        let Some((host, path)) = split_referer(referer) else {
-            return false;
-        };
+    /// The template of the Referer when it is another page of the same site
+    /// (a broken link was clicked or crawled), not the URL itself (a scanner
+    /// following a redirect sends the URL as Referer).
+    fn same_site_link(referer: &str, vhost: &str, template: &str) -> Option<String> {
+        let (host, path) = split_referer(referer)?;
         let same = host == vhost
             || host.strip_prefix("www.") == Some(vhost)
             || vhost.strip_prefix("www.") == Some(host.as_str());
-        same && path_template(path) != template
+        let rt = path_template(path);
+        (same && rt != template).then_some(rt)
     }
 
     fn rotate_live(&self, inner: &mut Inner, t: f64) {
@@ -968,24 +1056,35 @@ impl DistributedScanDetector {
             .get("user_agent")
             .map(String::as_str)
             .unwrap_or("");
-        if self.cfg.ignore_declared_bots && is_declared_bot(ua) {
-            return None;
-        }
-        if self.is_ignored_path(path) {
-            return None;
-        }
+        let declared_bot = self.cfg.ignore_declared_bots && is_declared_bot(ua);
         let template = path_template(path);
-        if template == "/" {
-            return None;
-        }
-        if self.ua_ignore.exempt(ua, event) || self.whitelist.contains(&event.source_ip) {
-            return None;
-        }
         let vhost = event
             .metadata
             .get("vhost")
             .map(|v| v.trim().to_ascii_lowercase())
             .unwrap_or_default();
+        if template == "/" {
+            // Never evidence, but a visitor who loaded the home page may
+            // click a broken link on it: remember it for the Referer check.
+            if !dead && self.cfg.trust_same_site_referer && self.cfg.source_min_paths > 0 {
+                let key = source_key(event.source_ip, self.cfg.ipv6_prefix);
+                let h = self.hasher.hash_one((vhost.as_str(), "/"));
+                if let Some(s) = inner.sources.get_mut(&key) {
+                    remember_live(s, h);
+                } else if inner.sources.len() < self.cfg.max_sources {
+                    let mut s = new_source(secs(event.timestamp));
+                    remember_live(&mut s, h);
+                    inner.sources.insert(key, s);
+                }
+            }
+            return None;
+        }
+        if self.is_ignored_path(path) {
+            return None;
+        }
+        if self.ua_ignore.exempt(ua, event) || self.whitelist.contains(&event.source_ip) {
+            return None;
+        }
         let t = secs(event.timestamp);
         self.rotate_live(inner, t);
         let live_hash = self.hasher.hash_one((vhost.as_str(), template.as_str()));
@@ -994,10 +1093,27 @@ impl DistributedScanDetector {
                 return None;
             }
             if self.cfg.trust_same_site_referer && !vhost.is_empty() {
-                if let Some(r) = event.metadata.get("referer") {
-                    if Self::same_site_link(r, &vhost, &template) {
+                if let Some(rt) = event
+                    .metadata
+                    .get("referer")
+                    .and_then(|r| Self::same_site_link(r, &vhost, &template))
+                {
+                    // Trusted only when this source loaded the referring
+                    // page: a Referer is attacker-controlled, and a rotating
+                    // exit that never fetched the page cannot have clicked a
+                    // link on it. Without the source level nothing is known
+                    // about the source: trust it (previous behaviour).
+                    let verified = self.cfg.source_min_paths == 0 || {
+                        let rh = self.hasher.hash_one((vhost.as_str(), rt.as_str()));
+                        inner
+                            .sources
+                            .get(&source_key(event.source_ip, self.cfg.ipv6_prefix))
+                            .is_some_and(|s| s.recent_live.contains(&rh))
+                    };
+                    if verified {
                         return None;
                     }
+                    inner.em.counters.referers_unverified += 1;
                 }
             }
         } else {
@@ -1009,6 +1125,8 @@ impl DistributedScanDetector {
             ip: event.source_ip,
             source: source_key(event.source_ip, self.cfg.ipv6_prefix),
             th: self.hasher.hash_one(template.as_str()),
+            live_hash,
+            declared_bot,
             vhost,
             ua: ua.to_string(),
             template,
@@ -1041,11 +1159,13 @@ impl DistributedScanDetector {
         }
     }
 
-    /// Push a signal unless the hourly budget is exhausted.
+    /// Push a signal unless its budget (source level: `bucket` = `None`;
+    /// group key: `Some(key id)`) or the total budget is exhausted.
     #[allow(clippy::too_many_arguments)]
     fn emit(
         &self,
         em: &mut Emitter,
+        bucket: Option<u64>,
         source: IpNet,
         level: ScanLevel,
         reason: &str,
@@ -1054,18 +1174,25 @@ impl DistributedScanDetector {
         out: &mut Vec<DetectionSignal>,
     ) {
         let t = secs(ts);
-        while em
-            .budget
-            .front()
-            .is_some_and(|&x| x < t - BUDGET_WINDOW_SECS)
+        let prune = |q: &mut VecDeque<f64>| {
+            while q.front().is_some_and(|&x| x < t - BUDGET_WINDOW_SECS) {
+                q.pop_front();
+            }
+        };
+        prune(&mut em.total);
+        let own = match bucket {
+            None => &mut em.budget,
+            Some(k) => em.key_budgets.entry(k).or_default(),
+        };
+        prune(own);
+        if own.len() >= self.cfg.max_signals_per_hour
+            || em.total.len() >= self.cfg.max_total_signals_per_hour
         {
-            em.budget.pop_front();
-        }
-        if em.budget.len() >= self.cfg.max_signals_per_hour {
             em.counters.signals_suppressed += 1;
             return;
         }
-        em.budget.push_back(t);
+        own.push_back(t);
+        em.total.push_back(t);
         em.counters.signals_emitted += 1;
         match level {
             ScanLevel::Source => em.counters.source_signals += 1,
@@ -1087,6 +1214,23 @@ impl DistributedScanDetector {
             // unit of evidence (e.g. browsing users).
             !(aggressive && s.scores.peek_max(t, p) < p.a)
         });
+        // Still full: evict by `evict_rank` (least recently used, score
+        // more sources / paths buy time) instead of refusing new sources — refusing would let a flood of
+        // fresh addresses blind the detector to the scan that follows.
+        let limit = (self.cfg.max_sources as f64 * EVICT_TO) as usize;
+        if aggressive && inner.sources.len() > limit {
+            let mut v: Vec<(f64, IpNet)> = inner
+                .sources
+                .iter()
+                .map(|(k, s)| (evict_rank(s.last, s.dead.len()), *k))
+                .collect();
+            let n = v.len() - limit;
+            v.select_nth_unstable_by(n - 1, |a, b| a.0.total_cmp(&b.0));
+            for (_, k) in &v[..n] {
+                inner.sources.remove(k);
+            }
+            inner.em.counters.evicted += n as u64;
+        }
     }
 
     fn sweep_keys(&self, inner: &mut Inner, t: f64, aggressive: bool) {
@@ -1104,6 +1248,80 @@ impl DistributedScanDetector {
             true
         });
         inner.total_entries = inner.keys.values().map(|k| k.entries.len()).sum();
+        // Still full (keys or entries): evict cold keys by `evict_rank`. Hot keys are kept; a flood of random User-Agents or Host
+        // headers must not lock a real campaign's key out (fail open).
+        let key_limit = (self.cfg.max_keys as f64 * EVICT_TO) as usize;
+        let entry_limit = (self.cfg.max_sources.saturating_mul(2) as f64 * EVICT_TO) as usize;
+        if aggressive && (inner.keys.len() > key_limit || inner.total_entries > entry_limit) {
+            let mut v: Vec<(f64, u64, usize)> = inner
+                .keys
+                .iter()
+                .filter(|(_, k)| !k.is_hot(t))
+                .map(|(id, k)| (evict_rank(k.last, k.entries.len()), *id, k.entries.len()))
+                .collect();
+            v.sort_unstable_by(|a, b| a.0.total_cmp(&b.0));
+            for (_, id, n) in v {
+                if inner.keys.len() <= key_limit && inner.total_entries <= entry_limit {
+                    break;
+                }
+                inner.keys.remove(&id);
+                inner.total_entries = inner.total_entries.saturating_sub(n);
+                inner.em.counters.evicted += 1;
+            }
+        }
+        let Inner { keys, em, .. } = inner;
+        em.key_budgets.retain(|id, q| {
+            keys.contains_key(id) && q.back().is_some_and(|&x| x >= t - BUDGET_WINDOW_SECS)
+        });
+    }
+
+    /// Random start of an eviction sample in a map of `len` entries. The
+    /// map's own iteration order is no sample: hashbrown reuses freed slots,
+    /// so the first entries are the newest ones.
+    fn sample_start(&self, inner: &mut Inner, len: usize) -> usize {
+        inner.evict_seq = inner.evict_seq.wrapping_add(1);
+        let r = self.hasher.hash_one(inner.evict_seq) as usize;
+        r % len.saturating_sub(EVICT_SAMPLE).max(1)
+    }
+
+    /// Evict the first source by [`evict_rank`] among [`EVICT_SAMPLE`].
+    /// `false` when the map is empty.
+    fn evict_sampled_source(&self, inner: &mut Inner) -> bool {
+        let skip = self.sample_start(inner, inner.sources.len());
+        let victim = inner
+            .sources
+            .iter()
+            .skip(skip)
+            .take(EVICT_SAMPLE)
+            .map(|(k, s)| (evict_rank(s.last, s.dead.len()), *k))
+            .min_by(|a, b| a.0.total_cmp(&b.0))
+            .map(|v| v.1);
+        let Some(v) = victim else { return false };
+        inner.sources.remove(&v);
+        inner.em.counters.evicted += 1;
+        true
+    }
+
+    /// Evict the first cold key by [`evict_rank`] among [`EVICT_SAMPLE`]. `false` when
+    /// all sampled keys are hot. The iteration order of the map is random
+    /// per instance and changes as keys come and go.
+    fn evict_sampled_key(&self, inner: &mut Inner, t: f64) -> bool {
+        let skip = self.sample_start(inner, inner.keys.len());
+        let victim = inner
+            .keys
+            .iter()
+            .skip(skip)
+            .take(EVICT_SAMPLE)
+            .filter(|(_, k)| !k.is_hot(t))
+            .map(|(id, k)| (evict_rank(k.last, k.entries.len()), *id))
+            .min_by(|a, b| a.0.total_cmp(&b.0))
+            .map(|v| v.1);
+        let Some(v) = victim else { return false };
+        if let Some(k) = inner.keys.remove(&v) {
+            inner.total_entries = inner.total_entries.saturating_sub(k.entries.len());
+        }
+        inner.em.counters.evicted += 1;
+        true
     }
 
     /// Level `source`. Returns whether the source was signalled.
@@ -1114,21 +1332,12 @@ impl DistributedScanDetector {
                 if self.source_gate.ready() {
                     self.sweep_sources(inner, obs.t, true);
                 }
-                if inner.sources.len() >= self.cfg.max_sources {
+                if inner.sources.len() >= self.cfg.max_sources && !self.evict_sampled_source(inner)
+                {
                     return false; // fail open: do not track the new source
                 }
             }
-            inner.sources.insert(
-                obs.source,
-                SourceState {
-                    scores: Scores::default(),
-                    live: Vec::new(),
-                    dead: Vec::new(),
-                    samples: VecDeque::new(),
-                    last: obs.t,
-                    quiet_until: f64::NEG_INFINITY,
-                },
-            );
+            inner.sources.insert(obs.source, new_source(obs.t));
         }
         let Inner { sources, em, .. } = inner;
         let Some(s) = sources.get_mut(&obs.source) else {
@@ -1141,6 +1350,7 @@ impl DistributedScanDetector {
                 s.live.push(obs.th);
                 s.scores.counter_evidence(p);
             }
+            remember_live(s, obs.live_hash);
             return false;
         }
         if let Some(d) = s.dead.iter_mut().find(|(h, _)| *h == obs.th) {
@@ -1186,6 +1396,7 @@ impl DistributedScanDetector {
         );
         self.emit(
             em,
+            None,
             obs.source,
             ScanLevel::Source,
             &reason,
@@ -1268,7 +1479,17 @@ impl DistributedScanDetector {
         out: &mut Vec<DetectionSignal>,
     ) {
         let p = &self.p;
+        if obs.declared_bot && level == ScanLevel::Vhost {
+            return; // self-declared crawlers never raise the vhost level
+        }
         let (min_sources, min_networks, min_paths) = match level {
+            ScanLevel::Group if obs.declared_bot => (
+                self.cfg.group_min_sources,
+                self.cfg
+                    .group_min_networks
+                    .max(self.cfg.declared_bot_min_networks),
+                self.cfg.group_min_paths,
+            ),
             ScanLevel::Group => (
                 self.cfg.group_min_sources,
                 self.cfg.group_min_networks,
@@ -1291,8 +1512,8 @@ impl DistributedScanDetector {
                 if self.key_gate.ready() {
                     self.sweep_keys(inner, obs.t, true);
                 }
-                if inner.keys.len() >= self.cfg.max_keys {
-                    return; // fail open
+                if inner.keys.len() >= self.cfg.max_keys && !self.evict_sampled_key(inner, obs.t) {
+                    return; // fail open (every sampled key is hot)
                 }
             }
             inner.keys.insert(
@@ -1313,6 +1534,7 @@ impl DistributedScanDetector {
                     samples: VecDeque::new(),
                     fired: None,
                     episode_floor: f64::NEG_INFINITY,
+                    last_stats: f64::NEG_INFINITY,
                 },
             );
         }
@@ -1322,8 +1544,11 @@ impl DistributedScanDetector {
             if self.entry_gate.ready() {
                 self.sweep_keys(inner, obs.t, true);
             }
-            if inner.total_entries >= entry_cap || !inner.keys.contains_key(&id) {
+            if inner.total_entries >= entry_cap && !self.evict_sampled_key(inner, obs.t) {
                 return; // fail open
+            }
+            if !inner.keys.contains_key(&id) {
+                return;
             }
         }
         let Inner {
@@ -1408,6 +1633,12 @@ impl DistributedScanDetector {
         // observation that satisfies it again extends the hot period, so
         // background 404s on a popular User-Agent cannot keep a key hot).
         let mut fired = None;
+        // Large keys: at most one evaluation per STATS_MIN_INTERVAL_SECS
+        // (a first fire is delayed by at most that, a hot key re-fires —
+        // extends its hot period, runs the retro pass — at most that often).
+        let throttled = k.entries.len() > STATS_EXACT_ENTRIES
+            && t - k.last_stats < STATS_MIN_INTERVAL_SECS
+            && t >= k.last_stats;
         for (score, w, enabled) in [
             (k.scores.fast, p.window, true),
             (
@@ -1416,11 +1647,15 @@ impl DistributedScanDetector {
                 level == ScanLevel::Group && p.slow_window > 0.0,
             ),
         ] {
-            if !enabled || score < p.h {
+            if throttled || !enabled || score < p.h {
                 continue;
             }
+            k.last_stats = t;
             let (s, n, pa) = Self::key_stats(k, (t - w).max(floor));
-            if s >= min_sources && n >= min_networks && pa >= min_paths {
+            // A self-declared crawler's group must also look like a rotating
+            // egress: no more than 4 sources per 3 networks.
+            let dispersed = !obs.declared_bot || n * 4 >= s * 3;
+            if s >= min_sources && n >= min_networks && pa >= min_paths && dispersed {
                 fired = Some((
                     w,
                     FireStats {
@@ -1448,7 +1683,7 @@ impl DistributedScanDetector {
                     e.signalled = true;
                 }
                 let (reason, ban) = self.participant_reason(k, &k.entries[&obs.source]);
-                self.emit(em, obs.source, level, &reason, ban, obs.ts, out);
+                self.emit(em, Some(id), obs.source, level, &reason, ban, obs.ts, out);
             }
             if fired.is_none() || level != ScanLevel::Group {
                 return;
@@ -1513,10 +1748,11 @@ impl DistributedScanDetector {
             let e = &k.entries[&src];
             let (reason, ban) = self.participant_reason(k, e);
             if is_current {
-                self.emit(em, src, level, &reason, ban, obs.ts, out);
+                self.emit(em, Some(id), src, level, &reason, ban, obs.ts, out);
             } else {
                 queued += 1;
                 em.pending.push_back(Pending {
+                    key: id,
                     source: src,
                     reason,
                     ban,
@@ -1675,6 +1911,7 @@ impl Detector for DistributedScanDetector {
             };
             self.emit(
                 &mut inner.em,
+                Some(pend.key),
                 pend.source,
                 ScanLevel::Group,
                 &pend.reason,
@@ -2024,12 +2261,61 @@ mod tests {
             ));
             d.counters().observations
         };
-        assert_eq!(
-            run(true),
-            2,
-            "same-site links skipped, self/foreign referer counted"
-        );
+        // The source never loaded the referring pages: a Referer alone is
+        // attacker-controlled and proves nothing, all four count.
+        assert_eq!(run(true), 4, "unverified same-site referers count");
         assert_eq!(run(false), 4);
+
+        // The same source loaded both referring pages first (a visitor
+        // clicking broken links): those two dead requests are skipped.
+        let d = mk(DistributedScanConfig::default());
+        d.process_multi(&req("100.64.6.1", "/blog/article", 200, UA, at(0.0)));
+        d.process_multi(&req("100.64.6.1", "/", 200, UA, at(0.5)));
+        let before = d.counters().observations;
+        d.process_multi(&with_ref(
+            req("100.64.6.1", "/missing-1", 404, UA, at(1.0)),
+            "https://www.shop.example.org/blog/article",
+        ));
+        d.process_multi(&with_ref(
+            req("100.64.6.1", "/missing-3", 404, UA, at(2.0)),
+            "http://SHOP.example.org:8080/",
+        ));
+        assert_eq!(d.counters().observations, before, "verified links skipped");
+        // Another address presenting the same Referer did not load the page.
+        d.process_multi(&with_ref(
+            req("100.64.6.2", "/missing-1", 404, UA, at(3.0)),
+            "https://shop.example.org/blog/article",
+        ));
+        assert_eq!(d.counters().observations, before + 1);
+        assert_eq!(d.counters().referers_unverified, 1);
+    }
+
+    // A scanner that sends `Referer: https://<site>/` with every probe is
+    // not hidden: neither a single address nor a rotating egress.
+    #[test]
+    fn forged_same_site_referer_does_not_hide_a_scan() {
+        let d = mk(DistributedScanConfig::default());
+        let mut out = Vec::new();
+        for i in 0..6 {
+            out.extend(d.process_multi(&with_ref(
+                req("100.64.6.9", &format!("/db-{i}.sql"), 404, UA, at(i as f64)),
+                "https://shop.example.org/",
+            )));
+        }
+        assert_eq!(out.len(), 1, "single source fires at the 6th probe");
+
+        let d = mk(DistributedScanConfig::default());
+        let mut n = 0;
+        for i in 0..12u32 {
+            n += d
+                .process_multi(&with_ref(
+                    req(&exit(i), &format!("/backup-{i}.zip"), 404, UA, at(i as f64)),
+                    "https://shop.example.org/",
+                ))
+                .len();
+        }
+        assert!(d.counters().keys_turned_hot > 0);
+        assert!(n >= 6, "participants signalled ({n})");
     }
 
     // 7.
@@ -2277,8 +2563,13 @@ mod tests {
         }
         let c = d.counters();
         assert_eq!(c.events, 60);
-        assert_eq!(c.observations, 0);
-        assert_eq!(c.signals_emitted, 0);
+        // Whitelisted and ASN-exempt crawlers are skipped; a self-declared
+        // crawler (info URL in the User-Agent) is observed at the source
+        // level: the URL is spoofable and must not hide a scan.
+        assert_eq!(c.observations, 20);
+        assert_eq!(c.source_signals, 1);
+        assert_eq!(c.group_signals, 0);
+        assert_eq!(c.keys_turned_hot, 0);
 
         // ignore_declared_bots: false counts the crawler.
         let d = mk(DistributedScanConfig {
@@ -2293,6 +2584,160 @@ mod tests {
             at(0.0),
         ));
         assert_eq!(d.counters().observations, 1);
+    }
+
+    // A self-declared crawler fetching stale links from its own few
+    // networks does not fire the group; the same User-Agent spread over a
+    // rotating egress (one address per network) does.
+    #[test]
+    fn declared_bot_group_needs_a_rotating_egress() {
+        const BOT: &str = "Mozilla/5.0 (compatible; ExampleBot/7.0; +https://bot.example.org/)";
+        let d = mk(DistributedScanConfig::default());
+        // 40 crawler addresses in 4 /24 networks, one stale path each.
+        for i in 0..40u32 {
+            d.process_multi(&req(
+                &format!("100.64.{}.{}", 60 + i % 4, 10 + i),
+                &format!("/old-article-{i}"),
+                404,
+                BOT,
+                at(i as f64),
+            ));
+        }
+        let c = d.counters();
+        assert_eq!(c.keys_turned_hot, 0, "{c:?}");
+        assert_eq!(c.signals_emitted, 0);
+
+        let d = mk(DistributedScanConfig::default());
+        let mut first = None;
+        for i in 0..20u32 {
+            let out = d.process_multi(&req(
+                &exit(i),
+                &format!("/backup-{i}.zip"),
+                404,
+                BOT,
+                at(i as f64),
+            ));
+            if first.is_none() && !out.is_empty() {
+                first = Some(i);
+            }
+        }
+        assert_eq!(first, Some(9), "fires with the 10th network");
+        assert_eq!(
+            d.counters().keys_turned_hot,
+            1,
+            "group only, never the vhost"
+        );
+        assert!(!d.evaluate(at(20.0)).under_attack || d.counters().hot_keys == 1);
+    }
+
+    // A decoy scan that spends its group's budget leaves the budget of
+    // another group and of the source level untouched.
+    #[test]
+    fn decoy_scan_cannot_spend_another_scans_budget() {
+        let d = mk(DistributedScanConfig {
+            max_signals_per_hour: 5,
+            ..Default::default()
+        });
+        let mut decoy = 0;
+        for i in 0..40u32 {
+            decoy += d
+                .process_multi(&req(
+                    &exit(i),
+                    &format!("/d-{i}"),
+                    404,
+                    "decoy/1",
+                    at(i as f64),
+                ))
+                .len();
+        }
+        assert_eq!(decoy, 5);
+        let mut real = 0;
+        for i in 0..20u32 {
+            real += d
+                .process_multi(&req(
+                    &exit(100 + i),
+                    &format!("/r-{i}.tar"),
+                    404,
+                    UA,
+                    at(50.0 + i as f64),
+                ))
+                .len();
+        }
+        assert_eq!(real, 5, "the real scan has its own budget");
+        let mut single = Vec::new();
+        for k in 0..6 {
+            single.extend(d.process_multi(&req(
+                "100.64.13.1",
+                &format!("/h-{k}"),
+                404,
+                "x",
+                at(80.0 + k as f64),
+            )));
+        }
+        assert_eq!(single.len(), 1, "source level has its own budget");
+
+        // The total budget bounds everything together.
+        let d = mk(DistributedScanConfig {
+            max_signals_per_hour: 5,
+            max_total_signals_per_hour: 7,
+            ..Default::default()
+        });
+        let mut n = 0;
+        for g in 0..3u32 {
+            for i in 0..20u32 {
+                n += d
+                    .process_multi(&req(
+                        &exit(g * 100 + i),
+                        &format!("/t{g}-{i}"),
+                        404,
+                        &format!("agent-{g}"),
+                        at((g * 30 + i) as f64),
+                    ))
+                    .len();
+            }
+        }
+        assert_eq!(n, 7);
+    }
+
+    // A flood of random User-Agents filling the key map must not lock a
+    // real campaign's key out: cold low-score keys are evicted.
+    #[test]
+    fn key_flood_does_not_lock_out_a_real_scan() {
+        let d = mk(DistributedScanConfig {
+            max_keys: 50,
+            max_sources: 2000,
+            ..Default::default()
+        });
+        let mut real = 0;
+        let mut j = 0u32;
+        for i in 0..3000u32 {
+            let t = i as f64 * 0.05;
+            let ua = format!("junk-{i}");
+            for k in 0..2 {
+                d.process_multi(&req(&exit(i), &format!("/j{i}-{k}"), 404, &ua, at(t)));
+            }
+            if i % 10 == 0 && i >= 1000 {
+                real += d
+                    .process_multi(&req(
+                        &exit(5000 + j),
+                        &format!("/real-{j}.zip"),
+                        404,
+                        "real-scanner/1",
+                        at(t + 0.01),
+                    ))
+                    .iter()
+                    .filter(|s| s.reason.contains("real-scanner"))
+                    .count();
+                j += 1;
+            }
+        }
+        let c = d.counters();
+        assert!(c.evicted > 0, "{c:?}");
+        assert!(c.tracked_keys <= 50, "{c:?}");
+        assert!(
+            real >= 100,
+            "real scan participants signalled: {real}, {c:?}"
+        );
     }
 
     // 13.

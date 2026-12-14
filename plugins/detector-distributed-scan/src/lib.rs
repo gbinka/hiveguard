@@ -1,3 +1,4 @@
+#![cfg_attr(test, recursion_limit = "256")]
 //! `detector.distributed_scan` — path scans stitched across rotating source
 //! addresses with a sequential probability ratio test. Bans single-source
 //! scanners and the participants of a stitched `(vhost, User-Agent)` scan,
@@ -173,6 +174,8 @@ impl StateSink {
                 pending_retro = c.pending_retro,
                 tracked_sources = c.tracked_sources,
                 tracked_keys = c.tracked_keys,
+                evicted = c.evicted,
+                referers_unverified = c.referers_unverified,
                 "distributed_scan: key turned hot"
             );
         }
@@ -450,6 +453,7 @@ mod tests {
             "ban_duration_secs": 86400,
             "participant_ban_secs": 3600,
             "max_signals_per_hour": 600,
+            "max_total_signals_per_hour": 3000,
             "retro_batch": 20,
             "max_retro_bans": 500,
             "ignore_user_agents": ["Googlebot"],
@@ -457,6 +461,7 @@ mod tests {
             "ignore_user_agents_asns": [15169],
             "ignore_user_agents_unverified": false,
             "ignore_declared_bots": true,
+            "declared_bot_min_networks": 10,
             "ignore_extensions": [".css", ".js"],
             "extra_ignore_extensions": [".webp"],
             "ignore_paths": ["/robots.txt"],
