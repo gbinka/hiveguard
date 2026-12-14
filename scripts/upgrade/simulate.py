@@ -70,8 +70,18 @@ def tree_hashes(root):
     return result
 
 
+_FRACTION = re.compile(r"\.(\d+)")
+
+
+def parse_iso(text):
+    """ISO 8601 with any number of fractional digits (the daemon writes
+    nanoseconds; Python < 3.11 accepts exactly 3 or 6)."""
+    text = _FRACTION.sub(lambda m: "." + (m.group(1) + "000000")[:6], text.replace("Z", "+00:00"), count=1)
+    return dt.datetime.fromisoformat(text)
+
+
 def parse_time(value):
-    parsed = dt.datetime.fromisoformat(value.replace("Z", "+00:00"))
+    parsed = parse_iso(value)
     require(parsed.tzinfo is not None, "ban expiry lacks a timezone")
     return parsed
 

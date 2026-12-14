@@ -19,6 +19,7 @@ import tempfile
 import unittest
 from unittest.mock import mock_open, patch
 
+import simulate
 import upgrade
 
 
@@ -596,3 +597,16 @@ class AutomaticRollbackTests(unittest.TestCase):
 
 if __name__ == "__main__":
     unittest.main()
+
+
+class IsoParsingTests(unittest.TestCase):
+    # The daemon writes nanosecond expiries; Python 3.10 (Ubuntu 22.04)
+    # fromisoformat accepts only 3 or 6 fractional digits.
+    def test_any_fraction_length(self):
+        want = dt.datetime(2026, 12, 16, 18, 40, 14, 396081, tzinfo=dt.timezone.utc)
+        self.assertEqual(upgrade.parse_iso("2026-12-16T18:40:14.396081121+00:00"), want)
+        self.assertEqual(upgrade.parse_iso("2026-12-16T18:40:14.396081121Z"), want)
+        self.assertEqual(upgrade.parse_iso("2026-12-16T18:40:14.39608Z").microsecond, 396080)
+        self.assertEqual(upgrade.parse_iso("2026-12-16T18:40:14Z").second, 14)
+        self.assertEqual(upgrade.expiry({"expires_at": "2026-12-16T18:40:14.396081121+00:00"}), want)
+        self.assertEqual(simulate.parse_time("2026-12-16T18:40:14.5+02:00").microsecond, 500000)

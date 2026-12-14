@@ -168,9 +168,19 @@ def now():
     return dt.datetime.now(dt.timezone.utc)
 
 
+_FRACTION = re.compile(r"\.(\d+)")
+
+
+def parse_iso(text):
+    """ISO 8601 with any number of fractional digits (the daemon writes
+    nanoseconds; Python < 3.11 accepts exactly 3 or 6)."""
+    text = _FRACTION.sub(lambda m: "." + (m.group(1) + "000000")[:6], text.replace("Z", "+00:00"), count=1)
+    return dt.datetime.fromisoformat(text)
+
+
 def expiry(record):
     text = record.get("expires_at")
-    return dt.datetime.max.replace(tzinfo=dt.timezone.utc) if text is None else dt.datetime.fromisoformat(text.replace("Z", "+00:00"))
+    return dt.datetime.max.replace(tzinfo=dt.timezone.utc) if text is None else parse_iso(text)
 
 
 def from_peer(record):
