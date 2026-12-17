@@ -135,7 +135,7 @@ the server opens itself (the `input` drop rule drops their replies).
 
 ```yaml
       unverified_source_detectors: [port_scan, port_scan_slow]   # the default
-      unverified_source_max_ban_secs: 3600                       # 0 = no ceiling
+      unverified_source_max_ban_secs: 86400                      # 0 = no ceiling
 ```
 
 Signals of these detectors still count towards `ban_severity_threshold`.
@@ -143,7 +143,8 @@ When the verified signals of the bucket reach the threshold on their own, the
 decision is built from them alone (duration, subject, source) and the
 unverified ones only add severity. Otherwise the ban is **unverified**:
 
-- its duration is capped at `unverified_source_max_ban_secs` (1 h);
+- its duration is capped at `unverified_source_max_ban_secs` (24 h; 1 h before release 20261218 —
+  scanners came back every 1–3 h and collected ~12 one-hour bans a day);
 - it never counts as a repeat offence and never counts towards subnet
   escalation, even if the detector is listed in `escalation_detectors`;
 - its source is the unverified detector (`LocalDetector("port_scan")`), so

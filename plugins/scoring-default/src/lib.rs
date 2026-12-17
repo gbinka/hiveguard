@@ -75,7 +75,7 @@ pub const DEFAULT_ESCALATION_DETECTORS: &[&str] = &[
 
 /// Ceiling of a ban that rests only on unverified-source evidence
 /// (`unverified_source_max_ban_secs`).
-pub const DEFAULT_UNVERIFIED_SOURCE_MAX_BAN_SECS: u64 = 3600;
+pub const DEFAULT_UNVERIFIED_SOURCE_MAX_BAN_SECS: u64 = 86_400;
 
 /// Networks never escalated to a subnet ban by default: the published
 /// Cloudflare IPv4 / IPv6 ranges (<https://www.cloudflare.com/ips/>).
@@ -1948,7 +1948,7 @@ mod tests {
         let det = port_scan_detector();
         let d = spoofed_scan(&e, &det, "100.64.70.9", Utc::now()).expect("6 ports ban");
         assert_eq!(d.subject.to_string(), "100.64.70.9/32");
-        assert_eq!(d.duration, Duration::from_secs(3600), "48 h capped at 1 h");
+        assert_eq!(d.duration, Duration::from_secs(86_400), "48 h capped at 24 h");
         assert_eq!(d.source, BanSource::LocalDetector("port_scan".into()));
         assert!(
             d.reason.contains("unverified source (port_scan"),
@@ -2003,7 +2003,7 @@ mod tests {
         e.record(attack("100.64.72.2", "port_scan", 172_800, t0));
         let d = e.evaluate_at("100.64.72.2".parse().unwrap(), t0).unwrap();
         assert_eq!(d.source, BanSource::LocalDetector("port_scan".into()));
-        assert_eq!(d.duration, Duration::from_secs(3600));
+        assert_eq!(d.duration, Duration::from_secs(86_400));
     }
 
     #[test]

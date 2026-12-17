@@ -110,6 +110,8 @@ extern crate hiveguard_plugin_detector_smtp_bruteforce as _;
 extern crate hiveguard_plugin_detector_ssh_bruteforce as _;
 #[cfg(feature = "detector-timing")]
 extern crate hiveguard_plugin_detector_timing as _;
+#[cfg(feature = "detector-ua-rotation")]
+extern crate hiveguard_plugin_detector_ua_rotation as _;
 #[cfg(feature = "detector-webshell-probe")]
 extern crate hiveguard_plugin_detector_webshell_probe as _;
 
@@ -144,6 +146,15 @@ mod tests {
                 "{id} not registered"
             );
         }
+    }
+
+    #[test]
+    #[cfg(feature = "detector-ua-rotation")]
+    fn ua_rotation_is_registered() {
+        assert!(
+            hiveguard_plugin_api::registry::find_descriptor("detector.ua_rotation").is_some(),
+            "detector.ua_rotation not registered"
+        );
     }
 
     #[test]

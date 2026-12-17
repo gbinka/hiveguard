@@ -391,7 +391,7 @@ plugins:
       # a ban that needs it is capped, never escalated and kept local
       # (trust.local_only_detectors). [] = treat every detector as verified.
       # unverified_source_detectors: [port_scan, port_scan_slow]
-      # unverified_source_max_ban_secs: 3600   # 0 = no ceiling
+      # unverified_source_max_ban_secs: 86400  # 0 = no ceiling
 
   # ── Mandatory: at least one enforcer plugin ─────────────────────────────
   - id: enforcer.nftables
@@ -578,6 +578,20 @@ plugins:
   #     extra_ignore_paths: []             # e.g. ["/api/"] for clients probing missing ids
   #     flag_file: /run/hiveguard/under_attack_scan
   #     state_on_slow: false               # flag only for burst-speed (fast-horizon) scans
+  # User-Agent rotation: a new User-Agent on almost every request from one
+  # address or one /24 (/48) — scrapers rotating a UA list behind proxies.
+  # Bans the address / subnet (6 h). See plugins/detector-ua-rotation/README.md.
+  # - id: detector.ua_rotation
+  #   config:
+  #     window_secs: 3600                  # counts 1-2 windows (two generations)
+  #     ip_min_user_agents: 15             # 0 disables the address level
+  #     ip_min_ratio: 0.4                  # distinct UAs / requests
+  #     subnet_min_user_agents: 20         # 0 disables the subnet level
+  #     subnet_min_addresses: 3
+  #     subnet_min_ratio: 0.3
+  #     ban_duration_secs: 21600
+  #     subnet_ban_duration_secs: 21600
+  #     ignore_user_agents: []             # e.g. an own monitor that varies its UA
 
   # ── UI server plugins ───────────────────────────────────────────────────
   # `ui.rest` is the single REST + WebSocket API for HiveGuard (REFACTOR 2.5).

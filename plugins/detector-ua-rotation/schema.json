@@ -1,0 +1,23 @@
+{
+  "$schema": "http://json-schema.org/draft-07/schema#",
+  "type": "object",
+  "additionalProperties": false,
+  "properties": {
+    "window_secs": { "type": "integer", "minimum": 60, "maximum": 86400, "description": "Length of one window generation; the detector counts the current and the previous generation, i.e. between window_secs and 2*window_secs. Default 3600." },
+    "ip_min_user_agents": { "type": "integer", "minimum": 0, "maximum": 4096, "description": "Address level (IPv4 /32, IPv6 ipv6_prefix): distinct User-Agents needed to fire; 0 = address level off, else >= 2. Default 15." },
+    "ip_min_ratio": { "type": "number", "exclusiveMinimum": 0, "maximum": 1, "description": "Address level: minimum share distinct User-Agents / requests. Default 0.4." },
+    "subnet_min_user_agents": { "type": "integer", "minimum": 0, "maximum": 4096, "description": "Subnet level (/subnet_v4_prefix, /subnet_v6_prefix): distinct User-Agents needed to fire; 0 = subnet level off, else >= 2. Default 20." },
+    "subnet_min_addresses": { "type": "integer", "minimum": 1, "maximum": 4096, "description": "Subnet level: distinct source addresses (address-level keys) needed. Default 3." },
+    "subnet_min_ratio": { "type": "number", "exclusiveMinimum": 0, "maximum": 1, "description": "Subnet level: minimum share distinct User-Agents / requests. Default 0.3." },
+    "subnet_v4_prefix": { "type": "integer", "minimum": 16, "maximum": 32, "description": "IPv4 subnet of the subnet level (and of its ban). Default 24 (peers replicate at most a /24)." },
+    "subnet_v6_prefix": { "type": "integer", "minimum": 48, "maximum": 128, "description": "IPv6 subnet of the subnet level. Default 48." },
+    "ipv6_prefix": { "type": "integer", "minimum": 0, "maximum": 128, "description": "IPv6 address-level key: 0 = per address, else 48..=128. Default 64 (one subscriber / VM)." },
+    "ban_duration_secs": { "type": "integer", "minimum": 1, "maximum": 31536000, "description": "Ban for an address-level hit. Default 21600 (6 h)." },
+    "subnet_ban_duration_secs": { "type": "integer", "minimum": 1, "maximum": 31536000, "description": "Ban for a subnet-level hit. Default 21600 (6 h)." },
+    "severity": { "type": "integer", "minimum": 1, "maximum": 255, "description": "Signal severity; with confidence 0.8 the default 150 scores 120, above the usual ban_severity_threshold 100 (bans on its own). Default 150." },
+    "ignore_user_agents": { "type": "array", "items": { "type": "string" }, "description": "Case-insensitive User-Agent substrings never counted (e.g. an own monitor that varies its UA). Default []." },
+    "ignore_vhosts": { "type": "array", "items": { "type": "string" }, "description": "Vhosts (exact, case-insensitive; needs the trailing \"$host\" log field) never counted. Default []." },
+    "max_keys": { "type": "integer", "minimum": 1, "maximum": 10000000, "description": "Max keys tracked per level; when full the least recently seen of a sample is evicted. Default 50000." },
+    "max_tracked_user_agents": { "type": "integer", "minimum": 2, "maximum": 4096, "description": "Max User-Agent (and member) hashes kept per key and generation; must be >= the *_min_user_agents thresholds. Default 128." }
+  }
+}

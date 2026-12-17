@@ -349,7 +349,7 @@ remain future protocol work; apply cluster-wide unbans on every relevant node.
 `detector.port_scan` counts `[UFW BLOCK]` lines from `source.firewall`; a bare
 SYN or UDP datagram is enough for such a line, so the source address can be
 forged. Bans that rest only on this evidence are now **unverified**: capped at
-1 h, never escalated to a subnet or a repeat-offence ban, and kept on the node
+24 h (1 h before release 20261218), never escalated to a subnet or a repeat-offence ban, and kept on the node
 that issued them (`scoring.default` `unverified_source_detectors` /
 `unverified_source_max_ban_secs`, see its README; `port_scan` and
 `port_scan_slow` left the default `escalation_detectors`).
