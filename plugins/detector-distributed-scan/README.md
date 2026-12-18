@@ -282,11 +282,14 @@ users. The detector is not in the default list.
   for existing pages (counter-evidence) stays below `h`. At group level only
   the first live request of each source counts, so this costs it one extra
   request per exit — and a source with a live request is never signalled.
-- **Forged same-site Referer**: a scanner sending `Referer: https://<vhost>/`
-  is exempt with `trust_same_site_referer: true`. Disable it if that is seen.
-- **Spoofed crawler User-Agent**: a UA with an info URL is skipped
-  (`ignore_declared_bots`); a copied crawler UA from `ignore_user_agents` is
-  skipped only when GeoIP cannot verify it (`ignore_user_agents_unverified`).
+- **Same-site Referer**: a forged one is counted like any other request. An
+  exit that really loads the referring page first is not banned through a
+  group / vhost key, but its requests stay evidence of that key.
+- **Spoofed crawler User-Agent**: a UA with an info URL is still observed at
+  the source level; its group fires only when spread over
+  `declared_bot_min_networks` networks. A copied crawler UA from
+  `ignore_user_agents` is skipped only when GeoIP cannot verify it
+  (`ignore_user_agents_unverified`).
 - **Per-request random User-Agent**: every group key holds one source; only
   the state-only vhost level sees the scan (flag, no bans).
 - **One-shot exits**: an exit that sends a single request is banned after
@@ -316,7 +319,8 @@ users. The detector is not in the default list.
   `extra_ignore_paths`.
 - **Stale-content crawlers** (old sitemaps, link checkers, archive
   crawlers) request many removed pages. Crawlers that declare themselves with
-  a URL are skipped by default; others may need `extra_ignore_user_agents`
+  a URL take no part in the vhost level, but a single busy address can still
+  reach the source level; such crawlers may need `extra_ignore_user_agents`
   (with `ignore_user_agents_asns`) or the whitelist.
 - **Site migrations**: right after a URL scheme change, many visitors hit
   removed pages from search results. Their Referer is usually a search
