@@ -114,6 +114,8 @@ extern crate hiveguard_plugin_detector_timing as _;
 extern crate hiveguard_plugin_detector_ua_rotation as _;
 #[cfg(feature = "detector-webshell-probe")]
 extern crate hiveguard_plugin_detector_webshell_probe as _;
+#[cfg(feature = "detector-wp-batch")]
+extern crate hiveguard_plugin_detector_wp_batch as _;
 
 // --- Scoring engine ------------------------------------------------------
 #[cfg(feature = "scoring-default")]
@@ -146,6 +148,15 @@ mod tests {
                 "{id} not registered"
             );
         }
+    }
+
+    #[test]
+    #[cfg(feature = "detector-wp-batch")]
+    fn wp_batch_is_registered() {
+        assert!(
+            hiveguard_plugin_api::registry::find_descriptor("detector.wp_batch").is_some(),
+            "detector.wp_batch not registered"
+        );
     }
 
     #[test]

@@ -1,0 +1,17 @@
+{
+  "$schema": "http://json-schema.org/draft-07/schema#",
+  "type": "object",
+  "additionalProperties": false,
+  "properties": {
+    "ban_duration_secs": { "type": "integer", "minimum": 1, "maximum": 31536000, "description": "Ban duration. Default 86400 (24 h, the longest ban peers replicate)." },
+    "severity": { "type": "integer", "minimum": 1, "maximum": 255, "description": "Signal severity (confidence 1.0). Default 200, above the usual ban_severity_threshold 100: one request bans." },
+    "batch_status": { "type": "array", "items": { "type": "integer", "minimum": 207, "maximum": 499 }, "description": "Statuses WordPress answers an executed batch call with; a POST answered with one of them while its URL names no batch route is a hidden batch call. Only 207, 418, 460-499. Default [207]." },
+    "guard_status": { "type": "array", "items": { "type": "integer", "minimum": 207, "maximum": 499 }, "description": "Statuses only the wp-guard mu-plugin sends for a refused batch call; [] = rule off. Only 207, 418, 460-499. Default [418]." },
+    "editor_max_requests": { "type": "integer", "minimum": 0, "maximum": 100000, "description": "Batch requests with a /wp-admin/ Referer tolerated per source and window (block / site editor). Default 120." },
+    "window_secs": { "type": "integer", "minimum": 10, "maximum": 86400, "description": "Window of editor_max_requests. Default 600." },
+    "ignore_paths": { "type": "array", "items": { "type": "string", "pattern": "^/." }, "description": "Path prefixes of other applications that answer POST with 207; exempt from the hidden-route rule only. Replaces the default [\"/api/\", \"/wp-json/wc/store/\", \"/remote.php/\", \"/dav/\"]." },
+    "ignore_vhosts": { "type": "array", "items": { "type": "string" }, "description": "Vhosts (exact, case-insensitive; needs the trailing \"$host\" log field) never inspected. Default []." },
+    "ipv6_prefix": { "type": "integer", "minimum": 0, "maximum": 128, "description": "IPv6 sources are counted and banned per this prefix: 0 = per address, else 48..=128. Default 64." },
+    "max_keys": { "type": "integer", "minimum": 1, "maximum": 10000000, "description": "Max sources remembered. Default 20000." }
+  }
+}

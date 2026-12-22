@@ -592,6 +592,18 @@ plugins:
   #     ban_duration_secs: 21600
   #     subnet_ban_duration_secs: 21600
   #     ignore_user_agents: []             # e.g. an own monitor that varies its UA
+  # WordPress REST batch endpoint (/wp-json/batch/v1) called by anyone but the
+  # editor, also with an encoded route or with rest_route in the POST body
+  # (seen through the 207 answer). One request bans the address for 24 h.
+  # Do not enable on a host whose apps answer anonymous POSTs with 207 outside
+  # ignore_paths. See plugins/detector-wp-batch/README.md.
+  # - id: detector.wp_batch
+  #   config:
+  #     ban_duration_secs: 86400
+  #     editor_max_requests: 120           # requests with a /wp-admin/ Referer per window
+  #     window_secs: 600
+  #     ignore_paths: ["/api/", "/wp-json/wc/store/", "/remote.php/", "/dav/"]
+  #     ignore_vhosts: []
 
   # ── UI server plugins ───────────────────────────────────────────────────
   # `ui.rest` is the single REST + WebSocket API for HiveGuard (REFACTOR 2.5).

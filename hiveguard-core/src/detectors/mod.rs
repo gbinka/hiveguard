@@ -15,6 +15,7 @@ pub mod distributed_slow;
 pub mod http_flood;
 pub mod campaign;
 pub mod webshell_probe;
+pub mod wp_batch;
 pub mod ua_ignore;
 pub mod distributed_crawl;
 pub mod distributed_scan;

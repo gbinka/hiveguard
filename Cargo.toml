@@ -42,6 +42,7 @@ members = [
     "plugins/detector-distributed-crawl",
     "plugins/detector-distributed-scan",
     "plugins/detector-ua-rotation",
+    "plugins/detector-wp-batch",
     "plugins/detector-http-auth-failure",
     "plugins/scoring-default",
     # Phase A1 — log source plugins.

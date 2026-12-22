@@ -2656,6 +2656,7 @@ dependencies = [
  "hiveguard-plugin-detector-timing",
  "hiveguard-plugin-detector-ua-rotation",
  "hiveguard-plugin-detector-webshell-probe",
+ "hiveguard-plugin-detector-wp-batch",
  "hiveguard-plugin-enforcer-cloudflare",
  "hiveguard-plugin-enforcer-ipset",
  "hiveguard-plugin-enforcer-nftables",
@@ -3110,6 +3111,17 @@ dependencies = [
  "hiveguard-core",
  "hiveguard-plugin-api",
  "serde",
+ "serde_json",
+ "tokio",
+]
+
+[[package]]
+name = "hiveguard-plugin-detector-wp-batch"
+version = "0.1.0"
+dependencies = [
+ "chrono",
+ "hiveguard-core",
+ "hiveguard-plugin-api",
  "serde_json",
  "tokio",
 ]

@@ -117,6 +117,7 @@ detectors-builtin = [
     "detector-distributed-scan",
     "detector-http-auth-failure",
     "detector-ua-rotation",
+    "detector-wp-batch",
 ]
 detector-ssh-bruteforce       = ["dep:hiveguard-plugin-detector-ssh-bruteforce"]
 detector-path-probe           = ["dep:hiveguard-plugin-detector-path-probe"]
@@ -136,6 +137,7 @@ detector-webshell-probe       = ["dep:hiveguard-plugin-detector-webshell-probe"]
 detector-distributed-crawl    = ["dep:hiveguard-plugin-detector-distributed-crawl"]
 detector-distributed-scan     = ["dep:hiveguard-plugin-detector-distributed-scan"]
 detector-ua-rotation          = ["dep:hiveguard-plugin-detector-ua-rotation"]
+detector-wp-batch             = ["dep:hiveguard-plugin-detector-wp-batch"]
 detector-sigma                = ["dep:hiveguard-plugin-detector-sigma"]
 detector-http-auth-failure    = ["dep:hiveguard-plugin-detector-http-auth-failure"]
 
@@ -223,6 +225,7 @@ hiveguard-plugin-detector-webshell-probe        = { path = "../plugins/detector-
 hiveguard-plugin-detector-distributed-crawl     = { path = "../plugins/detector-distributed-crawl", optional = true }
 hiveguard-plugin-detector-distributed-scan      = { path = "../plugins/detector-distributed-scan", optional = true }
 hiveguard-plugin-detector-ua-rotation           = { path = "../plugins/detector-ua-rotation", optional = true }
+hiveguard-plugin-detector-wp-batch              = { path = "../plugins/detector-wp-batch", optional = true }
 hiveguard-plugin-detector-sigma                 = { path = "../plugins/detector-sigma", optional = true }
 hiveguard-plugin-detector-http-auth-failure     = { path = "../plugins/detector-http-auth-failure", optional = true }
 
