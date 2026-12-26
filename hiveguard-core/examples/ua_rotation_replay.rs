@@ -126,6 +126,9 @@ fn main() {
         metadata.insert("path".to_string(), cols[3].trim().to_string());
         metadata.insert("status_code".to_string(), status.to_string());
         metadata.insert("user_agent".to_string(), field(cols[6]).unwrap_or("").to_string());
+        if let Some(r) = field(cols[5]) {
+            metadata.insert("referer".to_string(), r.to_string());
+        }
         if let Some(v) = field(cols[7]) {
             metadata.insert("vhost".to_string(), v.to_string());
         }

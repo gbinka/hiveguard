@@ -22,6 +22,28 @@
 //!   `subnet_min_ratio`; bans the subnet. This catches the slow form (each
 //!   address a few requests an hour, the block as a whole tens).
 //!
+//! * **identity mixing** (address level) — a short pool is enough to dodge
+//!   the share test above when the tool keeps the pool small (five to twenty
+//!   real browser strings, one drawn per request, as agentic attack
+//!   frameworks do). So a third test looks at what the address *does* with
+//!   its identities: `mix_min_user_agents` distinct **browser** User-Agents
+//!   in at least `mix_min_requests` requests to at least `mix_min_paths`
+//!   distinct paths, while almost none of its requests carries a Referer
+//!   (`mix_max_referer_ratio`) or fetches a stylesheet, image or font
+//!   (`mix_max_asset_ratio`). People behind one NAT do show several
+//!   browsers, but every page they open pulls assets and sends Referers, so
+//!   both shares are far above the limits; several people opening the same
+//!   linked document give one path, and documents (pdf, docx, ...) count
+//!   like assets. The hit is a ban when at least `mix_min_error_ratio` of
+//!   the address's requests were answered with a client error (4xx other
+//!   than 429 and 499) on at least `mix_min_error_paths` different paths: a
+//!   tool feeling its way around. An address that mixes identities but is
+//!   served what it asks for (a crawler in disguise, including the ones
+//!   large platforms run) only gets a scored signal (`mix_score_severity`,
+//!   below the ban threshold on its own) that bans together with any other
+//!   evidence in the scoring window. Server errors never count: an outage
+//!   must not ban the crawlers that happen to be visiting.
+//!
 //! The window is kept as two generations of `window_secs` each (the current
 //! and the previous one), so what is counted spans between one and two
 //! windows. Per key at most `max_tracked_user_agents` UA hashes (and as many
@@ -48,6 +70,7 @@ use ipnet::IpNet;
 use serde::Deserialize;
 
 use crate::detector::Detector;
+use crate::detectors::distributed_scan::is_declared_bot;
 use crate::detectors::netkey::{
     source_key, subnet_of, validate_ipv6_prefix, validate_v4_subnet_prefix,
 };
@@ -60,6 +83,63 @@ pub const DETECTOR_NAME: &str = "ua_rotation";
 const SWEEP_EVERY: u64 = 4096;
 /// Entries inspected when a full map has to evict one.
 const EVICT_SAMPLE: usize = 64;
+/// Distinct path hashes remembered per address and generation.
+const MIX_MAX_PATHS: usize = 32;
+/// Extensions of what a page pulls in and a tool does not ask for. Scripts
+/// are left out on purpose: reading a site's JavaScript is reconnaissance.
+const ASSET_EXTENSIONS: &[&str] = &[
+    "css", "png", "jpg", "jpeg", "gif", "svg", "webp", "avif", "ico", "woff", "woff2", "ttf",
+    "eot", "otf", "mp4", "webm", "mp3", "ogg", "wav", "m4a",
+    // Documents count like assets: people behind one address open links to
+    // them straight from a mail or a chat, with no Referer and no page.
+    "pdf", "doc", "docx", "xls", "xlsx", "ppt", "pptx", "odt", "ods", "odp", "rtf", "epub",
+    "mobi", "djvu", "zip", "rar", "7z", "gz",
+];
+/// Shortest gap between two scored identity-mixing signals for one address
+/// (scoring windows are 20-30 min, cutoff inclusive; two inside one window
+/// would be a ban).
+const MIX_SCORE_MIN_GAP_SECS: i64 = 2100;
+/// Distinct paths answered with a client error remembered per address.
+const MIX_MAX_ERROR_PATHS: usize = 8;
+
+/// What one request adds to the identity-mixing view of its address.
+#[derive(Clone, Copy)]
+struct Shape {
+    /// Hash of the User-Agent when it is a browser string.
+    browser_ua: Option<u64>,
+    path: u64,
+    has_referer: bool,
+    is_asset: bool,
+    /// The request was answered with a client error (4xx other than 429 and
+    /// 499): the address asked for something that is not there or not allowed.
+    is_error: bool,
+}
+
+/// A status that says the client asked for something wrong. 429 (we slowed
+/// it down), 499 (it hung up) and 5xx (our fault) say nothing about it.
+fn is_client_error(status: u16) -> bool {
+    (400..500).contains(&status) && status != 429 && status != 499
+}
+
+/// A browser User-Agent as a person's browser sends it (not a declared bot
+/// or fetcher that merely starts with `Mozilla/5.0`).
+fn is_browser_ua(ua: &str) -> bool {
+    if !ua.starts_with("Mozilla/5.0 (") || is_declared_bot(ua) {
+        return false;
+    }
+    let has_engine = ua.contains("Chrome/") || ua.contains("Firefox/") || ua.contains("Safari/");
+    let l = ua.to_ascii_lowercase();
+    has_engine && !["http://", "https://", "headless", "bot", "crawl", "spider"].iter().any(|m| l.contains(m))
+}
+
+fn is_asset_path(path: &str) -> bool {
+    let p = path.split(['?', '#']).next().unwrap_or(path);
+    let name = p.rsplit('/').next().unwrap_or(p);
+    name.rsplit_once('.').is_some_and(|(_, ext)| {
+        let e = ext.to_ascii_lowercase();
+        ASSET_EXTENSIONS.contains(&e.as_str())
+    })
+}
 
 /// Tunables of [`UaRotationDetector`]. Field names and units are the plugin's
 /// config keys (`detector.ua_rotation`).
@@ -84,6 +164,27 @@ pub struct UaRotationConfig {
     pub subnet_v6_prefix: u8,
     /// IPv6 address-level key (0 = per address, else 48..=128).
     pub ipv6_prefix: u8,
+    /// Identity mixing: distinct browser User-Agents needed from one address
+    /// (0 = off).
+    pub mix_min_user_agents: usize,
+    /// Identity mixing: requests needed.
+    pub mix_min_requests: u64,
+    /// Identity mixing: distinct paths (query ignored) needed.
+    pub mix_min_paths: usize,
+    /// Identity mixing: highest share of requests with a Referer.
+    pub mix_max_referer_ratio: f64,
+    /// Identity mixing: highest share of stylesheet / image / font requests.
+    pub mix_max_asset_ratio: f64,
+    /// Identity mixing: share of client-error answers (4xx other than 429 and
+    /// 499) from which the hit bans on its own.
+    pub mix_min_error_ratio: f64,
+    /// Identity mixing: distinct paths answered with a client error needed
+    /// for the ban as well (0 = none; one broken link opened by many people
+    /// is one path).
+    pub mix_min_error_paths: usize,
+    /// Identity mixing: severity of the scored signal for an address below
+    /// `mix_min_error_ratio` (0 = no signal).
+    pub mix_score_severity: u8,
     /// Ban for an address-level hit.
     pub ban_duration_secs: u64,
     /// Ban for a subnet-level hit.
@@ -112,6 +213,14 @@ impl Default for UaRotationConfig {
             subnet_v4_prefix: 24,
             subnet_v6_prefix: 48,
             ipv6_prefix: 64,
+            mix_min_user_agents: 5,
+            mix_min_requests: 8,
+            mix_min_paths: 5,
+            mix_max_referer_ratio: 0.1,
+            mix_max_asset_ratio: 0.1,
+            mix_min_error_ratio: 0.1,
+            mix_min_error_paths: 3,
+            mix_score_severity: 100,
             ban_duration_secs: 21_600,
             subnet_ban_duration_secs: 21_600,
             severity: 150,
@@ -128,8 +237,34 @@ impl UaRotationConfig {
         if !(60..=86_400).contains(&self.window_secs) {
             return Err(format!("window_secs must be in 60..=86400, got {}", self.window_secs));
         }
-        if self.ip_min_user_agents == 0 && self.subnet_min_user_agents == 0 {
-            return Err("ip_min_user_agents and subnet_min_user_agents are both 0 (detector would never fire)".into());
+        if self.ip_min_user_agents == 0 && self.subnet_min_user_agents == 0 && self.mix_min_user_agents == 0 {
+            return Err("ip_min_user_agents, subnet_min_user_agents and mix_min_user_agents are all 0 (detector would never fire)".into());
+        }
+        for (k, v) in [
+            ("mix_max_referer_ratio", self.mix_max_referer_ratio),
+            ("mix_max_asset_ratio", self.mix_max_asset_ratio),
+            ("mix_min_error_ratio", self.mix_min_error_ratio),
+        ] {
+            if !(0.0..=1.0).contains(&v) {
+                return Err(format!("{k} must be in [0, 1], got {v}"));
+            }
+        }
+        if self.mix_min_user_agents > 0 {
+            if self.mix_min_requests < self.mix_min_user_agents as u64 {
+                return Err(format!(
+                    "mix_min_requests ({}) must be >= mix_min_user_agents ({})",
+                    self.mix_min_requests, self.mix_min_user_agents
+                ));
+            }
+            if self.mix_min_error_paths > MIX_MAX_ERROR_PATHS {
+                return Err(format!(
+                    "mix_min_error_paths must be in 0..={MIX_MAX_ERROR_PATHS}, got {}",
+                    self.mix_min_error_paths
+                ));
+            }
+            if !(1..=MIX_MAX_PATHS).contains(&self.mix_min_paths) {
+                return Err(format!("mix_min_paths must be in 1..={MIX_MAX_PATHS}, got {}", self.mix_min_paths));
+            }
         }
         for (k, v) in [("ip_min_ratio", self.ip_min_ratio), ("subnet_min_ratio", self.subnet_min_ratio)] {
             if !(v > 0.0 && v <= 1.0) {
@@ -139,6 +274,7 @@ impl UaRotationConfig {
         for (k, v) in [
             ("ip_min_user_agents", self.ip_min_user_agents),
             ("subnet_min_user_agents", self.subnet_min_user_agents),
+            ("mix_min_user_agents", self.mix_min_user_agents),
         ] {
             if v == 1 {
                 return Err(format!("{k} must be 0 (off) or >= 2"));
@@ -189,11 +325,29 @@ struct Gen {
     requests: u64,
     uas: HashSet<u64>,
     members: HashSet<u64>,
+    /// Identity mixing (address level only).
+    browser_uas: HashSet<u64>,
+    paths: HashSet<u64>,
+    with_referer: u64,
+    assets: u64,
+    errors: u64,
+    error_paths: HashSet<u64>,
 }
 
 impl Gen {
     fn new(start: DateTime<Utc>) -> Self {
-        Self { start, requests: 0, uas: HashSet::new(), members: HashSet::new() }
+        Self {
+            start,
+            requests: 0,
+            uas: HashSet::new(),
+            members: HashSet::new(),
+            browser_uas: HashSet::new(),
+            paths: HashSet::new(),
+            with_referer: 0,
+            assets: 0,
+            errors: 0,
+            error_paths: HashSet::new(),
+        }
     }
 }
 
@@ -202,6 +356,8 @@ struct KeyState {
     prev: Option<Gen>,
     last_seen: DateTime<Utc>,
     quiet_until: Option<DateTime<Utc>>,
+    /// The scored identity-mixing signal was sent; none until then.
+    mix_scored_until: Option<DateTime<Utc>>,
 }
 
 /// Counts over both generations.
@@ -210,11 +366,18 @@ pub struct Tally {
     pub requests: u64,
     pub user_agents: usize,
     pub members: usize,
+    /// Identity mixing (address level; 0 for subnets).
+    pub browser_user_agents: usize,
+    pub paths: usize,
+    pub with_referer: u64,
+    pub assets: u64,
+    pub errors: u64,
+    pub error_paths: usize,
 }
 
 impl KeyState {
     fn new(ts: DateTime<Utc>) -> Self {
-        Self { cur: Gen::new(ts), prev: None, last_seen: ts, quiet_until: None }
+        Self { cur: Gen::new(ts), prev: None, last_seen: ts, quiet_until: None, mix_scored_until: None }
     }
 
     fn roll(&mut self, ts: DateTime<Utc>, window: chrono::Duration) {
@@ -228,10 +391,28 @@ impl KeyState {
         self.prev = (ts - old.start < window * 2).then_some(old);
     }
 
-    fn add(&mut self, ua: u64, member: Option<u64>, cap: usize) {
+    fn add(&mut self, ua: u64, member: Option<u64>, shape: Option<Shape>, cap: usize) {
         self.cur.requests += 1;
         if self.cur.uas.len() < cap {
             self.cur.uas.insert(ua);
+        }
+        if let Some(sh) = shape {
+            if let Some(b) = sh.browser_ua {
+                if self.cur.browser_uas.len() < cap {
+                    self.cur.browser_uas.insert(b);
+                }
+            }
+            if self.cur.paths.len() < MIX_MAX_PATHS {
+                self.cur.paths.insert(sh.path);
+            }
+            self.cur.with_referer += u64::from(sh.has_referer);
+            self.cur.assets += u64::from(sh.is_asset);
+            if sh.is_error {
+                self.cur.errors += 1;
+                if self.cur.error_paths.len() < MIX_MAX_ERROR_PATHS {
+                    self.cur.error_paths.insert(sh.path);
+                }
+            }
         }
         if let Some(m) = member {
             if self.cur.members.len() < cap {
@@ -249,6 +430,12 @@ impl KeyState {
             requests: self.cur.requests + prev.map_or(0, |p| p.requests),
             user_agents: union(&self.cur.uas, prev.map(|p| &p.uas)),
             members: union(&self.cur.members, prev.map(|p| &p.members)),
+            browser_user_agents: union(&self.cur.browser_uas, prev.map(|p| &p.browser_uas)),
+            paths: union(&self.cur.paths, prev.map(|p| &p.paths)),
+            with_referer: self.cur.with_referer + prev.map_or(0, |p| p.with_referer),
+            assets: self.cur.assets + prev.map_or(0, |p| p.assets),
+            errors: self.cur.errors + prev.map_or(0, |p| p.errors),
+            error_paths: union(&self.cur.error_paths, prev.map(|p| &p.error_paths)),
         }
     }
 }
@@ -264,6 +451,8 @@ struct Maps {
 pub struct UaRotationStats {
     pub events: AtomicU64,
     pub ip_signals: AtomicU64,
+    pub mix_signals: AtomicU64,
+    pub mix_scored: AtomicU64,
     pub subnet_signals: AtomicU64,
     pub evictions: AtomicU64,
 }
@@ -362,13 +551,14 @@ impl UaRotationDetector {
         ts: DateTime<Utc>,
         ua: u64,
         member: Option<u64>,
+        shape: Option<Shape>,
     ) -> Option<Tally> {
         if !map.contains_key(&key) {
             self.make_room(map, ts);
         }
         let st = map.entry(key).or_insert_with(|| KeyState::new(ts));
         st.roll(ts, self.window);
-        st.add(ua, member, self.cfg.max_tracked_user_agents);
+        st.add(ua, member, shape, self.cfg.max_tracked_user_agents);
         if ts > st.last_seen {
             st.last_seen = ts;
         }
@@ -405,6 +595,39 @@ impl UaRotationDetector {
         DetectionSignal {
             source_ip: target,
             severity: self.cfg.severity,
+            confidence: 0.8,
+            reason,
+            evidence_hash: *blake3::hash(evidence.as_bytes()).as_bytes(),
+            suggested_action: Action::Ban(Duration::from_secs(ban)),
+            detector_name: DETECTOR_NAME.into(),
+            timestamp: ts,
+        }
+    }
+
+    fn mix_signal(&self, target: IpNet, t: Tally, ts: DateTime<Utc>, severity: u8) -> DetectionSignal {
+        let ban = self.cfg.ban_duration_secs;
+        let reason = format!(
+            "User-Agent rotation (identity mixing): {} browser identities in {} requests to {} paths from {target}, {} with a Referer, {} page assets or documents, {} answered 4xx on {} paths, within {}-{}, ban {}",
+            t.browser_user_agents,
+            t.requests,
+            t.paths,
+            t.with_referer,
+            t.assets,
+            t.errors,
+            t.error_paths,
+            fmt_secs(self.cfg.window_secs),
+            fmt_secs(self.cfg.window_secs * 2),
+            fmt_secs(ban),
+        );
+        let evidence = format!(
+            "{target}:{DETECTOR_NAME}:mix:{severity}:{}:{}:{}",
+            t.browser_user_agents,
+            t.requests,
+            ts.timestamp() / 60
+        );
+        DetectionSignal {
+            source_ip: target,
+            severity,
             confidence: 0.8,
             reason,
             evidence_hash: *blake3::hash(evidence.as_bytes()).as_bytes(),
@@ -474,7 +697,7 @@ impl Detector for UaRotationDetector {
         if cfg.subnet_min_user_agents > 0 {
             if let Some(subnet) = subnet_of(ip, cfg.subnet_v4_prefix, cfg.subnet_v6_prefix) {
                 let member = hash_of(&source_key(ip, cfg.ipv6_prefix));
-                if let Some(t) = self.bump(&mut maps.subnets, subnet, ts, ua_h, Some(member)) {
+                if let Some(t) = self.bump(&mut maps.subnets, subnet, ts, ua_h, Some(member), None) {
                     if t.user_agents >= cfg.subnet_min_user_agents
                         && t.members >= cfg.subnet_min_addresses
                         && t.user_agents as f64 >= cfg.subnet_min_ratio * t.requests as f64
@@ -487,15 +710,63 @@ impl Detector for UaRotationDetector {
             }
         }
 
-        if cfg.ip_min_user_agents > 0 {
+        if cfg.ip_min_user_agents > 0 || cfg.mix_min_user_agents > 0 {
             let key = source_key(ip, cfg.ipv6_prefix);
-            if let Some(t) = self.bump(&mut maps.ips, key, ts, ua_h, None) {
-                if t.user_agents >= cfg.ip_min_user_agents
+            let shape = (cfg.mix_min_user_agents > 0).then(|| {
+                let path = event.metadata.get("path").map_or("", String::as_str);
+                let path_only = path.split(['?', '#']).next().unwrap_or(path);
+                Shape {
+                    browser_ua: is_browser_ua(ua).then_some(ua_h),
+                    path: hash_of(path_only),
+                    has_referer: event
+                        .metadata
+                        .get("referer")
+                        .is_some_and(|r| !r.trim().is_empty() && r.trim() != "-"),
+                    is_asset: is_asset_path(path_only),
+                    is_error: event
+                        .metadata
+                        .get("status_code")
+                        .and_then(|s| s.parse::<u16>().ok())
+                        .map_or(matches!(event.event_type, EventType::Http4xx), is_client_error),
+                }
+            });
+            if let Some(t) = self.bump(&mut maps.ips, key, ts, ua_h, None, shape) {
+                if cfg.ip_min_user_agents > 0
+                    && t.user_agents >= cfg.ip_min_user_agents
                     && t.user_agents as f64 >= cfg.ip_min_ratio * t.requests as f64
                 {
                     self.quiet(&mut maps.ips, &key, ts);
                     self.stats.ip_signals.fetch_add(1, Ordering::Relaxed);
                     return Some(self.signal(key, t, ts, false));
+                }
+                if cfg.mix_min_user_agents > 0
+                    && t.browser_user_agents >= cfg.mix_min_user_agents
+                    && t.requests >= cfg.mix_min_requests
+                    && t.paths >= cfg.mix_min_paths
+                    && t.with_referer as f64 <= cfg.mix_max_referer_ratio * t.requests as f64
+                    && t.assets as f64 <= cfg.mix_max_asset_ratio * t.requests as f64
+                {
+                    if t.errors as f64 >= cfg.mix_min_error_ratio * t.requests as f64
+                        && t.error_paths >= cfg.mix_min_error_paths
+                    {
+                        self.quiet(&mut maps.ips, &key, ts);
+                        self.stats.mix_signals.fetch_add(1, Ordering::Relaxed);
+                        return Some(self.mix_signal(key, t, ts, cfg.severity));
+                    }
+                    // Served everything it asked for: score once per window,
+                    // and stay able to ban if errors follow.
+                    if cfg.mix_score_severity > 0 {
+                        if let Some(st) = maps.ips.get_mut(&key) {
+                            if st.mix_scored_until.is_none_or(|u| ts >= u) {
+                                // Not sooner than a scoring window later: the
+                                // scoring engine adds up every signal it gets.
+                                st.mix_scored_until =
+                                    Some(ts + self.window.max(chrono::Duration::seconds(MIX_SCORE_MIN_GAP_SECS)));
+                                self.stats.mix_scored.fetch_add(1, Ordering::Relaxed);
+                                return Some(self.mix_signal(key, t, ts, cfg.mix_score_severity));
+                            }
+                        }
+                    }
                 }
             }
         }
@@ -548,7 +819,7 @@ mod tests {
     fn rejects_bad_config() {
         let bad = [
             UaRotationConfig { window_secs: 10, ..Default::default() },
-            UaRotationConfig { ip_min_user_agents: 0, subnet_min_user_agents: 0, ..Default::default() },
+            UaRotationConfig { ip_min_user_agents: 0, subnet_min_user_agents: 0, mix_min_user_agents: 0, ..Default::default() },
             UaRotationConfig { ip_min_ratio: 0.0, ..Default::default() },
             UaRotationConfig { subnet_min_ratio: 1.5, ..Default::default() },
             UaRotationConfig { ip_min_user_agents: 1, ..Default::default() },
@@ -744,6 +1015,7 @@ mod tests {
         let cfg = UaRotationConfig {
             ip_min_user_agents: 0,
             subnet_min_user_agents: 0,
+            mix_min_user_agents: 0,
             ..Default::default()
         };
         assert!(cfg.validate().is_err());
@@ -768,5 +1040,237 @@ mod tests {
         assert_eq!(c.window_secs, 1800);
         assert_eq!(c.ip_min_user_agents, 15);
         assert!(serde_json::from_value::<UaRotationConfig>(serde_json::json!({"windw": 1})).is_err());
+    }
+
+    const POOL: [&str; 6] = [
+        "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/157.0.0.0 Safari/537.36",
+        "Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/156.0.0.0 Safari/537.36",
+        "Mozilla/5.0 (X11; Linux x86_64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/155.0.0.0 Safari/537.36",
+        "Mozilla/5.0 (Windows NT 10.0; Win64; x64; rv:159.0) Gecko/20100101 Firefox/159.0",
+        "Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/605.1.15 (KHTML, like Gecko) Version/27.1 Safari/605.1.15",
+        "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/157.0.0.0 Safari/537.36 Edg/157.0.0.0",
+    ];
+
+    fn shaped(ip: &str, ua: &str, path: &str, referer: Option<&str>, ts: DateTime<Utc>) -> NormalizedEvent {
+        shaped_st(ip, ua, path, referer, 404, ts)
+    }
+
+    fn shaped_st(ip: &str, ua: &str, path: &str, referer: Option<&str>, status: u16, ts: DateTime<Utc>) -> NormalizedEvent {
+        let mut e = ev(ip, ua, ts);
+        e.metadata.insert("status_code".into(), status.to_string());
+        if status >= 400 {
+            e.event_type = EventType::Http4xx;
+        }
+        e.metadata.insert("path".into(), path.into());
+        if let Some(r) = referer {
+            e.metadata.insert("referer".into(), r.into());
+        }
+        e
+    }
+
+    #[test]
+    fn a_small_browser_pool_without_assets_or_referers_is_identity_mixing() {
+        let d = UaRotationDetector::new();
+        let mut fired = None;
+        // Six identities, far below ip_min_user_agents (15): the share test
+        // alone never fires here.
+        for i in 0..30u32 {
+            let ua = POOL[(i as usize * 5 + 1) % POOL.len()];
+            let path = format!("/api/v{}/item?id={i}", i % 9);
+            let s = d.process(&shaped("100.64.3.3", ua, &path, None, t0() + secs(i as i64)));
+            if s.is_some() {
+                fired = s.map(|s| (i, s));
+                break;
+            }
+        }
+        let (at, s) = fired.expect("identity mixing fires");
+        assert!(at < 12, "fired at request {at}");
+        assert!(s.reason.contains("identity mixing"), "{}", s.reason);
+        assert_eq!(s.source_ip.to_string(), "100.64.3.3/32");
+        assert_eq!(s.severity, d.config().severity);
+        assert_eq!(d.stats.mix_signals.load(Ordering::Relaxed), 1);
+        // Quiet for a window afterwards.
+        assert!(d.process(&shaped("100.64.3.3", POOL[0], "/x9", None, t0() + secs(60))).is_none());
+    }
+
+    #[test]
+    fn a_disguised_crawler_that_is_served_everything_only_scores() {
+        let d = UaRotationDetector::new();
+        let mut signals = Vec::new();
+        // 60 live pages over half an hour, six identities, no Referer, no assets.
+        for i in 0..60usize {
+            let ua = POOL[(i * 5 + 1) % POOL.len()];
+            let path = format!("/produkt/{i}.html");
+            if let Some(s) = d.process(&shaped_st("100.64.3.8", ua, &path, None, 200, t0() + secs(i as i64 * 30))) {
+                signals.push(s);
+            }
+        }
+        assert_eq!(signals.len(), 1, "one scored signal per window");
+        let points = signals[0].severity as f32 * signals[0].confidence;
+        assert!(points < 100.0, "must not ban alone: {points}");
+        assert_eq!(d.stats.mix_signals.load(Ordering::Relaxed), 0);
+        assert_eq!(d.stats.mix_scored.load(Ordering::Relaxed), 1);
+        // The same address then starts to draw errors: now it is a ban.
+        let mut banned = None;
+        for i in 0..40usize {
+            let ua = POOL[i % POOL.len()];
+            let path = format!("/admin/probe-{i}");
+            if let Some(s) = d.process(&shaped_st("100.64.3.8", ua, &path, None, 404, t0() + secs(1800 + i as i64))) {
+                banned = Some(s);
+                break;
+            }
+        }
+        let s = banned.expect("errors upgrade the hit to a ban");
+        assert_eq!(s.severity, d.config().severity);
+        assert_eq!(d.stats.mix_signals.load(Ordering::Relaxed), 1);
+
+        // No error requirement at all: every identity-mixing address is a ban.
+        let strict = UaRotationDetector::with_config(UaRotationConfig {
+            mix_min_error_ratio: 0.0,
+            mix_min_error_paths: 0,
+            ..Default::default()
+        })
+        .unwrap();
+        let mut first = None;
+        for i in 0..20usize {
+            let ua = POOL[(i * 5 + 1) % POOL.len()];
+            if let Some(s) = strict.process(&shaped_st("100.64.3.9", ua, &format!("/p/{i}"), None, 200, t0() + secs(i as i64))) {
+                first = Some(s);
+                break;
+            }
+        }
+        assert_eq!(first.expect("fires").severity, strict.config().severity);
+    }
+
+    #[test]
+    fn a_shared_address_opening_mailed_documents_is_not_identity_mixing() {
+        // A class behind one campus address opens five documents from a
+        // mail: six browsers, no Referer, no page around them, one dead link.
+        let d = UaRotationDetector::new();
+        let docs = ["/files/sylabus.pdf", "/files/lista.docx", "/files/plan.pdf", "/files/wzor.odt", "/files/stary.pdf"];
+        for i in 0..24usize {
+            let doc = docs[i % docs.len()];
+            let status = if doc == "/files/stary.pdf" { 404 } else { 200 };
+            let e = shaped_st("100.64.3.20", POOL[i % 6], doc, None, status, t0() + secs(i as i64 * 20));
+            assert!(d.process(&e).is_none(), "request {i} for {doc}");
+        }
+    }
+
+    #[test]
+    fn one_dead_link_or_an_outage_does_not_turn_a_served_crawler_into_a_ban() {
+        let d = UaRotationDetector::new();
+        let mut out = Vec::new();
+        // Live pages, plus the same dead link again and again, plus rate
+        // limiting, hang-ups and a server outage.
+        for i in 0..80usize {
+            let ua = POOL[(i * 5 + 1) % POOL.len()];
+            let (path, status) = match i % 8 {
+                3 => ("/promocja/stara".to_string(), 404),
+                5 => (format!("/produkt/{i}.html"), 503),
+                6 => (format!("/produkt/{i}.html"), 429),
+                7 => (format!("/produkt/{i}.html"), 499),
+                _ => (format!("/produkt/{i}.html"), 200),
+            };
+            if let Some(s) = d.process(&shaped_st("100.64.3.21", ua, &path, None, status, t0() + secs(i as i64 * 20))) {
+                out.push(s);
+            }
+        }
+        assert!(!out.is_empty(), "still scored as a disguised crawler");
+        for s in &out {
+            assert!((s.severity as f32 * s.confidence) < 100.0, "{}", s.reason);
+        }
+        assert_eq!(d.stats.mix_signals.load(Ordering::Relaxed), 0);
+        // Client errors on three different paths are what a probing tool draws.
+        let mut banned = false;
+        for (i, p) in ["/admin/", "/api/v1/users", "/backup.zip.bak", "/debug/vars"].iter().enumerate() {
+            let e = shaped_st("100.64.3.21", POOL[i], p, None, 404, t0() + secs(1700 + i as i64));
+            banned |= d.process(&e).is_some_and(|s| s.severity == d.config().severity);
+        }
+        assert!(banned);
+    }
+
+    #[test]
+    fn people_behind_one_nat_are_not_identity_mixing() {
+        let d = UaRotationDetector::new();
+        // Six browsers, each opens a page (no Referer) and the page pulls
+        // assets and a script with a Referer.
+        let mut n = 0;
+        for (b, ua) in POOL.iter().enumerate() {
+            let page = format!("/aktualnosci/wpis-{b}");
+            let referer = format!("https://site.example/aktualnosci/wpis-{b}");
+            let mut reqs: Vec<(String, Option<&str>)> = vec![(page, None)];
+            for a in ["/css/site.css", "/js/app.js", "/img/logo.png", "/img/photo.jpg", "/fonts/a.woff2"] {
+                reqs.push((a.to_string(), Some(referer.as_str())));
+            }
+            for (p, r) in reqs {
+                n += 1;
+                assert!(d.process(&shaped("100.64.3.4", ua, &p, r, t0() + secs(n))).is_none(), "{p}");
+            }
+        }
+        assert_eq!(d.stats.mix_signals.load(Ordering::Relaxed), 0);
+    }
+
+    #[test]
+    fn many_browsers_opening_one_linked_document_are_not_identity_mixing() {
+        let d = UaRotationDetector::new();
+        // A mailed link, warm caches: one path, no Referer, no assets.
+        for i in 0..40usize {
+            let ua = POOL[i % POOL.len()];
+            assert!(d
+                .process(&shaped("100.64.3.5", ua, "/files/harmonogram.pdf", None, t0() + secs(i as i64 * 30)))
+                .is_none());
+        }
+        // Tools with non-browser User-Agents are the share test's business.
+        let d = UaRotationDetector::new();
+        for i in 0..40usize {
+            let ua = format!("fetcher-{}/1.0", i % 6);
+            assert!(d
+                .process(&shaped("100.64.3.6", &ua, &format!("/p/{i}"), None, t0() + secs(i as i64)))
+                .is_none());
+        }
+    }
+
+    #[test]
+    fn identity_mixing_can_be_switched_off_and_is_validated() {
+        let d = UaRotationDetector::with_config(UaRotationConfig { mix_min_user_agents: 0, ..Default::default() }).unwrap();
+        for i in 0..40usize {
+            let ua = POOL[i % POOL.len()];
+            assert!(d.process(&shaped("100.64.3.7", ua, &format!("/p/{i}"), None, t0() + secs(i as i64))).is_none());
+        }
+        let bad = UaRotationConfig { mix_min_requests: 2, ..Default::default() };
+        assert!(bad.validate().is_err());
+        let bad = UaRotationConfig { mix_max_asset_ratio: 1.5, ..Default::default() };
+        assert!(bad.validate().is_err());
+        let only_mix = UaRotationConfig { ip_min_user_agents: 0, subnet_min_user_agents: 0, ..Default::default() };
+        assert!(only_mix.validate().is_ok());
+    }
+
+    #[test]
+    fn client_error_statuses() {
+        for s in [400, 401, 403, 404, 405, 410, 418, 444] {
+            assert!(is_client_error(s), "{s}");
+        }
+        for s in [200, 301, 304, 429, 499, 500, 502, 503] {
+            assert!(!is_client_error(s), "{s}");
+        }
+        assert!(is_asset_path("/files/Sylabus.PDF"));
+        assert!(is_asset_path("/a/b/raport.docx?v=2"));
+        assert!(!is_asset_path("/printpdf/123"));
+    }
+
+    #[test]
+    fn browser_and_asset_classification() {
+        assert!(is_browser_ua(POOL[0]) && is_browser_ua(POOL[3]) && is_browser_ua(POOL[4]));
+        for ua in [
+            "Mozilla/5.0 (compatible; Googlebot/2.1; +http://www.google.com/bot.html)",
+            "Mozilla/5.0 (X11; Linux x86_64) AppleWebKit/537.36 (KHTML, like Gecko) HeadlessChrome/159.0.8154.6 Safari/537.36",
+            "curl/8.7.1",
+            "Mozilla/5.0",
+            "",
+        ] {
+            assert!(!is_browser_ua(ua), "{ua}");
+        }
+        assert!(is_asset_path("/a/b/site.CSS") && is_asset_path("/img/x.png?v=2"));
+        assert!(!is_asset_path("/js/app.js") && !is_asset_path("/kontakt") && !is_asset_path("/v1.2/users"));
     }
 }

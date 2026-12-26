@@ -136,6 +136,14 @@ mod tests {
             "subnet_v4_prefix": 24,
             "subnet_v6_prefix": 48,
             "ipv6_prefix": 64,
+            "mix_min_user_agents": 6,
+            "mix_min_requests": 10,
+            "mix_min_paths": 6,
+            "mix_max_referer_ratio": 0.05,
+            "mix_max_asset_ratio": 0.05,
+            "mix_min_error_ratio": 0.2,
+            "mix_min_error_paths": 2,
+            "mix_score_severity": 90,
             "ban_duration_secs": 3600,
             "subnet_ban_duration_secs": 43200,
             "severity": 150,
@@ -165,7 +173,7 @@ mod tests {
         for bad in [
             serde_json::json!({"window_secs": "x"}),
             serde_json::json!({"unknown": 1}),
-            serde_json::json!({"ip_min_user_agents": 0, "subnet_min_user_agents": 0}),
+            serde_json::json!({"ip_min_user_agents": 0, "subnet_min_user_agents": 0, "mix_min_user_agents": 0}),
             serde_json::json!({"subnet_v4_prefix": 8}),
             serde_json::json!({"subnet_min_user_agents": 300, "max_tracked_user_agents": 64}),
         ] {

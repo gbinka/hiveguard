@@ -17,6 +17,7 @@ pub mod campaign;
 pub mod webshell_probe;
 pub mod wp_batch;
 pub mod ua_ignore;
+pub mod agent_marks;
 pub mod distributed_crawl;
 pub mod distributed_scan;
 pub mod ua_rotation;

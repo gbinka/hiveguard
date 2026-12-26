@@ -22,6 +22,37 @@ plugins:
   config already overrides the list.
 - `ipv6_prefix` (default `64`): ban the scanner's whole /64 (`0`/`128` = per
   address; otherwise `48..128`).
+- `agent_marks` (default `true`): built-in marks of agentic (LLM-driven)
+  attack tooling, applied **on top of** `scanners` even on a host that sets
+  that list, so a new binary brings them without a config change:
+  - probe clients hard-coded in the frameworks and their forks (`norma/0.`,
+    `spa-api-recon`, `scopeweaver`, `autosrcscan`, ...), other autonomous
+    frameworks, and ffuf's real User-Agent `Fuzz Faster U Fool` (it does not
+    contain "ffuf");
+  - the framework brand names as whole words: `artex-enrich/1.0`,
+    `Mozilla/5.0 (artex-recon)`, `artx-census` match, `Smartex-Crawler` and
+    `Cartex/1.0` do not (the bare substring is not safe to list in
+    `scanners`);
+  - a `recon/<digit>` client;
+  - a browser string cut off after the engine token (the whole User-Agent is
+    `Mozilla/5.0 (<platform>) AppleWebKit/<n>`). No browser sends it. It is
+    nearly always a scanner with a mangled default identity; now and then it
+    is a desktop app fetching one page or document, or a filter on the
+    visitor's side that shortens the header. So this one is a **scored
+    signal** (80 points, below the ban threshold): it bans together with any
+    other evidence inside the scoring window (a reconnaissance hit, a 4xx
+    burst, a login failure) and never alone. It is sent once per source in
+    35 minutes (the scoring engine adds up every signal it is given, and the
+    scoring window is 20-30 minutes). When 20,000 such sources are being
+    tracked, further ones go unscored until there is room: forgetting the
+    earlier ones would let a flood of them turn this mark into a ban.
+    IPv6 sources are keyed by /64 here; `detector.path_probe` needs
+    `ipv6_prefix: 64` for its reconnaissance hits to add up with this one.
+
+  What is deliberately not matched: the desktop browser strings current
+  framework releases draw per request. Real visitors send the same strings;
+  that behaviour is `detector.ua_rotation`'s business. The list lives in
+  `hiveguard-core/src/detectors/agent_marks.rs`.
 
 Matching is a case-insensitive substring of the `User-Agent`.
 

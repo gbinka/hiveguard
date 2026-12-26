@@ -23,6 +23,9 @@ struct Config {
     ban_duration_secs: Option<u64>,
     /// IPv6 ban prefix (default 64; 0/128 = per address).
     ipv6_prefix: Option<u8>,
+    /// Built-in marks of agentic attack tooling, applied on top of
+    /// `scanners` even when a host sets that list (default on).
+    agent_marks: Option<bool>,
 }
 
 pub struct ScannerFingerprintPlugin {
@@ -63,6 +66,7 @@ impl ScannerFingerprintPlugin {
         let ban_duration = Duration::from_secs(cfg.ban_duration_secs.unwrap_or(259_200));
         ScannerFingerprintDetector::with_config(scanners, ban_duration)
             .with_ipv6_prefix(cfg.ipv6_prefix.unwrap_or(DEFAULT_IPV6_PREFIX))
+            .with_agent_signatures(cfg.agent_marks.unwrap_or(true))
     }
 }
 
@@ -153,11 +157,40 @@ mod tests {
             test_ctx(),
             serde_json::json!({
                 "scanners": ["nikto", "sqlmap", "nuclei"],
-                "ban_duration_secs": 7200
+                "ban_duration_secs": 7200,
+                "agent_marks": false
             }),
         )
         .await;
         assert!(p.is_ok());
+    }
+
+    #[tokio::test]
+    async fn agent_marks_survive_a_pinned_scanner_list() {
+        use hiveguard_plugin_api::validate_against_schema;
+        let schema = include_str!("../schema.json");
+        validate_against_schema(schema, &serde_json::json!({ "agent_marks": false })).unwrap();
+        assert!(validate_against_schema(schema, &serde_json::json!({ "agent_marks": 1 })).is_err());
+
+        let with_ua = |ua: &str| {
+            let mut metadata = HashMap::new();
+            metadata.insert("user_agent".to_string(), ua.to_string());
+            NormalizedEvent {
+                timestamp: Utc::now(),
+                source_ip: "100.64.0.22".parse().unwrap(),
+                event_type: EventType::HttpRequest,
+                source_name: "nginx".into(),
+                raw_line: String::new(),
+                metadata,
+            }
+        };
+        let pinned = serde_json::json!({ "scanners": ["nikto"] });
+        let on = ScannerFingerprintPlugin::create(test_ctx(), pinned).await.unwrap();
+        assert!(on.process(&with_ua("Mozilla/5.0 (artex-recon)")).is_some());
+        assert!(on.process(&with_ua("Fuzz Faster U Fool v2.3.0")).is_some());
+        let off = serde_json::json!({ "scanners": ["nikto"], "agent_marks": false });
+        let off = ScannerFingerprintPlugin::create(test_ctx(), off).await.unwrap();
+        assert!(off.process(&with_ua("Mozilla/5.0 (artex-recon)")).is_none());
     }
 
     #[tokio::test]

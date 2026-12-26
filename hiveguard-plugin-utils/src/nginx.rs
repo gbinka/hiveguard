@@ -60,22 +60,34 @@ pub const MALFORMED_METHOD: &str = "-";
 /// space-separated parts or its first part is not an HTTP token (RFC 9110
 /// `tchar`), which rejects escaped binary garbage that happens to contain a
 /// space.
+///
+/// The target is everything between the method and the protocol, spaces
+/// included: nginx before 1.21.1 accepts a space inside the request target
+/// and serves the whole of it (`GET /a.php /../b.html HTTP/1.1` is
+/// `/b.html`), so the first word alone would be a path the server never
+/// answered for. Without a protocol at the end (HTTP/0.9, or a line nginx
+/// refused) the target is the second word, as before.
 pub fn split_request_line(request: &str) -> (String, String, String) {
-    let mut parts = request.splitn(3, ' ');
-    let method = parts.next().unwrap_or("");
-    let target = parts.next();
+    fn is_protocol(p: &str) -> bool {
+        matches!(p.strip_prefix("HTTP/").map(str::as_bytes),
+                 Some([major, b'.', minor]) if major.is_ascii_digit() && minor.is_ascii_digit())
+    }
+    let malformed = || (MALFORMED_METHOD.to_string(), String::new(), String::new());
+    let Some((method, rest)) = request.split_once(' ') else {
+        return malformed();
+    };
     let is_token = !method.is_empty()
         && method
             .bytes()
             .all(|b| b.is_ascii_alphanumeric() || b"!#$%&'*+-.^_`|~".contains(&b));
-    match target {
-        Some(target) if is_token => (
-            method.to_string(),
-            target.to_string(),
-            parts.next().unwrap_or("").to_string(),
-        ),
-        _ => (MALFORMED_METHOD.to_string(), String::new(), String::new()),
+    if !is_token {
+        return malformed();
     }
+    let (target, protocol) = match rest.rsplit_once(' ') {
+        Some((target, protocol)) if is_protocol(protocol) => (target, protocol),
+        _ => rest.split_once(' ').unwrap_or((rest, "")),
+    };
+    (method.to_string(), target.to_string(), protocol.to_string())
 }
 
 #[cfg(test)]
@@ -134,6 +146,28 @@ mod tests {
             split_request_line("CONNECT node-a.example.org:443 HTTP/1.1").0,
             "CONNECT"
         );
+        assert_eq!(split_request_line("GET / HTTP/2.0"), ("GET".into(), "/".into(), "HTTP/2.0".into()));
+        assert_eq!(split_request_line("GET "), ("GET".into(), String::new(), String::new()));
+    }
+
+    #[test]
+    fn a_space_inside_the_target_stays_in_the_target() {
+        // nginx before 1.21.1 serves this as /readme.html.
+        assert_eq!(
+            split_request_line("GET /wp-admin/post.php /../../readme.html HTTP/1.1"),
+            ("GET".into(), "/wp-admin/post.php /../../readme.html".into(), "HTTP/1.1".into())
+        );
+        assert_eq!(
+            split_request_line("GET /a b c?d=e f HTTP/1.0"),
+            ("GET".into(), "/a b c?d=e f".into(), "HTTP/1.0".into())
+        );
+        // No protocol at the end: the second word, as before.
+        assert_eq!(split_request_line("GET /a b"), ("GET".into(), "/a".into(), "b".into()));
+        assert_eq!(
+            split_request_line("GET /a HTTP/1.1 x"),
+            ("GET".into(), "/a".into(), "HTTP/1.1 x".into())
+        );
+        assert_eq!(split_request_line("GET /a HTTP/11"), ("GET".into(), "/a".into(), "HTTP/11".into()));
     }
 
     #[test]
