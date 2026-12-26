@@ -52,6 +52,11 @@ struct Config {
     inspect_base64: Option<bool>,
     /// Match payloads in a non-URL Referer (default true).
     inspect_referer: Option<bool>,
+    /// Built-in marks of agentic tooling: control requests, brand tokens,
+    /// open-proxy probes (default on).
+    agent_marks: Option<bool>,
+    /// Count account enumeration per enumerated value (default on).
+    user_enumeration: Option<bool>,
     /// Soft reconnaissance exact paths (default list; `[]` = off).
     soft_paths: Option<Vec<String>>,
     #[serde(default)]
@@ -176,6 +181,8 @@ impl PathProbePlugin {
             .with_traversal_detection(cfg.detect_traversal.unwrap_or(true))
             .with_base64_inspection(cfg.inspect_base64.unwrap_or(true))
             .with_referer_inspection(cfg.inspect_referer.unwrap_or(true))
+            .with_agent_marks(cfg.agent_marks.unwrap_or(true))
+            .with_user_enumeration(cfg.user_enumeration.unwrap_or(true))
             .with_soft_tier(
                 extend(
                     cfg.soft_paths.unwrap_or_else(default_soft_paths),
@@ -305,11 +312,46 @@ mod tests {
             test_ctx(),
             serde_json::json!({
                 "paths": ["/wp-login.php", "/xmlrpc.php", "/.env"],
-                "ban_duration_secs": 7200
+                "ban_duration_secs": 7200,
+                "agent_marks": false,
+                "user_enumeration": false
             }),
         )
         .await;
         assert!(plugin.is_ok());
+    }
+
+    #[tokio::test]
+    async fn agent_marks_and_enumeration_are_on_unless_switched_off() {
+        use hiveguard_plugin_api::validate_against_schema;
+        let schema = include_str!("../schema.json");
+        let off = serde_json::json!({ "agent_marks": false, "user_enumeration": false });
+        validate_against_schema(schema, &off).unwrap();
+        assert!(validate_against_schema(schema, &serde_json::json!({ "agent_marks": "yes" })).is_err());
+
+        let probe = |path: &str, method: &str, status: u16| {
+            let mut metadata = HashMap::new();
+            metadata.insert("path".to_string(), path.to_string());
+            metadata.insert("method".to_string(), method.to_string());
+            metadata.insert("status_code".to_string(), status.to_string());
+            NormalizedEvent {
+                timestamp: Utc::now(),
+                source_ip: "100.64.0.21".parse().unwrap(),
+                event_type: EventType::Http4xx,
+                source_name: "nginx".into(),
+                raw_line: String::new(),
+                metadata,
+            }
+        };
+        // A host that pins its own `paths` still gets the built-in marks.
+        let pinned = serde_json::json!({ "paths": ["/.env"] });
+        let on = PathProbePlugin::create(test_ctx(), pinned).await.unwrap();
+        assert!(on.process(&probe("/zzz-nonexistent-404", "GET", 404)).is_some());
+        assert!(on.process(&probe("proxy-check.example.net:443", "CONNECT", 400)).is_some());
+        assert!(on.process(&probe("/?author=1", "GET", 301)).is_some());
+        let off = PathProbePlugin::create(test_ctx(), off).await.unwrap();
+        assert!(off.process(&probe("/zzz-nonexistent-404", "GET", 404)).is_none());
+        assert!(off.process(&probe("proxy-check.example.net:443", "CONNECT", 400)).is_none());
     }
 
     #[tokio::test]

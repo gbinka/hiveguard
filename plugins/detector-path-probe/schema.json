@@ -30,7 +30,7 @@
         "type": "string",
         "minLength": 2
       },
-      "description": "Patterns matched case-insensitively anywhere in the normalised path (query excluded; slashes merged, dot segments resolved, after one and two percent-decodes) on a segment boundary: must start a segment and be followed by end, '/', '.', '-', '_' or '~'. Default: /.git /.svn /.hg /.env /.aws /.ssh /.DS_Store /.htpasswd /vendor/phpunit /.claude /.docker /.npmrc /.netrc /.pypirc /.gitconfig /@fs/. A list here REPLACES the defaults (use extra_segment_paths to extend). [] = off."
+      "description": "Patterns matched case-insensitively anywhere in the normalised path (query excluded; slashes merged, dot segments resolved, after one and two percent-decodes) on a segment boundary: must start a segment and be followed by end, '/', '.', '-', '_' or '~'. Default: /.git /.svn /.hg /.env /.aws /.ssh /.DS_Store /.htpasswd /vendor/phpunit /.claude /.docker /.npmrc /.netrc /.pypirc /.gitconfig /@fs/ /.bzr and the settings of coding agents (/.mcp.json /.mcp /.cursor /.codex /.gemini /.continue /.windsurf /.windsurfrules /.cursorrules /.clinerules /.aider /.roo /.github/copilot-instructions.md /.vscode/mcp.json /.config/claude). A list here REPLACES the defaults (use extra_segment_paths to extend). [] = off."
     },
     "query_patterns": {
       "type": "array",
@@ -46,7 +46,7 @@
         "type": "string",
         "minLength": 1
       },
-      "description": "Exact paths (query and trailing '/' ignored, case-insensitive). Default: /mcp /api/mcp /v1/models (MCP / LLM API reconnaissance) and root-level fingerprinting / secret files (/composer.json /composer.lock /package.json /package-lock.json /yarn.lock /server-status /server-info /phpinfo.php /info.php /actuator/env /actuator/heapdump /sftp-config.json /.vscode/sftp.json /docker-compose.yml /docker-compose.yaml /terraform.tfstate /wp-config.php.bak /wp-config.php~ /wp-config.bak /solr/admin/info/system /_cat/indices) and /zzz-nonexistent-xyz123 (control request of the ARTEX attack-agent framework). A list here REPLACES the defaults (use extra_exact_paths to extend); [] = off."
+      "description": "Exact paths (query and trailing '/' ignored, case-insensitive). Default: /mcp /api/mcp /v1/models (MCP / LLM API reconnaissance) and root-level fingerprinting / secret files (/composer.json /composer.lock /package.json /package-lock.json /yarn.lock /server-status /server-info /phpinfo.php /info.php /actuator/env /actuator/heapdump /sftp-config.json /.vscode/sftp.json /docker-compose.yml /docker-compose.yaml /terraform.tfstate /wp-config.php.bak /wp-config.php~ /wp-config.bak /solr/admin/info/system /_cat/indices) and /zzz-nonexistent-xyz123 (control request of the ARTEX attack-agent framework); and, only where the site refused them (4xx other than 429/499), /api/tags /v1/chat/completions /xmlrpc /jsonrpc. A list here REPLACES the defaults (use extra_exact_paths to extend); [] = off."
     },
     "extra_exact_paths": {
       "type": "array",
@@ -68,7 +68,7 @@
       "type": "integer",
       "minimum": 0,
       "maximum": 128,
-      "description": "IPv6 ban prefix. 0 or 128 = per address (default); otherwise 48..128 (e.g. 64)."
+      "description": "IPv6 ban prefix. 0 or 128 = per address (default); otherwise 48..128 (e.g. 64). detector.scanner_fingerprint and detector.ua_rotation key IPv6 sources by /64: set 64 here as well, or this detector's signals and theirs never add up for one IPv6 source."
     },
     "extra_paths": {
       "type": "array",
@@ -106,6 +106,14 @@
       "type": "boolean",
       "description": "Match query_patterns in a Referer header that is not a browser URL (does not start with http://, https:// or android-app://), e.g. Referer: ${jndi:ldap://...}. Browser referers are never inspected, so a third-party page cannot get its visitors banned. Needs a parser that fills the referer metadata (source.file / source.syslog nginx). Default true."
     },
+    "agent_marks": {
+      "type": "boolean",
+      "description": "Built-in marks of agentic attack tooling, independent of the path lists. Ban at once, whatever the site answered: the made-up control request agents send before a sweep (zzz-nonexistent..., notexist-xyz..., nrsplt_baseline_404...), framework markers in the path or query (artex-canary-..., /tmp/artex..., nonce=artex..., zzartx..., a script file named artx-... / artx_..., a script inside a zz<digits> first directory), and open-proxy probes (CONNECT, a non-HTTP scheme, an absolute-form target for a proxy-checker host). Ban at once only when the site refused the request (4xx other than 429/499): a rare word of a framework wordlist as a whole path segment, and control requests under names a page could carry (raptor-probe..., clpz-probe...). One reconnaissance hit each, only when refused: a generic missing-page request (nonexistent, does-not-exist, 404_check), a name the frameworks use that content can carry too (artx-2000.html, artex_out.jpg), and an absolute-form target for another host answered 400/403/404/405/421/444 (one hit whatever the host). Never a mark: the bare brand name, which is also a product name. An absolute-form target is always matched as its origin form. Default true."
+    },
+    "user_enumeration": {
+      "type": "boolean",
+      "description": "Count WordPress account enumeration per enumerated value in the reconnaissance tier: /?author=N, /wp-json/wp/v2/users/N, ?rest_route=/wp/v2/users/N and filtered user listings (search=, slug=, page=, offset=, include=, exclude=), so three ids are three hits. Names and values are read as PHP and WordPress read them (names in the case they were sent: AUTHOR is another parameter; leading zeros, the last of a repeated parameter, the query split on & before decoding, rest.route for rest_route, a NUL after the name, a rest_route in the query over the route in the path unless it is empty or 0, a newline after the route, include[] for include, both readings past 1000 parameters). A REST lookup counts when the site refused it (4xx other than 429/499) and not with 403: WordPress gives 403 to a logged-in user who may not see the record and 401 to an anonymous caller (403 too when the caller sends any nonce: the same for every id, so nothing is learned); with _envelope it counts when served too (the refusal is wrapped in HTTP 200). ?author=N counts when refused or redirected, on any path outside /wp-admin/ and the REST API of a WordPress at the root of its site, both told by the whole path (a value with more than four characters that are not digits counts only when refused). Any other served request (2xx/304) never counts: it is a logged-in author's editor or a site that publishes its authors. A source the same site served a dashboard screen to (HTTP 200 on a request for exactly /wp-admin/post.php and the like, which WordPress never serves to an anonymous request; a longer target that merely starts or ends so does not count, a space inside it included) within the last 12 h is a logged-in user: its refused account lookups (404 for the author of a post whose account was deleted) are not counted. Refuse anonymous callers only: a block that also answers logged-in editors 404 before WordPress runs makes the lookups of an editor without such a proof look like enumeration. Default true."
+    },
     "soft_paths": {
       "type": "array",
       "items": {
@@ -142,7 +150,7 @@
       "type": "integer",
       "minimum": 60,
       "maximum": 86400,
-      "description": "How long a source's distinct soft hits are remembered; keep it <= scoring.default accumulation_window_secs or the signals expire before they add up. Default 1800."
+      "description": "A distinct soft hit of a source draws one signal, and the next one for the same hit only after this long. Keep it equal to scoring.default accumulation_window_secs: scoring adds up every signal inside its window, so with a shorter value one path could count twice; a much longer one buys nothing (a source is remembered for 32 distinct hits per window). Default 1800."
     },
     "soft_ban_duration_secs": {
       "type": "integer",

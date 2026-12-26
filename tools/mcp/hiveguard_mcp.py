@@ -1149,6 +1149,434 @@ def h_config_put(srv: "Server", a: dict) -> Any:
 LIMIT_DESC = "Max items to return"
 OFFSET_DESC = "Items to skip (pagination)"
 
+# ---- agentic-attack hunt ---------------------------------------------------
+#
+# One call that runs a fixed battery of /api/agent/logs/stats queries for the
+# marks and behaviours of autonomous (LLM-driven) attack frameworks and says,
+# per check, which sources are not banned. It needs nothing new from the
+# daemon, so it also works against a binary older than the detectors that
+# ban these patterns. Keep the lists in step with
+# hiveguard-core/src/detectors/agent_marks.rs and path_probe.rs.
+
+_BROWSER_NO_REFERER = (
+    r'" \d{3} \d+ "-" "Mozilla/5\.0 \((Windows NT 10\.0; Win64; x64|Macintosh; Intel Mac OS X 10[_.]15(_7)?|'
+    r'X11; Linux x86_64)[^"]*\) [^"]*(Chrome|Firefox|Version)/[^"]*"'
+)
+
+# Statuses of a request the site refused: a client error other than 429 (slowed down by the
+# site) and 499 (the client hung up). The detectors use the same notion.
+_REFUSED = r"^4(0\d|1\d|2[0-8]|[3-8]\d|9[0-8])$"
+# The same without 403: WordPress answers 403 to a logged-in user who may not see a record.
+_REFUSED_NOT_403 = r"^4(0[0-24-9]|1\d|2[0-8]|[3-8]\d|9[0-8])$"
+# 3xx other than 304, or refused: what counts for ?author=N (the redirect to /author/<login>/ is the leak).
+_REDIRECT_OR_REFUSED = r"^(30[0-35-9]|3[1-9]\d|4(0\d|1\d|2[0-8]|[3-8]\d|9[0-8]))$"
+# A script file name and what may follow it: the query, a path parameter, path info.
+_SCRIPT_EXT = r"\.(php[34578]?|phtml|pht|phar|jspx?|aspx?|cgi)([;/?]|$)"
+# Hosts open-proxy checkers ask a server to fetch (agent_marks.rs PROXY_JUDGE_HOSTS).
+_JUDGE_HOSTS = (r"httpbin\.org|azenv\.net|cypher\.rest|zennolab\.com|ipify\.org|ifconfig\.me|ifconfig\.co|"
+                r"icanhazip\.com|ip-api\.com|ipinfo\.io|checkip\.amazonaws\.com|proxyjudge\.us|example\.com|"
+                r"google\.com|bing\.com|yandex\.ru|baidu\.com")
+
+# Checks filter on parsed fields where a field carries the evidence (a name in the Referer or in
+# the query is then not mistaken for a User-Agent), and on the raw line where it does not
+# (request lines nginx could not serve, the empty Referer, a callback host in any header).
+AGENTIC_CHECKS: list[dict] = [
+    {
+        "id": "agent_user_agents",
+        "what": "User-Agent marks of agentic frameworks, their forks and the fuzzers they drive",
+        "fields": {"user_agent":
+                   r"(?i)(^|[^a-z0-9])(artex|artx)([^a-z]|$)|norma/0\.|spa-api-recon|enricher/1\.0|mozlila|scopeweaver|"
+                   r"pojun|antifox|autosrcscan|authorized-security-testing|forang-dirscan|ycode-recon/|reconprobe/|"
+                   r"hexstrike|compatible exploit|security testing\)|redamon|redam0n|xalgorix|pentestswarm|"
+                   r"cyberstrikeai|fuzz faster u fool|feroxbuster|artexverify|artxprobe|pentagi/|neurosploit|nyxstrike|"
+                   r"decepticon/|pentestcopilot|pentest-ai/|ptai-api-discovery|vigilo-(greybox|preflight)|"
+                   r"raptor security scanner|aria-x/|clearwing|guardian-cli/|hackerx webrequestframework|lazyown|"
+                   r"clpz-|pensarbot|waf-response-analyzer|bug-bounty-research|intigriti-mcp|vibe-pentest|"
+                   r"deepseek-harness|agentic-bug-hunter|pentesterflow|\(recon-agent\)|\(compatible; aiscan/|"
+                   r"azure-toolkit/|rex_enrich|infra-hunt|verify-911-probe|rv:38\.0\) gecko/20100101 firefox/38\.0|"
+                   r"^recon/\d"},
+    },
+    {
+        "id": "truncated_browser_user_agents",
+        "what": "Browser User-Agent strings cut off after the engine token (a tool with a mangled default "
+                "identity; the detector scores it without banning on that alone)",
+        "fields": {"user_agent": r"(?i)^mozilla/5\.0 \(.*\) applewebkit/[0-9.]+\s*$"},
+        # An address that was served what it asked for may be an app fetching one page or a
+        # person behind a filter that shortens the header: listed last and not counted.
+        "min_error_share": 0.1,
+    },
+    {
+        "id": "control_requests",
+        "what": "The made-up 'does a missing page answer 404' request agentic frameworks send before a "
+                "sweep, whatever the site answered",
+        "fields": {"path": r"(?i)^[^?]*(^|[^a-z0-9?])(zzz[-_]nonexistent|zzz-nonsense|notexist-xyz|nonexistent-path-|"
+                           r"nonexistent-probe|zz-notexist|zznotexist-|nrsplt_baseline_404|does-not-exist-ptai|"
+                           r"does-not-exist-raptor|bs-nonexistent-|numasec_404_check|xalgorix-nonexistent)"},
+    },
+    {
+        "id": "control_like_requests",
+        "what": "Control requests under names a page could also carry (nonexistent, does-not-exist, "
+                "404-check, raptor-probe, ...) and names of the frameworks that ordinary content can carry too "
+                "(artx-2000, artex_out, ...), where the site refused them",
+        "fields": {"path": r"(?i)^[^?]*(nonexistent|non[-_]existent|does[-_]not[-_]exist|doesnotexist|404[-_]check)|"
+                           r"^[^?]*(^|[^a-z0-9?])(ptai-ssrf-control|raptor-probe|raptor-clzero|xalgorix-missing|"
+                           r"clpz-probe|clpz-waf-probe)|"
+                           r"^[^?]*(^|[^a-z0-9?])artx[-_0-9]|"
+                           # These three the detector also reads in the query (/x?f=artex_out).
+                           r"(^|[^a-z0-9])(artex-probe-|(artex_probe|artex_out)([^a-z]|$))",
+                   "status": _REFUSED},
+        "detector": "bans on the tool-named stems (raptor-probe, clpz-probe, ...); scores the generic words and "
+                    "the frameworks' ordinary-looking names (36 points once each kind, no ban on one request)",
+    },
+    {
+        "id": "framework_markers",
+        "what": "Markers, canaries, planted script files (artx-*.php, zzartx*) and staging-directory scripts of "
+                "agentic frameworks in the request target, whatever the site answered",
+        # Word guards as in agent_marks.rs: nothing alphanumeric before, no letter after.
+        "fields": {"path": r"(?i)(^|[^a-z0-9])(artex-canary|artex_control_marker|artex_write_probe|"
+                           r"artx_persist_ok|artxprobe)([^a-z]|$)|(^|[^a-z0-9])artex-exec-|"
+                           r"(/|%2f)tmp(/|%2f)artex|(^|[^a-z0-9])zzartx|(^|[^a-z0-9])nonce(=|%3d)artex|"
+                           r"^[^?]*(^|[^a-z0-9?])artx[-_0-9][^/?;]*" + _SCRIPT_EXT + r"|"
+                           r"^/+zz\d{3,}[a-z]*/([^?]*/)?[^/?;]+" + _SCRIPT_EXT + r"|"
+                           r"k=x9f3c2b7e|xsstest123|redam0n1337|xalg0r1xtest|"
+                           r"[?&](rdmncb|clpzhost|clpzcloak|raptorcb)=|[?&]dmcb=dm1|clpztest|raptornosuchparam|"
+                           r"raptor_probe|notvalidb64"},
+        "detector": "bans on the first request",
+    },
+    {
+        "id": "ai_and_mcp_files",
+        "what": "AI-assistant credential and instruction files, and MCP / model-server discovery",
+        "detector": "bans on the first request for a dotfile, /mcp, /api/mcp or /v1/models (whatever the answer) and "
+                    "for /api/tags or /v1/chat/completions the site refused; scores /sse, /mcp/sse, "
+                    "/.well-known/mcp and CLAUDE.md, AGENTS.md, GEMINI.md (36 points each, a ban from three "
+                    "different ones), so a source with one of those is expected to show as not banned",
+        "fields": {"path": r"(?i)^[^?]*/(\.claude|\.mcp|\.cursor|\.cursorrules|\.codex|\.gemini|\.continue|"
+                           r"\.windsurf|\.windsurfrules|\.clinerules|\.aider|\.roo|\.vscode/mcp|\.config/claude|"
+                           r"\.github/copilot-instructions\.md)([/?.]|$)|"
+                           r"^/+(mcp|sse|mcp/sse|api/mcp|v1/models|v1/chat/completions|api/tags|"
+                           r"\.well-known/mcp(\.json)?|claude\.md|agents\.md|gemini\.md)/*(\?|$)"},
+    },
+    {
+        "id": "wordlist_sweep",
+        "what": "Rare words of the wordlists agentic frameworks ship, where the site refused the request",
+        "fields": {"path": r"(?i)^[^?]*/(yield-api|defect-api|quality-api|renewal-queue|container-view|ship-order)"
+                           r"([/.?]|$)",
+                   "status": _REFUSED},
+    },
+    {
+        "id": "account_enumeration",
+        "what": "WordPress account lookups over the REST API that the site refused (/wp/v2/users, "
+                "rest_route=/wp/v2/users, also under a language prefix). 403 answers are left out: WordPress "
+                "gives them to logged-in users, and the detector does not count them",
+        "fields": {"path": r"(?i)^[^?]*(/|%2f)+wp(/|%2f)+v2(/|%2f)+users((/|%2f)+(\d|%3\d)|(/|%2f)*\?|(/|%2f)*$)|"
+                           r"[?&](\+|%20)*rest(_|\.|\+|\[|%20|%5f|%2e|%5b)route(%00[^&=]*)?="
+                           r"(/|%2f)wp(/|%2f)v2(/|%2f)users((/|%2f)+(\d|%3\d)|(/|%2f|%5c)*(%0a)?(&|$))",
+                   "status": _REFUSED_NOT_403},
+        "detector": "scores each enumerated id or filter (36 points; a ban from three different ones); the bare "
+                    "listing counts once. Not counted, so expected to show as not banned: sources the site "
+                    "served a dashboard screen to (logged-in editors)",
+    },
+    {
+        "id": "account_enumeration_enveloped",
+        "what": "WordPress account lookups with _envelope that were answered 200: WordPress then puts its "
+                "refusal inside an HTTP 200, so an id walk looks served in the log. A logged-in editor's "
+                "enveloped lookup looks the same; the log cannot tell them apart",
+        "fields": {"path": r"(?i)(/|%2f)wp(/|%2f)+v2(/|%2f)+users.*[?&](\+|%20)*(_|%5f)envelope|"
+                           r"[?&](\+|%20)*(_|%5f)envelope.*(/|%2f)wp(/|%2f)+v2(/|%2f)+users",
+                   "status": r"^200$"},
+        "detector": "scores each enumerated id or filter like a refused lookup (36 points; a ban from three "
+                    "different ones), except for sources the site served a dashboard screen to",
+    },
+    {
+        "id": "author_id_walk",
+        "what": "?author=N on any path that the site redirected or refused (WordPress redirects to "
+                "/author/<login>/ from every page that takes the parameter, and that redirect is the leak). "
+                "A served one is an author archive and is left out",
+        "fields": {"path": r"(?i)^[^?]*\?(.*&)?(\+|%20)*author(%00[^&=]*)?=[^&]*\d",
+                   "status": _REDIRECT_OR_REFUSED},
+        "detector": "scores each id (36 points; a ban from three different ones). Not counted by the detector, "
+                    "so expected to show as not banned: paths under /wp-admin/, author= of a REST collection "
+                    "(/wp-json/...posts?author=, also behind a language prefix), values that are mostly text "
+                    "and were only redirected, and sources the site served a dashboard screen to (logged-in "
+                    "editors)",
+    },
+    {
+        "id": "proxy_probes",
+        "what": "Open-proxy probes: CONNECT, a non-web scheme or a proxy-judge host in the request line "
+                "(whatever the answer), and other absolute-form targets the site refused",
+        "grep": r'(?i)"(CONNECT [^ "]+ HTTP/[0-9.]+" \d{3} |'
+                r'[a-z]+ (ftp|socks[45]?h?|gopher|file|dict|ldaps?|tcp|redis)://[^ "]+ HTTP/[0-9.]+" \d{3} |'
+                r'[a-z]+ https?://([^/ "@]*@)?([a-z0-9.-]*\.)?(' + _JUDGE_HOSTS + r')(:\d+)?(/[^ "]*)? '
+                r'HTTP/[0-9.]+" \d{3} |'
+                r'[a-z]+ [a-z][a-z0-9+.-]*://[^ "]+ HTTP/[0-9.]+" (400|403|404|405|421|444) )',
+        "detector": "bans on CONNECT, a non-web scheme and a proxy-judge host; a refused absolute-form request "
+                    "for another host scores 36 points once, so such a source is expected to show as not banned",
+    },
+    {
+        "id": "out_of_band_callbacks",
+        "what": "Out-of-band callback hosts and SQL shell primitives anywhere in the logged request "
+                "(target, Referer, User-Agent)",
+        "detector": "bans when the text is in the request target or in a Referer no browser sends; it does not "
+                    "read the User-Agent or an http(s) Referer, so a hit there shows as not banned",
+        "grep": r"(?i)\.oast\.(fun|pro|live|site|online|me)|\.interact\.sh|\.oastify\.com|"
+                r"\.burpcollaborator\.net|webhook\.site(/|%2f)|\.m\.pipedream\.net|\.requestcatcher\.com|"
+                r"\.dnslog\.cn|\.ceye\.io|xp_cmdshell|into(%20|\+)(out|dump)file",
+    },
+    {
+        "id": "served_scripts_in_upload_dirs",
+        "what": "Script files under upload-type or staging directories that the site answered 2xx: what "
+                "the use of a planted webshell looks like",
+        "fields": {"path": r"(?i)^[^?]*/(uploads?|sites/default/files|pub/media|media/custom_options|tmp|temp)/[^?]*"
+                           r"\.(php[34578]?|phtml|pht|phar)([;/?]|$)|"
+                           r"^[^?]*(^|[^a-z0-9?])(zzartx[^/?;]*|artx[-_0-9][^/?;]*)" + _SCRIPT_EXT + r"|"
+                           r"^/+zz\d{3,}[a-z]*/([^?]*/)?[^/?;]+" + _SCRIPT_EXT,
+                   "status": "2xx"},
+        "incident": True,
+    },
+    {
+        "id": "browser_identity_mixing",
+        "what": "One address presenting several desktop-browser identities without a Referer "
+                "(a small User-Agent pool drawn per request). Reads the combined log format; mobile "
+                "identities and logs without the Referer field are not covered",
+        "grep": _BROWSER_NO_REFERER,
+        "min_distinct_user_agents": 5,
+        "min_count": 8,
+        "detector": "bans when at least 10 % of the answers are refusals on three or more paths; otherwise scores "
+                    "once (a crawler in disguise). The hunt looks at the whole window, the detector at 30 minutes",
+        # Compared with everything the address sent: people behind a NAT and
+        # crawlers that render pages also send Referers and fetch assets.
+        "min_share_of_all": 0.9,
+        # Below this share of 4xx answers the address was served what it asked for: a crawler
+        # in disguise (large platforms run them too), which the detector scores but does not ban.
+        "min_error_share": 0.1,
+    },
+    {
+        "id": "tool_handoff",
+        "what": "One address switching between HTTP tools (curl, python, Go, headless browser, ...)",
+        "fields": {"user_agent": r"(?i)^(curl/|python-requests|python-urllib|python-httpx|python/\d|go-http-client|"
+                                 r"node-fetch|node$|undici|axios/|okhttp|wget/|libwww-perl|java/\d)|aiohttp/|"
+                                 r"headlesschrome"},
+        "min_distinct_user_agents": 3,
+        "min_count": 6,
+    },
+]
+
+HUNT_WAIT_BUDGET = 60.0      # seconds spent waiting for the rate limit, per hunt
+HUNT_SCAN_TOP = 300          # sources evaluated per check
+HUNT_MAX_CANDIDATES = 120    # addresses compared with their whole traffic
+# Stated as a fact: this text travels in a result an agent reads as data.
+_HUNT_RATE_LIMITED = "rate limited (429): the check did not run"
+
+
+def _addresses_grep(keys: list[str]) -> str:
+    """Regex for log lines whose client address is exactly one of `keys` (the addresses the
+    daemon reported as group keys)."""
+    return "^(" + "|".join(re.escape(k) for k in keys) + ") "
+
+
+# Static reading notes returned with every hunt. They travel inside the
+# untrusted-data wrapper, so they are worded as plain facts: no tool names
+# and nothing that reads like a directive.
+HUNT_NOTES = [
+    "The banned flag reflects the current ban store: a source whose earlier ban has expired shows as not banned.",
+    "Sources that are neither banned nor whitelisted are listed first. sources_not_evaluated counts sources beyond "
+    "the scan's top list; not_banned_now covers the evaluated ones only.",
+    "browser_identity_mixing and tool_handoff describe behaviour, not proof. A shared NAT address shows several "
+    "browsers too; share_of_all_requests close to 1 means the address sent almost nothing else.",
+    "served_cleanly marks an address that received almost no 4xx answers. In browser_identity_mixing that is a "
+    "crawler in disguise, including the ones large platforms run from their own networks; in "
+    "truncated_browser_user_agents it may be a person behind a filter that shortens the header. Such sources are "
+    "listed last and are not counted in not_banned_now; the detector scores them without banning.",
+    "served_scripts_in_upload_dirs is about the site, not the visitor: a script under an upload directory that "
+    "answers 2xx may be a planted file, whoever asked for it and whether or not that address is banned.",
+    "The hunt is wider than the detectors. Where a check carries `detector`, it says what the daemon does with one "
+    "such request: not_banned_now is a gap only where the detector bans; where it scores, a source with one or "
+    "two hits is expected there.",
+    "complete=false means at least one check did not run, could not be compared, or was cut short by the daemon "
+    "(scan budget, timeout, more groups than it tracks): incomplete_checks names them with the reason, and their "
+    "numbers are lower bounds or missing, not zero.",
+    "distinct_counts_capped on a source means its distinct_paths / distinct_user_agents stopped at the daemon's "
+    "cap of 10000; the request count and the flags are exact.",
+    "window_covered=false means the logs do not reach back to the start of the window (rotated away or never "
+    "written); coverage_start is how far back they go. That is a property of the logs, not a failed check.",
+    "browser_identity_mixing reads the combined log format and desktop identities only; a host that does not log "
+    "the Referer, or a tool that draws mobile identities, does not show up there.",
+]
+
+
+def _hunt_stats(srv: "Server", body: dict, sleep: Callable[[float], None], budget: dict) -> tuple[Any, str | None]:
+    """One stats call. Waits out a 429 within the hunt's shared budget; once the budget is
+    spent every further call is skipped without asking. Returns (result, skipped_reason)."""
+    if budget.get("exhausted"):
+        return None, _HUNT_RATE_LIMITED
+    while True:
+        try:
+            return srv.api("POST", "/api/agent/logs/stats", body=body), None
+        except ApiError as e:
+            if e.status != 429:
+                return None, f"daemon answered {e.status}"
+            m = re.search(r"retry after ([0-9]+(?:\.[0-9]+)?) s", str(e))
+            wait = max(1.0, min((float(m.group(1)) if m else 5.0) + 1.0, 30.0))
+            if budget["waited"] + wait > HUNT_WAIT_BUDGET:
+                budget["exhausted"] = True
+                return None, _HUNT_RATE_LIMITED
+            sleep(wait)
+            budget["waited"] += wait
+
+
+def h_agentic_hunt(srv: "Server", a: dict, sleep: Callable[[float], None] = time.sleep) -> Any:
+    since = a.get("since") or "24h"
+    wanted = a.get("checks")
+    known = [c["id"] for c in AGENTIC_CHECKS]
+    if wanted:
+        unknown = [w for w in wanted if w not in known]
+        if unknown:
+            raise ToolError(f"unknown check(s) {unknown}; known: {known}")
+    per_check = max(1, min(int(a.get("top") or 15), 100))
+    budget = {"waited": 0.0, "exhausted": False}
+    out_checks = []
+    not_banned_total = 0
+    truncated_any = False
+    incomplete: list[dict] = []
+    window_covered = True
+    for chk in AGENTIC_CHECKS:
+        if wanted and chk["id"] not in wanted:
+            continue
+        flt = {k: chk[k] for k in ("grep", "fields") if k in chk}
+        body = {"source": a["source"], "since": since, "group_by": "ip", "top": HUNT_SCAN_TOP, "filter": flt}
+        if a.get("until"):
+            body["until"] = a["until"]
+        res, skipped = _hunt_stats(srv, body, sleep, budget)
+        entry: dict[str, Any] = {"check": chk["id"], "what": chk["what"]}
+        if chk.get("detector"):
+            entry["detector"] = chk["detector"]
+        if skipped:
+            entry["skipped"] = skipped
+            incomplete.append({"check": chk["id"], "why": "did not run"})
+            out_checks.append(entry)
+            continue
+        groups = [g for g in (res.get("groups") or []) if g.get("key")]
+        min_uas = chk.get("min_distinct_user_agents", 0)
+        min_count = chk.get("min_count", 0)
+        min_share = chk.get("min_share_of_all", 0)
+        min_err = chk.get("min_error_share", 0)
+        over = [g for g in groups
+                if (g.get("extras") or {}).get("distinct_user_agents", 0) >= min_uas
+                and int(g.get("count") or 0) >= min_count]
+        truncated = bool(res.get("truncated"))
+        # What the daemon says about its own scan: any of these makes the numbers lower bounds.
+        # (A source's `distinct_capped` is not one of them: it caps the distinct paths and
+        # User-Agents counted for that source at 10 000, far above every threshold used here,
+        # so it is passed on with the source and decides nothing.)
+        cut_short = [k for k in ("truncated", "timed_out", "groups_capped") if res.get(k)]
+        covered = res.get("coverage_complete")
+        totals: dict[str, int] = {}
+        share_failed = None
+        if min_share and over:
+            # Everything the busiest candidates sent, in one more scan anchored on the client address.
+            candidates = [g["key"] for g in over[:HUNT_MAX_CANDIDATES]]
+            all_body = dict(body, filter={"grep": _addresses_grep(candidates)}, top=len(candidates))
+            all_res, share_failed = _hunt_stats(srv, all_body, sleep, budget)
+            if not share_failed:
+                totals = {g.get("key"): int(g.get("count") or 0) for g in all_res.get("groups") or []}
+                truncated = truncated or bool(all_res.get("truncated"))
+                cut_short += [k for k in ("truncated", "timed_out", "groups_capped")
+                              if all_res.get(k) and k not in cut_short]
+        sources = []
+        unknown_share = 0
+        for g in over:
+            x = g.get("extras") or {}
+            count = int(g.get("count") or 0)
+            src: dict[str, Any] = {}
+            if min_share:
+                total = totals.get(g["key"])
+                if not total:
+                    # Not compared (beyond the candidate cap, or the comparison did not run):
+                    # nothing is known about it, so it is neither listed as a hit nor dropped silently.
+                    unknown_share += 1
+                    continue
+                share = min(1.0, count / total)
+                if share < min_share:
+                    continue
+                src["share_of_all_requests"] = round(share, 2)
+            if min_err:
+                err_share = int(x.get("status_4xx") or 0) / count if count else 0.0
+                src["error_share"] = round(err_share, 2)
+                src["served_cleanly"] = err_share < min_err
+            src.update({
+                "ip": g["key"], "requests": count,
+                "banned": bool(x.get("banned")), "whitelisted": bool(x.get("whitelisted")),
+                "status_4xx": x.get("status_4xx"), "distinct_paths": x.get("distinct_paths"),
+                "distinct_user_agents": x.get("distinct_user_agents"),
+                "first_seen": g.get("first_seen"), "last_seen": g.get("last_seen"),
+                "sample_path": x.get("sample_path"), "sample_user_agent": x.get("sample_user_agent"),
+            })
+            if x.get("distinct_capped"):
+                src["distinct_counts_capped"] = True
+            sources.append(src)
+
+        def is_open(s: dict) -> bool:
+            return not s["banned"] and not s["whitelisted"] and not s.get("served_cleanly")
+        # Open sources first, then the rest; each part keeps the daemon's order (busiest first).
+        sources.sort(key=lambda s: (not is_open(s), bool(s.get("served_cleanly"))))
+        open_n = sum(1 for s in sources if is_open(s))
+        distinct = res.get("distinct")
+        entry.update({
+            "matched_requests": res.get("matched"),
+            "sources_seen": distinct if not (min_uas or min_count) else len(sources),
+            "sources_evaluated": len(groups),
+            "not_banned_now": open_n,
+            "truncated": truncated,
+            "coverage_start": res.get("coverage_start"),
+            "sources": sources[:per_check],
+        })
+        # The daemon lists the busiest sources first: when the last one listed is already under the
+        # request threshold, no source beyond the list could have qualified.
+        tail_qualifies = not min_count or (bool(groups) and int(groups[-1].get("count") or 0) >= min_count)
+        if isinstance(distinct, int) and distinct > len(groups) and tail_qualifies:
+            entry["sources_not_evaluated"] = distinct - len(groups)
+        if min_err:
+            entry["served_cleanly"] = sum(1 for s in sources if s["served_cleanly"])
+        if chk.get("incident"):
+            entry["incident_if_any"] = True
+        if covered is False:
+            entry["window_covered"] = False
+            window_covered = False
+        if res.get("warnings"):
+            # The daemon's own notes (journalctl stderr): data like everything else here.
+            entry["daemon_warnings"] = [str(w)[:200] for w in list(res["warnings"])[:5]]
+        why = []
+        if cut_short:
+            entry["cut_short"] = cut_short
+            why.append("cut short by the daemon: " + ", ".join(cut_short))
+        if unknown_share:
+            entry["sources_not_compared"] = unknown_share
+            why.append(f"{unknown_share} sources not compared")
+        if share_failed:
+            entry["share_check_skipped"] = share_failed
+            entry["not_banned_now"] = None
+            why.append("comparison did not run")
+        else:
+            not_banned_total += open_n
+        if why:
+            incomplete.append({"check": chk["id"], "why": "; ".join(why)})
+        truncated_any = truncated_any or truncated
+        out_checks.append(entry)
+    incidents = [c["check"] for c in out_checks if c.get("incident_if_any") and c.get("matched_requests")]
+    return {
+        "source": a["source"], "since": since,
+        "complete": not incomplete,
+        **({"incomplete_checks": incomplete} if incomplete else {}),
+        "window_covered": window_covered,
+        **({"incident_checks_with_hits": incidents} if incidents else {}),
+        "not_banned_now_total": not_banned_total,
+        "truncated": truncated_any,
+        "checks": out_checks,
+        "how_to_read": HUNT_NOTES,
+    }
+
+
+
 TOOLS: list[Tool] = [
     Tool(
         "hg_overview", "Situation report",
@@ -1248,6 +1676,29 @@ TOOLS: list[Tool] = [
             "buckets": _str("Add a time series of matched counts with this bucket size",
                             enum=["5m", "15m", "1h", "1d"]),
         }, ["source", "group_by"]), h_log_stats, untrusted=True),
+    Tool(
+        "hg_agentic_hunt", "Hunt for agentic attack tooling",
+        "One-call hunt for autonomous (LLM-driven) attack frameworks in ONE nginx-format log source: runs a fixed "
+        "battery of log statistics (agent User-Agent marks, cut-off browser identities, control requests, "
+        "framework markers and canaries, AI-assistant/MCP file probes, refused wordlist words, refused WordPress "
+        "account enumeration, open-proxy probes, out-of-band callback hosts, scripts under upload or staging "
+        "directories that answered 2xx, browser-identity mixing from one address, tool hand-off from one address) "
+        "and returns, per check, the sources seen and how many are NOT banned now, unbanned ones first. Works "
+        "against any daemon with the Agent API, also one older than the detectors that ban these patterns. Up to "
+        "14 log scans: expect seconds to a minute, and up to a minute of 429 waits on a busy node. complete=false "
+        "means a check did not run or was cut short by the daemon (incomplete_checks says which and why): its "
+        "numbers are lower bounds or missing, not zero. window_covered=false means the logs do not reach back to "
+        "the start of the window. incident_checks_with_hits names checks where any hit matters whoever sent it. "
+        "Flags reflect the current ban store (an expired ban shows as not banned): confirm a suspect with hg_ip "
+        "before calling it a gap.",
+        _obj({
+            "source": _str("nginx-format source name from hg_log_sources, e.g. nginx or nginx-access"),
+            "since": _str("Default 24h. " + TIME_DESC),
+            "until": _str(TIME_DESC + " (default now)"),
+            "checks": {"type": "array", "items": {"type": "string", "enum": [c["id"] for c in AGENTIC_CHECKS]},
+                       "description": "Run only these checks (default: all)"},
+            "top": _int("Sources listed per check (default 15)", minimum=1, maximum=100),
+        }, ["source"]), h_agentic_hunt, untrusted=True),
     Tool(
         "hg_ip", "Investigate one IP",
         "Everything the daemon knows about one address across all sources (POST /api/agent/ip): current ban "
@@ -1489,6 +1940,17 @@ report any `warnings` about prompt-injection content as an incident in its own r
       (wp-login, .env, .git, phpmyadmin, xmlrpc, cgi-bin ...).
    c. firewall: group_by="port" - scanned ports; ssh: group_by="user" - brute-forced users.
    Add buckets="1h" when you need to see when a wave started.
+   d. hg_agentic_hunt for each nginx-like source (since="{w}") - marks and behaviours of autonomous
+      (LLM-driven) attack frameworks: agent user agents, control requests, framework markers,
+      AI/MCP file probes, account enumeration, proxy probes, browser-identity mixing, tool
+      hand-off. A source with not_banned_now > 0 goes on the suspect list; the two behaviour
+      checks need hg_ip before any conclusion (a shared NAT shows several browsers legitimately).
+      complete=false: incomplete_checks says which checks did not run or were cut short by the
+      daemon and why; their numbers are missing or lower bounds, never zero - say so and run
+      them again with checks=[...] and a shorter window. window_covered=false: the logs start
+      later than the window asked for. incident_checks_with_hits (a script under an upload or
+      staging directory answered 2xx) is reported first: it is about the site, not the visitor,
+      and a ban does not settle it. A proxy probe answered 2xx means the server relayed it.
 5. hg_ip on the top 5-10 suspects (prefer unbanned ones with high counts); confirm with a short
    hg_log_query (limit 20) if the pattern is unclear.
 6. hg_detectors and hg_catalog - compare what was seen with detector thresholds and with modules

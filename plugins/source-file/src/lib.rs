@@ -878,7 +878,22 @@ fn parse_nginx_normalized(line: &str) -> Option<NormalizedEvent> {
     };
 
     let mut metadata = HashMap::new();
-    metadata.insert("path".to_string(), event.path);
+    // An absolute-form target (`GET http://host/x`) is served by nginx like
+    // `/x`: detectors get the origin form, and who it was addressed to.
+    let absolute = hiveguard_core::detectors::agent_marks::split_absolute_target(&event.path)
+        .map(|(scheme, authority, rest)| {
+            (scheme.to_ascii_lowercase(), authority.to_string(), rest.into_owned())
+        });
+    match absolute {
+        Some((scheme, authority, rest)) => {
+            metadata.insert("path".to_string(), rest);
+            metadata.insert("target_scheme".to_string(), scheme);
+            metadata.insert("target_host".to_string(), authority);
+        }
+        None => {
+            metadata.insert("path".to_string(), event.path);
+        }
+    }
     metadata.insert("method".to_string(), event.method);
     metadata.insert("user_agent".to_string(), event.user_agent);
     metadata.insert("status_code".to_string(), event.status_code.to_string());
@@ -1389,6 +1404,26 @@ mod tests {
         let b = source_key("nginx", Path::new("/var/log/nginx/error.log"));
         assert_ne!(a, b);
         assert!(a.starts_with("nginx_"));
+    }
+
+    #[test]
+    fn absolute_form_target_becomes_origin_form_with_its_host() {
+        let line = r#"203.0.113.9 - - [08/Apr/2026:14:31:11 +0000] "GET http://Shop.example.org:80/.env?x=1 HTTP/1.1" 404 153 "-" "curl/8.7.1" "shop.example.org""#;
+        let event = parse_nginx_normalized(line).unwrap();
+        assert_eq!(event.metadata.get("path").unwrap(), "/.env?x=1");
+        assert_eq!(event.metadata.get("target_scheme").unwrap(), "http");
+        assert_eq!(event.metadata.get("target_host").unwrap(), "Shop.example.org:80");
+
+        let line = r#"203.0.113.9 - - [08/Apr/2026:14:31:11 +0000] "CONNECT proxy-check.example.net:443 HTTP/1.1" 400 153 "-" "Go-http-client/1.1""#;
+        let event = parse_nginx_normalized(line).unwrap();
+        assert_eq!(event.metadata.get("method").unwrap(), "CONNECT");
+        assert_eq!(event.metadata.get("path").unwrap(), "proxy-check.example.net:443");
+        assert!(event.metadata.get("target_host").is_none());
+
+        let line = r#"203.0.113.9 - - [08/Apr/2026:14:31:11 +0000] "GET /go?next=http://other.example.net/ HTTP/1.1" 200 153 "-" "x""#;
+        let event = parse_nginx_normalized(line).unwrap();
+        assert_eq!(event.metadata.get("path").unwrap(), "/go?next=http://other.example.net/");
+        assert!(event.metadata.get("target_host").is_none());
     }
 
     #[test]
