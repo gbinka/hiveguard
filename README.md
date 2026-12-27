@@ -75,13 +75,25 @@ All capabilities are plugins loaded from the daemon config. Highlights:
 | Category   | Plugins |
 |------------|---------|
 | Sources    | file, firewall, syslog, journald, kafka, nats, rabbitmq, kinesis, cloudwatch |
-| Detectors  | ssh-bruteforce, path-probe, http-4xx-flood, http-login-bruteforce, scanner-fingerprint, smtp-bruteforce, port-scan, distributed-slow, honeypot, entropy, timing, sigma |
+| Detectors  | ssh-bruteforce, path-probe, http-4xx-flood, http-login-bruteforce, scanner-fingerprint, smtp-bruteforce, port-scan, distributed-slow, honeypot, entropy, timing, sigma, sqli, traversal-lfi, xss, http-method-anomaly, error-spike, rest-enumeration |
 | Enforcers  | nftables, ipset, cloudflare, observe (dry-run) |
 | Threat intel | abuseipdb, spamhaus, tor, otx, geoip |
 | Notifiers  | slack, teams, discord, telegram, pagerduty, email, webhook |
 | SIEM sinks | syslog, elastic, splunk, datadog |
 | Scoring    | scoring-default |
 | UI         | ui-rest (REST + WebSocket API), ui-tui (terminal), ui-web (WASM SPA, in progress) |
+
+### Autonomous AI pentest agents
+
+HiveGuard also detects part of the traffic of autonomous, LLM-driven attack
+frameworks such as ARTEX: reconnaissance, common injection attempts and the
+probing that surrounds them, including from agents that pose as an ordinary
+browser. Several detectors contribute to one score, so an agent does not have to
+match a single known signature.
+
+This covers some of these attacks, not all. HiveGuard sees what the logs show;
+it complements patching, application hardening and a WAF, and does not replace
+them.
 
 ---
 

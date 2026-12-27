@@ -116,6 +116,18 @@ extern crate hiveguard_plugin_detector_ua_rotation as _;
 extern crate hiveguard_plugin_detector_webshell_probe as _;
 #[cfg(feature = "detector-wp-batch")]
 extern crate hiveguard_plugin_detector_wp_batch as _;
+#[cfg(feature = "detector-sqli")]
+extern crate hiveguard_plugin_detector_sqli as _;
+#[cfg(feature = "detector-traversal-lfi")]
+extern crate hiveguard_plugin_detector_traversal_lfi as _;
+#[cfg(feature = "detector-xss")]
+extern crate hiveguard_plugin_detector_xss as _;
+#[cfg(feature = "detector-http-method-anomaly")]
+extern crate hiveguard_plugin_detector_http_method_anomaly as _;
+#[cfg(feature = "detector-error-spike")]
+extern crate hiveguard_plugin_detector_error_spike as _;
+#[cfg(feature = "detector-rest-enumeration")]
+extern crate hiveguard_plugin_detector_rest_enumeration as _;
 
 // --- Scoring engine ------------------------------------------------------
 #[cfg(feature = "scoring-default")]
@@ -157,6 +169,32 @@ mod tests {
             hiveguard_plugin_api::registry::find_descriptor("detector.wp_batch").is_some(),
             "detector.wp_batch not registered"
         );
+    }
+
+    /// The payload / anomaly detectors, all part of `detectors-builtin`.
+    #[test]
+    #[cfg(all(
+        feature = "detector-sqli",
+        feature = "detector-traversal-lfi",
+        feature = "detector-xss",
+        feature = "detector-http-method-anomaly",
+        feature = "detector-error-spike",
+        feature = "detector-rest-enumeration"
+    ))]
+    fn payload_detectors_are_registered() {
+        for id in [
+            "detector.sqli",
+            "detector.traversal_lfi",
+            "detector.xss",
+            "detector.http_method_anomaly",
+            "detector.error_spike",
+            "detector.rest_enumeration",
+        ] {
+            assert!(
+                hiveguard_plugin_api::registry::find_descriptor(id).is_some(),
+                "{id} not registered"
+            );
+        }
     }
 
     #[test]

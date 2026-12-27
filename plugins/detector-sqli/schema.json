@@ -1,0 +1,17 @@
+{
+  "$schema": "http://json-schema.org/draft-07/schema#",
+  "type": "object",
+  "additionalProperties": false,
+  "properties": {
+    "weak_window_secs": {"type": "integer", "minimum": 10, "maximum": 86400, "description": "A weak rule counts once per source, path and first query parameter within this long; two different weak rules in one request count as a strong hit. Default 1800."},
+    "confidence": {"type": "number", "exclusiveMinimum": 0, "maximum": 1, "description": "Signal confidence; a signal contributes severity x confidence. The severity is set in scoring.default (detector_severities). Default 0.9."},
+    "ban_duration_secs": {"type": "integer", "minimum": 1, "maximum": 31536000, "description": "Ban duration. Default 21600 (6 h, as path_probe query patterns); repeat offenders are lengthened by scoring.default."},
+    "inspect_user_agent": {"type": "boolean", "description": "Look for payloads in the User-Agent. Default true."},
+    "inspect_referer": {"type": "boolean", "description": "Look for payloads in the Referer. Default true."},
+    "disabled_rules": {"type": "array", "items": {"type": "string", "enum": ["time_delay", "union_select", "boolean", "subselect", "error_based", "schema", "stacked_query", "file_access", "column_count", "quote_comment", "quote_operator", "md5_call", "stacked_keyword"]}, "uniqueItems": true, "description": "Rules switched off. Default []."},
+    "ignore_paths": {"type": "array", "items": {"type": "string", "pattern": "^/."}, "description": "Prefixes of the normalised path never inspected. Default []."},
+    "ignore_vhosts": {"type": "array", "items": {"type": "string"}, "description": "Vhosts (exact, case-insensitive; needs the trailing \"$host\" log field) never inspected. Default []."},
+    "ipv6_prefix": {"type": "integer", "minimum": 0, "maximum": 128, "description": "IPv6 sources are counted and banned per this prefix: 0 = per address, else 48..=128. Default 64."},
+    "max_keys": {"type": "integer", "minimum": 1, "maximum": 10000000, "description": "Max sources remembered. Default 20000."}
+  }
+}

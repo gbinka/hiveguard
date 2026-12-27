@@ -361,6 +361,17 @@ plugins:
       accumulation_window_secs: 1800
       ban_severity_threshold: 100
       default_ban_duration_secs: 86400
+      # Severities of the payload / anomaly detectors (full and partial hit;
+      # x confidence 0.9 = points). Shown: the defaults.
+      # detector_severities:
+      #   sqli: { severity: 180, partial_severity: 40 }
+      #   traversal_lfi: { severity: 150, partial_severity: 40 }
+      #   xss: { severity: 120, partial_severity: 40 }
+      #   http_method_anomaly: { severity: 120, partial_severity: 60 }
+      #   error_spike: { severity: 100 }
+      #   rest_enumeration: { severity: 60 }
+      # Scale any detector (name as in ban sources); 0 = report only.
+      # severity_multipliers: { path_probe: 1.0 }
       # Repeat offenders: banned again within 7 d after the last ban ended →
       # ×4 (24 h → 4 d → 16 d → 30 d cap). In-memory, forgotten on restart.
       recidive_window_secs: 604800        # 0 = off
@@ -386,7 +397,7 @@ plugins:
       # http_flood and bot_policy are left out). Omit to use the default list.
       # escalation_detectors: [path_probe, scanner_fingerprint, webshell_probe, campaign,
       #   http_login_bruteforce, http_auth_failure, ssh_bruteforce, smtp_bruteforce,
-      #   honeypot]
+      #   honeypot, sqli, traversal_lfi, xss]
       # Evidence whose source address may be spoofed (ufw logs a bare SYN):
       # a ban that needs it is capped, never escalated and kept local
       # (trust.local_only_detectors). [] = treat every detector as verified.
@@ -604,6 +615,45 @@ plugins:
   #     window_secs: 600
   #     ignore_paths: ["/api/", "/wp-json/wc/store/", "/remote.php/", "/dav/"]
   #     ignore_vhosts: []
+  # Payloads in the path, query (REST routes included), User-Agent and Referer,
+  # matched after decoding and folding (`SLEEP%0a(3)`, `/**/`, `%2e%2e`,
+  # `<ScRiPt`). One strong hit bans for 6 h; weak marks add up. Same keys for
+  # all three; severities: scoring.default (detector_severities).
+  # See plugins/detector-{sqli,traversal-lfi,xss}/README.md.
+  # - id: detector.sqli
+  #   config:
+  #     ban_duration_secs: 21600
+  #     disabled_rules: []                 # rule names, see the README
+  #     ignore_paths: []
+  # - id: detector.traversal_lfi
+  #   config: {}
+  # - id: detector.xss
+  #   config: {}
+  # Unknown HTTP methods (FOOBAR) ban at once, known unusual ones (PUT,
+  # PROPFIND, ...) count once per method; below api_paths only when refused.
+  # See plugins/detector-http-method-anomaly/README.md.
+  # - id: detector.http_method_anomaly
+  #   config:
+  #     enforce: true                      # false = report only
+  #     allowed_methods: [GET, HEAD, POST, OPTIONS]
+  #     api_paths: ["/wp-json/", "/index.php/wp-json/", "/api/", "/rest/", "/index.php/rest/", "/jsonapi/", "/graphql", "/remote.php/", "/dav/", "/webdav/"]
+  # Series of 5xx answers to one source, with an outage guard. See
+  # plugins/detector-error-spike/README.md.
+  # - id: detector.error_spike
+  #   config:
+  #     window_secs: 1800
+  #     min_5xx: 4
+  #     min_distinct_paths: 2
+  #     outage_min_sources: 5              # 0 = off
+  # One source mapping the WordPress REST API: many different wp/v2 endpoints
+  # or accounts (users/N, author filter). Low weight, the second series bans.
+  # Editors are recognised by the dashboard screen they were served. See
+  # plugins/detector-rest-enumeration/README.md.
+  # - id: detector.rest_enumeration
+  #   config:
+  #     min_endpoints: 10                  # 0 = off
+  #     min_accounts: 5                    # 0 = off
+  #     editor_memory_secs: 43200
 
   # ── UI server plugins ───────────────────────────────────────────────────
   # `ui.rest` is the single REST + WebSocket API for HiveGuard (REFACTOR 2.5).

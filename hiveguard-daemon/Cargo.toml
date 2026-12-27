@@ -118,6 +118,12 @@ detectors-builtin = [
     "detector-http-auth-failure",
     "detector-ua-rotation",
     "detector-wp-batch",
+    "detector-sqli",
+    "detector-traversal-lfi",
+    "detector-xss",
+    "detector-http-method-anomaly",
+    "detector-error-spike",
+    "detector-rest-enumeration",
 ]
 detector-ssh-bruteforce       = ["dep:hiveguard-plugin-detector-ssh-bruteforce"]
 detector-path-probe           = ["dep:hiveguard-plugin-detector-path-probe"]
@@ -138,6 +144,12 @@ detector-distributed-crawl    = ["dep:hiveguard-plugin-detector-distributed-craw
 detector-distributed-scan     = ["dep:hiveguard-plugin-detector-distributed-scan"]
 detector-ua-rotation          = ["dep:hiveguard-plugin-detector-ua-rotation"]
 detector-wp-batch             = ["dep:hiveguard-plugin-detector-wp-batch"]
+detector-sqli                 = ["dep:hiveguard-plugin-detector-sqli"]
+detector-traversal-lfi        = ["dep:hiveguard-plugin-detector-traversal-lfi"]
+detector-xss                  = ["dep:hiveguard-plugin-detector-xss"]
+detector-http-method-anomaly  = ["dep:hiveguard-plugin-detector-http-method-anomaly"]
+detector-error-spike          = ["dep:hiveguard-plugin-detector-error-spike"]
+detector-rest-enumeration     = ["dep:hiveguard-plugin-detector-rest-enumeration"]
 detector-sigma                = ["dep:hiveguard-plugin-detector-sigma"]
 detector-http-auth-failure    = ["dep:hiveguard-plugin-detector-http-auth-failure"]
 
@@ -226,6 +238,12 @@ hiveguard-plugin-detector-distributed-crawl     = { path = "../plugins/detector-
 hiveguard-plugin-detector-distributed-scan      = { path = "../plugins/detector-distributed-scan", optional = true }
 hiveguard-plugin-detector-ua-rotation           = { path = "../plugins/detector-ua-rotation", optional = true }
 hiveguard-plugin-detector-wp-batch              = { path = "../plugins/detector-wp-batch", optional = true }
+hiveguard-plugin-detector-sqli                  = { path = "../plugins/detector-sqli", optional = true }
+hiveguard-plugin-detector-traversal-lfi         = { path = "../plugins/detector-traversal-lfi", optional = true }
+hiveguard-plugin-detector-xss                   = { path = "../plugins/detector-xss", optional = true }
+hiveguard-plugin-detector-http-method-anomaly   = { path = "../plugins/detector-http-method-anomaly", optional = true }
+hiveguard-plugin-detector-error-spike           = { path = "../plugins/detector-error-spike", optional = true }
+hiveguard-plugin-detector-rest-enumeration      = { path = "../plugins/detector-rest-enumeration", optional = true }
 hiveguard-plugin-detector-sigma                 = { path = "../plugins/detector-sigma", optional = true }
 hiveguard-plugin-detector-http-auth-failure     = { path = "../plugins/detector-http-auth-failure", optional = true }
 

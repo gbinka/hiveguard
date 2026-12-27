@@ -309,6 +309,9 @@ pub fn sql_canonical(s: &str) -> String {
     let mut out = String::with_capacity(lower.len());
     let mut rest = lower.as_str();
     let mut last_space = false;
+    // Bytes from the last newline to the end: a line comment that starts
+    // later has no end to look for.
+    let tail = lower.rfind('\n').map_or(usize::MAX, |i| lower.len() - i);
     let mut push = |out: &mut String, c: char, last_space: &mut bool| {
         if c.is_whitespace() {
             if !*last_space {
@@ -340,7 +343,7 @@ pub fn sql_canonical(s: &str) -> String {
         // keywords: `UNION%23foo%0ASELECT`, `UNION--+x%0ASELECT`. Only folded
         // when a newline actually ends the comment; a trailing `-- -` (the
         // usual payload terminator) is kept so patterns can match it.
-        if rest.starts_with('#') || rest.starts_with("--") {
+        if tail < rest.len() && (rest.starts_with('#') || rest.starts_with("--")) {
             if let Some(nl) = rest.find('\n') {
                 push(&mut out, ' ', &mut last_space);
                 rest = &rest[nl + 1..];

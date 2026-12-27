@@ -1,0 +1,23 @@
+{
+  "$schema": "http://json-schema.org/draft-07/schema#",
+  "type": "object",
+  "additionalProperties": false,
+  "properties": {
+    "window_secs": {"type": "integer", "minimum": 10, "maximum": 86400, "description": "Sliding window. Default 1800."},
+    "min_5xx": {"type": "integer", "minimum": 2, "maximum": 256, "description": "Counted 5xx answers per source needed for a signal, and for every further one, which also needs min_distinct_paths paths not seen before. Default 4."},
+    "min_distinct_paths": {"type": "integer", "minimum": 1, "maximum": 256, "description": "Different paths among them (at most min_5xx); paths that differ only in numbers are one. Default 2."},
+    "strength_step": {"type": "integer", "minimum": 0, "maximum": 255, "description": "A signal has strength 100 (percent of the severity set in scoring.default) at min_5xx errors; added per further error in the window, no more errors than the additional paths account for. Default 10."},
+    "max_strength": {"type": "integer", "minimum": 100, "maximum": 255, "description": "Ceiling of the growing strength. Default 200."},
+    "confidence": {"type": "number", "exclusiveMinimum": 0, "maximum": 1, "description": "Signal confidence; a signal contributes severity x confidence. The severity is set in scoring.default (detector_severities). Default 0.9."},
+    "ban_duration_secs": {"type": "integer", "minimum": 1, "maximum": 31536000, "description": "Ban duration. Default 21600 (6 h)."},
+    "ignore_statuses": {"type": "array", "items": {"type": "integer", "minimum": 500, "maximum": 599}, "description": "5xx statuses not counted. Replaces the default [502, 503, 504] (dead or overloaded backend, maintenance)."},
+    "outage_min_sources": {"type": "integer", "minimum": 0, "maximum": 10000, "description": "That many different sources with counted errors on one vhost within the window = the site is broken, nobody is signalled. 0 = off (1 is refused). Default 5."},
+    "ignore_user_agents": {"type": "array", "items": {"type": "string"}, "description": "Case-insensitive crawler UA substrings never counted when the source is verified (ignore_user_agents_asns). Replaces the default [Googlebot, bingbot, YandexBot, DuckDuckBot, Applebot]."},
+    "ignore_user_agents_asns": {"type": "array", "items": {"type": "integer", "minimum": 1, "maximum": 4294967295}, "description": "ASNs that verify an ignore_user_agents match (event metadata geo_asn from cti.geoip); [] = substring match alone. Default [15169, 8075, 13238, 714, 2635]."},
+    "ignore_user_agents_unverified": {"type": "boolean", "description": "Honour an ignore_user_agents match when the event has no ASN (GeoIP disabled). Default true."},
+    "ignore_vhosts": {"type": "array", "items": {"type": "string"}, "description": "Vhosts (exact, case-insensitive; needs the trailing \"$host\" log field) never inspected. Default []."},
+    "ipv4_prefix": {"type": "integer", "minimum": 0, "maximum": 32, "description": "IPv4 sources are counted per this prefix (the ban is always /32): 0 or 32 = per address, else 16..=31. Default 24."},
+    "ipv6_prefix": {"type": "integer", "minimum": 0, "maximum": 128, "description": "IPv6 sources are counted and banned per this prefix: 0 = per address, else 48..=128. Default 64."},
+    "max_keys": {"type": "integer", "minimum": 1, "maximum": 10000000, "description": "Max sources remembered. Default 20000."}
+  }
+}

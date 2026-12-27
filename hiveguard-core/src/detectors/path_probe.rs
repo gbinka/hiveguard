@@ -503,7 +503,7 @@ const WP_LOGIN_SCREENS: &[&str] = &[
 /// answer `/wp-admin/` with a page of their own (seen in our logs, served
 /// to scanners). A WordPress installed below the root of its site is not
 /// covered.
-fn is_wp_admin_screen(target: &str) -> bool {
+pub(super) fn is_wp_admin_screen(target: &str) -> bool {
     let (path, _) = split_target(target);
     let Some(page) = path.strip_prefix("/wp-admin/") else {
         return false;
@@ -524,7 +524,7 @@ fn under_wp_admin(path: &str) -> bool {
 /// behind the one language segment multilingual plugins add
 /// (`/en/wp-json/…`). Only there: WordPress serves `/search/wp-json/…` as a
 /// search page.
-fn is_rest_path(path: &str) -> bool {
+pub(super) fn is_rest_path(path: &str) -> bool {
     fn at(p: &str) -> bool {
         p == "/wp-json" || p.starts_with("/wp-json/")
     }
@@ -580,7 +580,7 @@ const ACCOUNT_SOFT_PATTERNS: &[&str] = &["/wp-json/wp/v2/users", "rest_route=/wp
 /// `.`, space and an unclosed `[` into `_` (`rest.route`, `rest route`,
 /// `rest[route` are all `rest_route`). `name[]` is an array, which WordPress
 /// does not read as an account id or a route.
-fn php_name_is(raw: &str, name: &str) -> bool {
+pub(super) fn php_name_is(raw: &str, name: &str) -> bool {
     let raw = raw.split('\0').next().unwrap_or("").trim_start_matches(' ');
     raw.len() == name.len()
         && raw.bytes().zip(name.bytes()).all(|(r, n)| r == n || (n == b'_' && matches!(r, b'.' | b' ' | b'[')))

@@ -24,6 +24,10 @@
 //! min hosts) next to the default one, e.g. a 24 h window for
 //! `http_auth_failure` only.
 //!
+//! The payload and anomaly detectors only report how complete a hit is; what
+//! it is worth is decided here ([`DEFAULT_DETECTOR_SEVERITIES`], tuned with
+//! `detector_severities`). `severity_multipliers` scales any detector.
+//!
 //! Both only count decisions with at least one signal from a detector in
 //! `escalation_detectors` (attack detectors by default; volume/heuristic
 //! detectors such as `http_4xx_flood`, `http_flood` and `bot_policy` are
@@ -47,6 +51,7 @@ use dashmap::DashMap;
 use ipnet::IpNet;
 use serde::{Deserialize, Serialize};
 
+use hiveguard_core::detectors::{FULL_STRENGTH, PARTIAL_STRENGTH};
 use hiveguard_core::detectors::netkey::{
     subnet_of, validate_ipv6_prefix, validate_v4_subnet_prefix,
 };
@@ -71,6 +76,9 @@ pub const DEFAULT_ESCALATION_DETECTORS: &[&str] = &[
     "ssh_bruteforce",
     "smtp_bruteforce",
     "honeypot",
+    "sqli",
+    "traversal_lfi",
+    "xss",
 ];
 
 /// Ceiling of a ban that rests only on unverified-source evidence
@@ -175,6 +183,63 @@ struct Config {
     /// Ceiling of such a ban (0 = no ceiling).
     #[serde(default = "default_unverified_max_ban")]
     unverified_source_max_ban_secs: u64,
+    /// Weights of the detectors that report a strength; merged entry by
+    /// entry into [`DEFAULT_DETECTOR_SEVERITIES`].
+    #[serde(default)]
+    detector_severities: BTreeMap<String, DetectorSeverity>,
+    /// Scales the severity of any detector, keyed by
+    /// `DetectionSignal::detector_name`; 0 = never contributes to a ban.
+    #[serde(default)]
+    severity_multipliers: BTreeMap<String, f32>,
+}
+
+/// Severities of the detectors that say how complete a hit is
+/// ([`FULL_STRENGTH`] / [`PARTIAL_STRENGTH`]) and leave its weight to this
+/// engine: (detector name, full hit, partial hit). All six use confidence
+/// 0.9, so 112 is the smallest severity that bans alone at the default
+/// threshold.
+pub const DEFAULT_DETECTOR_SEVERITIES: &[(&str, u8, u8)] = &[
+    ("sqli", 180, 40),
+    ("traversal_lfi", 150, 40),
+    ("xss", 120, 40),
+    // unknown method / known but unusual one
+    ("http_method_anomaly", 120, 60),
+    // first series; grows with further errors
+    ("error_spike", 100, 40),
+    // cumulative: the second series bans
+    ("rest_enumeration", 60, 30),
+];
+
+/// One entry of `detector_severities`; unset fields keep the default.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct DetectorSeverity {
+    /// Severity of a full hit.
+    #[serde(default)]
+    severity: Option<u8>,
+    /// Severity of a partial hit.
+    #[serde(default)]
+    partial_severity: Option<u8>,
+}
+
+impl Config {
+    /// Severity a signal is booked with.
+    fn severity_of(&self, signal: &DetectionSignal) -> u8 {
+        let name = signal.detector_name.as_str();
+        let mut severity = signal.severity as f32;
+        if let Some((_, full, partial)) = DEFAULT_DETECTOR_SEVERITIES.iter().find(|d| d.0 == name) {
+            let own = self.detector_severities.get(name).copied().unwrap_or_default();
+            // Scaled, not looked up: the strength of a series grows, and the
+            // pipeline raises signals from data centres.
+            severity = if signal.severity >= FULL_STRENGTH {
+                severity * own.severity.unwrap_or(*full) as f32 / FULL_STRENGTH as f32
+            } else {
+                severity * own.partial_severity.unwrap_or(*partial) as f32 / PARTIAL_STRENGTH as f32
+            };
+        }
+        let multiplier = self.severity_multipliers.get(name).copied().unwrap_or(1.0);
+        (severity * multiplier).round().clamp(0.0, 255.0) as u8
+    }
 }
 
 /// One entry of `subnet_escalation_overrides`; unset fields inherit the
@@ -399,6 +464,28 @@ impl DefaultScoringPlugin {
             )));
         }
         parse_exclude(&config).map_err(PluginError::ConfigValidation)?;
+        for (detector, own) in &config.detector_severities {
+            let bad = |msg: String| {
+                Err(PluginError::ConfigValidation(format!("detector_severities.{detector}: {msg}")))
+            };
+            if !DEFAULT_DETECTOR_SEVERITIES.iter().any(|d| d.0 == detector) {
+                let known: Vec<&str> = DEFAULT_DETECTOR_SEVERITIES.iter().map(|d| d.0).collect();
+                return bad(format!(
+                    "sets its own severity, use severity_multipliers (listed here: {})",
+                    known.join(", ")
+                ));
+            }
+            if own.severity == Some(0) || own.partial_severity == Some(0) {
+                return bad("must be >= 1 (severity_multipliers: 0 silences a detector)".into());
+            }
+        }
+        if let Some((d, m)) =
+            config.severity_multipliers.iter().find(|(_, m)| !(0.0..=10.0).contains(*m))
+        {
+            return Err(PluginError::ConfigValidation(format!(
+                "severity_multipliers.{d}: must be in 0..=10, got {m}"
+            )));
+        }
         for (detector, ov) in &config.subnet_escalation_overrides {
             let err = |msg: String| {
                 PluginError::ConfigValidation(format!(
@@ -901,7 +988,13 @@ impl Plugin for DefaultScoringPlugin {
 
 #[async_trait]
 impl ScoringEnginePlugin for DefaultScoringPlugin {
-    fn record(&self, signal: DetectionSignal) {
+    fn record(&self, mut signal: DetectionSignal) {
+        signal.severity = self.config.severity_of(&signal);
+        // Report-only or silenced: no score, and no say in the duration and
+        // scope of a ban other signals add up to.
+        if signal.severity == 0 {
+            return;
+        }
         // A detector asking for a subnet ban inside an excluded network
         // (default: Cloudflare) is ignored, like a subnet escalation there.
         if self.excluded_subnet_signal(&signal.source_ip) {
@@ -1154,6 +1247,96 @@ mod tests {
             first_decision.unwrap().severity,
             restored_decision.unwrap().severity
         );
+    }
+
+    fn of_detector(name: &str, severity: u8) -> DetectionSignal {
+        DetectionSignal { detector_name: name.into(), ..signal_with("203.0.113.50", severity, 0.9) }
+    }
+
+    /// Points the engine books for one signal under `cfg`.
+    fn booked(mut cfg: serde_json::Value, signal: DetectionSignal) -> u32 {
+        cfg["ban_severity_threshold"] = 1.into();
+        let p = DefaultScoringPlugin::with_config(DefaultScoringPlugin::parse_config(cfg).unwrap());
+        let ip = signal.source_ip.addr();
+        p.record(signal);
+        p.evaluate(ip).map_or(0, |d| d.severity as u32)
+    }
+
+    #[test]
+    fn default_weights_of_the_strength_detectors() {
+        for (name, full, partial) in [
+            ("sqli", 162, 36),
+            ("traversal_lfi", 135, 36),
+            ("xss", 108, 36),
+            ("http_method_anomaly", 108, 54),
+            ("error_spike", 90, 36),
+            ("rest_enumeration", 54, 27),
+        ] {
+            let points = |strength| booked(serde_json::json!({}), of_detector(name, strength));
+            assert_eq!((points(FULL_STRENGTH), points(PARTIAL_STRENGTH)), (full, partial), "{name}");
+        }
+        assert_eq!(booked(serde_json::json!({}), of_detector("error_spike", 140)), 126, "a series grows");
+        assert_eq!(booked(serde_json::json!({}), of_detector("path_probe", 200)), 180, "not in the table");
+    }
+
+    #[test]
+    fn severities_are_tuned_per_detector() {
+        let cfg = serde_json::json!({
+            "detector_severities": {
+                "sqli": { "severity": 100 },
+                "xss": { "partial_severity": 10 }
+            },
+            "severity_multipliers": { "path_probe": 0.5, "xss": 2, "honeypot": 0 }
+        });
+        let points = |name, severity| booked(cfg.clone(), of_detector(name, severity));
+        assert_eq!((points("sqli", FULL_STRENGTH), points("sqli", PARTIAL_STRENGTH)), (90, 36));
+        assert_eq!((points("xss", FULL_STRENGTH), points("xss", PARTIAL_STRENGTH)), (216, 18));
+        assert_eq!(points("path_probe", 200), 90);
+        assert_eq!(points("honeypot", 250), 0, "silenced");
+        assert_eq!(points("traversal_lfi", FULL_STRENGTH), 135, "others untouched");
+        // A partial hit from a data centre (x1.5, up to x4.9) stays partial.
+        assert_eq!(points("sqli", PARTIAL_STRENGTH * 3 / 2), 54);
+    }
+
+    #[test]
+    fn report_only_signals_never_score() {
+        assert_eq!(booked(serde_json::json!({}), of_detector("http_method_anomaly", 0)), 0);
+        // … and they do not stretch the ban other signals add up to.
+        let p = DefaultScoringPlugin::with_config(Config::default());
+        let mut long = of_detector("unit", 0);
+        long.suggested_action = Action::Ban(Duration::from_secs(999_999));
+        p.record(long);
+        let mut hit = of_detector("unit", 200);
+        hit.suggested_action = Action::Ban(Duration::from_secs(60));
+        p.record(hit);
+        let d = p.evaluate("203.0.113.50".parse().unwrap()).unwrap();
+        assert_eq!(d.duration, Duration::from_secs(60));
+    }
+
+    #[test]
+    fn severity_tables_are_validated() {
+        let schema = include_str!("../schema.json");
+        let mut cases = vec![
+            (serde_json::json!({ "detector_severities": { "sqli": {} } }), true),
+            (serde_json::json!({ "detector_severities": { "sqli": { "severity": 0 } } }), false),
+            (serde_json::json!({ "detector_severities": { "sqli": { "weight": 1 } } }), false),
+            (serde_json::json!({ "detector_severities": { "path_probe": { "severity": 9 } } }), false),
+            (serde_json::json!({ "severity_multipliers": { "path_probe": 0 } }), true),
+            (serde_json::json!({ "severity_multipliers": { "path_probe": -1 } }), false),
+            (serde_json::json!({ "severity_multipliers": { "path_probe": 11 } }), false),
+        ];
+        for (name, full, partial) in DEFAULT_DETECTOR_SEVERITIES {
+            let own = serde_json::json!({ "severity": full, "partial_severity": partial });
+            cases.push((serde_json::json!({ "detector_severities": { *name: own } }), true));
+        }
+        for (cfg, ok) in cases {
+            assert_eq!(DefaultScoringPlugin::parse_config(cfg.clone()).is_ok(), ok, "{cfg}");
+            assert_eq!(
+                hiveguard_plugin_api::validate_against_schema(schema, &cfg).is_ok(),
+                ok,
+                "schema: {cfg}"
+            );
+        }
     }
 
     fn signal_with(ip: &str, severity: u8, confidence: f32) -> DetectionSignal {
