@@ -43,6 +43,12 @@ members = [
     "plugins/detector-distributed-scan",
     "plugins/detector-ua-rotation",
     "plugins/detector-wp-batch",
+    "plugins/detector-sqli",
+    "plugins/detector-traversal-lfi",
+    "plugins/detector-xss",
+    "plugins/detector-http-method-anomaly",
+    "plugins/detector-error-spike",
+    "plugins/detector-rest-enumeration",
     "plugins/detector-http-auth-failure",
     "plugins/scoring-default",
     # Phase A1 — log source plugins.

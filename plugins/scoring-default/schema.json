@@ -2,6 +2,16 @@
   "$schema": "http://json-schema.org/draft-07/schema#",
   "type": "object",
   "additionalProperties": false,
+  "definitions": {
+    "detector_severity": {
+      "type": "object",
+      "additionalProperties": false,
+      "properties": {
+        "severity": { "type": "integer", "minimum": 1, "maximum": 255, "description": "Severity of a full hit (strong rule, unknown method, first series)." },
+        "partial_severity": { "type": "integer", "minimum": 1, "maximum": 255, "description": "Severity of a partial hit (weak rule, known but unusual method)." }
+      }
+    }
+  },
   "properties": {
     "accumulation_window_secs": { "type": "integer", "minimum": 1, "maximum": 31536000 },
     "ban_severity_threshold": { "type": "integer", "minimum": 1, "maximum": 1000000 },
@@ -28,6 +38,24 @@
           "min_hosts": { "type": "integer", "minimum": 1, "maximum": 65536, "description": "Distinct banned hosts of this detector. Default: subnet_escalation_min_hosts." }
         }
       }
+    },
+    "detector_severities": {
+      "type": "object",
+      "additionalProperties": false,
+      "description": "Severities of the detectors that only report how complete a hit is (a signal contributes severity x confidence). Unset fields keep the default. Other detectors set their own severity: see severity_multipliers.",
+      "properties": {
+        "sqli": { "$ref": "#/definitions/detector_severity", "description": "Default severity 180, partial_severity 40." },
+        "traversal_lfi": { "$ref": "#/definitions/detector_severity", "description": "Default severity 150, partial_severity 40." },
+        "xss": { "$ref": "#/definitions/detector_severity", "description": "Default severity 120, partial_severity 40." },
+        "http_method_anomaly": { "$ref": "#/definitions/detector_severity", "description": "Default severity 120, partial_severity 60." },
+        "error_spike": { "$ref": "#/definitions/detector_severity", "description": "Default severity 100, partial_severity 40." },
+        "rest_enumeration": { "$ref": "#/definitions/detector_severity", "description": "Default severity 60, partial_severity 30." }
+      }
+    },
+    "severity_multipliers": {
+      "type": "object",
+      "description": "Scales the severity of any detector before accumulation, keyed by detector name (BanSource name, e.g. path_probe). 0 = its signals are reported but never contribute to a ban. Default {}.",
+      "additionalProperties": { "type": "number", "minimum": 0, "maximum": 10 }
     },
     "escalation_detectors": { "type": "array", "items": { "type": "string", "minLength": 1 }, "uniqueItems": true, "description": "Detector names (BanSource names, e.g. path_probe, ssh_bruteforce) whose bans count for repeat offences and subnet escalation. Replaces the default list of attack detectors; volume and heuristic detectors (http_4xx_flood, http_flood, bot_policy, timing, entropy) and CTI providers are left out by default. [] disables both features." },
     "unverified_source_detectors": { "type": "array", "items": { "type": "string", "minLength": 1 }, "uniqueItems": true, "description": "Detector names whose evidence has no verified source address (default [port_scan, port_scan_slow]: ufw logs a bare SYN or UDP datagram, whose SRC= can be forged). Their signals still count towards the threshold, but a ban that needs them (verified signals alone stay below the threshold) is capped at unverified_source_max_ban_secs, never counts for repeat offences or subnet escalation, and is named after the unverified detector so that the cluster keeps it local (trust.local_only_detectors). [] treats every detector as verified (the behaviour of older builds)." },

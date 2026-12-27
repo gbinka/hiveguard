@@ -99,6 +99,11 @@ contributes. Built-in values (2026-10):
 | http_flood, scanner_fingerprint | 200 | 0.85 | 170 | yes |
 | http_login_bruteforce (IP and subnet) | 180 | 0.9 | 162 | yes |
 | ssh_bruteforce (enumeration) | 180 | 0.9 | 162 | yes |
+| sqli / traversal_lfi / xss (strong rule) | 180 / 150 / 120 | 0.9 | 162 / 135 / 108 | yes |
+| sqli / traversal_lfi / xss (weak rule) | 40 | 0.9 | 36 | no (once per path and window) |
+| http_method_anomaly (unknown / known method) | 120 / 60 | 0.9 | 108 / 54 | unknown only |
+| error_spike | 100–200 | 0.9 | 90–180 | from the second signal |
+| rest_enumeration (one series) | 60 | 0.9 | 54 | no (the second series does) |
 | ssh_bruteforce, smtp_bruteforce | 150 | 0.9 | 135 | yes |
 | bot_policy (`bots:` rule with `policy: block`) | 150 | 1.0 | 150 | yes |
 | http_4xx_flood | 120 | 0.85 | 102 | yes (was 0.8 = 96 before 2026-10) |
@@ -107,6 +112,15 @@ contributes. Built-in values (2026-10):
 | entropy | 30–80 | 0.5–0.85 | ≤ 68 | no (contributing) |
 | timing | 40 | 0.5 | 20 | no (contributing) |
 | distributed_crawl, distributed_slow | — | — | no signal | never |
+
+The severities of `sqli`, `traversal_lfi`, `xss`, `http_method_anomaly`,
+`error_spike` and `rest_enumeration` are not set by the detectors. These send
+a strength (`FULL_STRENGTH` = 100, `PARTIAL_STRENGTH` = 20) and
+`scoring.default` turns it into the severity above
+(`DEFAULT_DETECTOR_SEVERITIES`, tuned with `detector_severities`). Prefer this
+for new detectors: add a row to that table and to its `schema.json`.
+`severity_multipliers` scales any detector. A signal with severity 0 is
+report-only.
 
 If you're uncertain about calibration, **err on the side of low
 confidence** — a noisy detector that always fires at confidence 0.5 is

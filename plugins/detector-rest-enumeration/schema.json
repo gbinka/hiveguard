@@ -1,0 +1,19 @@
+{
+  "$schema": "http://json-schema.org/draft-07/schema#",
+  "type": "object",
+  "additionalProperties": false,
+  "properties": {
+    "window_secs": {"type": "integer", "minimum": 10, "maximum": 86400, "description": "Sliding window. Default 1800."},
+    "min_endpoints": {"type": "integer", "enum": [0, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16, 17, 18, 19, 20, 21, 22, 23, 24, 25, 26, 27, 28, 29, 30, 31, 32], "description": "Different wp/v2 collections asked by one source that make a series, and new ones for every further series. 0 = off, else 2..=32. Default 10."},
+    "min_accounts": {"type": "integer", "enum": [0, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16, 17, 18, 19, 20, 21, 22, 23, 24, 25, 26, 27, 28, 29, 30, 31, 32], "description": "Different account ids (users/N or the author filter of any collection) that make a series. 0 = off, else 2..=32. Default 5."},
+    "confidence": {"type": "number", "exclusiveMinimum": 0, "maximum": 1, "description": "Signal confidence; a signal contributes severity x confidence. The severity is set in scoring.default (detector_severities). Default 0.9."},
+    "ban_duration_secs": {"type": "integer", "minimum": 1, "maximum": 31536000, "description": "Ban duration. Default 21600 (6 h)."},
+    "editor_memory_secs": {"type": "integer", "minimum": 0, "maximum": 604800, "description": "A source that was served a dashboard screen (/wp-admin/post.php with 200) is an editor of that site for this long and not counted. 0 = no exemption. Default 43200 (12 h)."},
+    "ignore_user_agents": {"type": "array", "items": {"type": "string"}, "description": "Case-insensitive crawler UA substrings never counted when the source is verified (ignore_user_agents_asns). Replaces the default [Googlebot, bingbot, YandexBot, DuckDuckBot, Applebot]."},
+    "ignore_user_agents_asns": {"type": "array", "items": {"type": "integer", "minimum": 1, "maximum": 4294967295}, "description": "ASNs that verify an ignore_user_agents match (event metadata geo_asn from cti.geoip); [] = substring match alone. Default [15169, 8075, 13238, 714, 2635]."},
+    "ignore_user_agents_unverified": {"type": "boolean", "description": "Honour an ignore_user_agents match when the event has no ASN (GeoIP disabled). Default true."},
+    "ignore_vhosts": {"type": "array", "items": {"type": "string"}, "description": "Vhosts (exact, case-insensitive; needs the trailing \"$host\" log field) never inspected. Default []."},
+    "ipv6_prefix": {"type": "integer", "minimum": 0, "maximum": 128, "description": "IPv6 sources are counted and banned per this prefix: 0 = per address, else 48..=128. Default 64."},
+    "max_keys": {"type": "integer", "minimum": 1, "maximum": 10000000, "description": "Max (source, site) pairs remembered. Default 20000."}
+  }
+}

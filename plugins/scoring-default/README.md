@@ -14,6 +14,37 @@ plugins:
       default_ban_duration_secs: 86400
 ```
 
+## Severity per detector
+
+A signal is worth `severity x confidence` points. The payload and anomaly
+detectors do not carry a severity of their own: they report how complete a hit
+is (`100` full, `20` partial, more for a growing series) and this engine
+decides what that is worth. Defaults:
+
+| `detector_severities` | `severity` (full hit) | `partial_severity` | points at confidence 0.9 |
+|---|---|---|---|
+| `sqli` | 180 | 40 (weak rule) | 162 / 36 |
+| `traversal_lfi` | 150 | 40 (weak rule) | 135 / 36 |
+| `xss` | 120 | 40 (weak rule) | 108 / 36 |
+| `http_method_anomaly` | 120 (unknown method) | 60 (known, unusual) | 108 / 54 |
+| `error_spike` | 100 (first series, +10 % per further error) | unused | 90, then more |
+| `rest_enumeration` | 60 (each series) | unused | 54 |
+
+```yaml
+      detector_severities:              # unset fields keep the default
+        sqli: { severity: 180, partial_severity: 40 }
+        rest_enumeration: { severity: 60 }
+      severity_multipliers:             # any detector, 0..10
+        path_probe: 1.0
+        error_spike: 0                  # reported, never contributes to a ban
+```
+
+All other detectors set their severity themselves; `severity_multipliers`
+scales it. Names are those of ban sources (`sqli`, not `detector.sqli`). The
+result is capped at 255. `/api/threats`, the journal and SIEM exports show the
+value sent by the detector (100 / 20 for the six above), ban evidence the
+severity booked here. A signal of severity 0 is report-only and stays 0.
+
 ## Repeat offenders and subnet escalation (on by default)
 
 Two ban-policy layers sit on top of the accumulator. Both apply only to
@@ -30,7 +61,7 @@ decisions with at least one signal from a detector in `escalation_detectors`.
       subnet_escalation_ban_secs: 21600  # 6 h
       escalation_detectors: [path_probe, scanner_fingerprint, webshell_probe, campaign,
         http_login_bruteforce, http_auth_failure, ssh_bruteforce, smtp_bruteforce,
-        honeypot]   # the default list
+        honeypot, sqli, traversal_lfi, xss]   # the default list
       # subnet_escalation_exclude: [...]          # default: Cloudflare ranges (see below)
       extra_subnet_escalation_exclude: []         # appended to the list in effect
       subnet_escalation_overrides: {}             # per-detector window/ban/min_hosts (see below)

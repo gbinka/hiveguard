@@ -1,0 +1,14 @@
+[package]
+name = "hiveguard-plugin-detector-http-method-anomaly"
+version = "0.1.0"
+edition = "2021"
+description = "HiveGuard detector plugin: Unknown HTTP methods and probing with unusual ones (PUT, PROPFIND, ...)"
+
+[dependencies]
+hiveguard-plugin-api = { path = "../../hiveguard-plugin-api" }
+hiveguard-core = { path = "../../hiveguard-core" }
+serde_json = "1"
+
+[dev-dependencies]
+tokio = { version = "1", features = ["rt", "macros"] }
+chrono = { version = "0.4", features = ["serde"] }

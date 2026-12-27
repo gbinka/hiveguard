@@ -2641,22 +2641,28 @@ dependencies = [
  "hiveguard-plugin-detector-distributed-scan",
  "hiveguard-plugin-detector-distributed-slow",
  "hiveguard-plugin-detector-entropy",
+ "hiveguard-plugin-detector-error-spike",
  "hiveguard-plugin-detector-honeypot",
  "hiveguard-plugin-detector-honeytoken",
  "hiveguard-plugin-detector-http-4xx-flood",
  "hiveguard-plugin-detector-http-auth-failure",
  "hiveguard-plugin-detector-http-flood",
  "hiveguard-plugin-detector-http-login-bruteforce",
+ "hiveguard-plugin-detector-http-method-anomaly",
  "hiveguard-plugin-detector-path-probe",
  "hiveguard-plugin-detector-port-scan",
+ "hiveguard-plugin-detector-rest-enumeration",
  "hiveguard-plugin-detector-scanner-fingerprint",
  "hiveguard-plugin-detector-sigma",
  "hiveguard-plugin-detector-smtp-bruteforce",
+ "hiveguard-plugin-detector-sqli",
  "hiveguard-plugin-detector-ssh-bruteforce",
  "hiveguard-plugin-detector-timing",
+ "hiveguard-plugin-detector-traversal-lfi",
  "hiveguard-plugin-detector-ua-rotation",
  "hiveguard-plugin-detector-webshell-probe",
  "hiveguard-plugin-detector-wp-batch",
+ "hiveguard-plugin-detector-xss",
  "hiveguard-plugin-enforcer-cloudflare",
  "hiveguard-plugin-enforcer-ipset",
  "hiveguard-plugin-enforcer-nftables",
@@ -2935,6 +2941,17 @@ dependencies = [
 ]
 
 [[package]]
+name = "hiveguard-plugin-detector-error-spike"
+version = "0.1.0"
+dependencies = [
+ "chrono",
+ "hiveguard-core",
+ "hiveguard-plugin-api",
+ "serde_json",
+ "tokio",
+]
+
+[[package]]
 name = "hiveguard-plugin-detector-honeypot"
 version = "0.1.0"
 dependencies = [
@@ -3007,6 +3024,17 @@ dependencies = [
 ]
 
 [[package]]
+name = "hiveguard-plugin-detector-http-method-anomaly"
+version = "0.1.0"
+dependencies = [
+ "chrono",
+ "hiveguard-core",
+ "hiveguard-plugin-api",
+ "serde_json",
+ "tokio",
+]
+
+[[package]]
 name = "hiveguard-plugin-detector-path-probe"
 version = "0.1.0"
 dependencies = [
@@ -3026,6 +3054,17 @@ dependencies = [
  "hiveguard-core",
  "hiveguard-plugin-api",
  "serde",
+ "serde_json",
+ "tokio",
+]
+
+[[package]]
+name = "hiveguard-plugin-detector-rest-enumeration"
+version = "0.1.0"
+dependencies = [
+ "chrono",
+ "hiveguard-core",
+ "hiveguard-plugin-api",
  "serde_json",
  "tokio",
 ]
@@ -3068,6 +3107,17 @@ dependencies = [
 ]
 
 [[package]]
+name = "hiveguard-plugin-detector-sqli"
+version = "0.1.0"
+dependencies = [
+ "chrono",
+ "hiveguard-core",
+ "hiveguard-plugin-api",
+ "serde_json",
+ "tokio",
+]
+
+[[package]]
 name = "hiveguard-plugin-detector-ssh-bruteforce"
 version = "0.1.0"
 dependencies = [
@@ -3088,6 +3138,17 @@ dependencies = [
  "hiveguard-core",
  "hiveguard-plugin-api",
  "serde",
+ "serde_json",
+ "tokio",
+]
+
+[[package]]
+name = "hiveguard-plugin-detector-traversal-lfi"
+version = "0.1.0"
+dependencies = [
+ "chrono",
+ "hiveguard-core",
+ "hiveguard-plugin-api",
  "serde_json",
  "tokio",
 ]
@@ -3117,6 +3178,17 @@ dependencies = [
 
 [[package]]
 name = "hiveguard-plugin-detector-wp-batch"
+version = "0.1.0"
+dependencies = [
+ "chrono",
+ "hiveguard-core",
+ "hiveguard-plugin-api",
+ "serde_json",
+ "tokio",
+]
+
+[[package]]
+name = "hiveguard-plugin-detector-xss"
 version = "0.1.0"
 dependencies = [
  "chrono",

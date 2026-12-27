@@ -24,6 +24,23 @@ pub mod ua_rotation;
 pub mod attack_state;
 pub mod payload_wave;
 pub mod netkey;
+pub mod payload_inspect;
+pub mod recent_marks;
+pub mod sqli;
+pub mod traversal_lfi;
+pub mod xss;
+pub mod http_method_anomaly;
+pub mod error_spike;
+pub mod rest_enumeration;
+
+/// `DetectionSignal::severity` of the detectors whose weights live in the
+/// scoring engine (`scoring.default` → `detector_severities`: `sqli`,
+/// `traversal_lfi`, `xss`, `http_method_anomaly`, `error_spike`,
+/// `rest_enumeration`): they report how complete a hit is, the engine turns
+/// it into points. 100 = a full hit; more is allowed (a growing series).
+pub const FULL_STRENGTH: u8 = 100;
+/// Strength of a partial hit (a weak rule, a merely unusual method).
+pub const PARTIAL_STRENGTH: u8 = 20;
 pub mod rate_tier;
 pub mod subnet_tier;
 pub mod factory;
@@ -47,4 +64,11 @@ pub use webshell_probe::{WebshellProbeConfig, WebshellProbeDetector};
 pub use distributed_crawl::{DistributedCrawlConfig, DistributedCrawlDetector};
 pub use distributed_scan::{DistributedScanConfig, DistributedScanDetector};
 pub use ua_rotation::{UaRotationConfig, UaRotationDetector};
+pub use payload_inspect::PayloadConfig;
+pub use sqli::SqliDetector;
+pub use traversal_lfi::TraversalLfiDetector;
+pub use xss::XssDetector;
+pub use http_method_anomaly::{HttpMethodAnomalyConfig, HttpMethodAnomalyDetector};
+pub use error_spike::{ErrorSpikeConfig, ErrorSpikeDetector};
+pub use rest_enumeration::{RestEnumerationConfig, RestEnumerationDetector};
 pub use factory::create_detectors;
