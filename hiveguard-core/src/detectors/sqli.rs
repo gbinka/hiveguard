@@ -45,6 +45,11 @@ pub const RULES: &[Rule] = &[
             // … right after a closed literal or a number, and it ends like
             // a statement (not "the teachers' union select committee")
             r#"|(?:['")]|=-?\d+) ?\)* ?union ?\(? ?select\b[^&]*(?: from [a-z_`]|--|#|;)"#,
+            // … a quote closed with a paren, then a bare UNION with no visible
+            // SELECT (truncated or split probe, e.g. `zzq') UNION`). The paren
+            // right after the quote is SQL syntax: "teachers' union" has none,
+            // and "European (Trade) Union" has no quote before the paren.
+            r#"|['"] ?\)+ ?union\b"#,
         ),
     ),
     Rule::strong(
@@ -407,6 +412,21 @@ mod tests {
             "/?id='+union+select+password+from+users",
             "/?id=1)+union+select+password+from+users",
             "/?id=x')union(select+password+from+users)",
+        ] {
+            assert_strong(t, "union_select");
+        }
+    }
+
+    #[test]
+    fn a_quote_paren_breakout_before_a_bare_union() {
+        // A truncated or split UNION probe with no visible SELECT: the quote
+        // closed with a paren is SQL syntax, so it stands on its own.
+        for t in [
+            "/wp-json/wp/v2/comments?search=zzq%27)%20UNION",
+            "/?id=zzq')union",
+            "/?id=x'+)+union",
+            "/?s=test%27%29union",
+            "/wp-json/wp/v2/categories?slug=uncategorized%27%29%20union",
         ] {
             assert_strong(t, "union_select");
         }
