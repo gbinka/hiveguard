@@ -354,6 +354,14 @@ agent:
   include_rotated: true              # also scan <path>.1 when the window predates the live file
   threat_buffer_size: 2000           # recent detection signals kept for /api/agent/threats (≈0.4 KiB each, max 50000)
 
+# ── Request gate ──────────────────────────────────────────────────────────
+# Judges requests BEFORE the application sees them; nginx has to ask for it.
+# Read docs/REQUEST_GATE.md first (`satisfy any` in nginx is a trap).
+# gate:
+#   mode: observe          # off (default) | observe | block
+#   body:
+#     mode: observe        # request bodies: off | observe | block
+
 plugins:
   # ── Mandatory: a scoring engine plugin ──────────────────────────────────
   - id: scoring.default

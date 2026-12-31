@@ -29,6 +29,15 @@ pub struct OperationLabels {
     pub operation: String,
 }
 
+/// Labels of the request gate: `stage` = `url` | `body`, `verdict` = `allow` |
+/// `would_block` | `blocked` | `skipped` (not judged: overload or an error) |
+/// `busy` (large body told to come back later).
+#[derive(Clone, Debug, Hash, PartialEq, Eq, EncodeLabelSet)]
+pub struct GateLabels {
+    pub stage: String,
+    pub verdict: String,
+}
+
 /// Labels for alert delivery metrics.
 #[derive(Clone, Debug, Hash, PartialEq, Eq, EncodeLabelSet)]
 pub struct AlertLabels {
@@ -77,6 +86,13 @@ fn event_processing_histogram() -> Histogram {
     )
 }
 
+fn gate_histogram() -> Histogram {
+    Histogram::new(
+        [0.00001, 0.000025, 0.00005, 0.0001, 0.00025, 0.0005, 0.001, 0.005, 0.01, 0.025, 0.05, 0.1]
+            .into_iter(),
+    )
+}
+
 fn enforcement_histogram() -> Histogram {
     Histogram::new(
         [0.0001, 0.0005, 0.001, 0.005, 0.01, 0.05, 0.1, 0.25, 0.5, 1.0, 5.0]
@@ -119,6 +135,10 @@ pub struct Metrics {
     // Histograms
     pub event_processing_duration_seconds: Family<SourceLabels, Histogram, fn() -> Histogram>,
     pub enforcement_duration_seconds: Family<OperationLabels, Histogram, fn() -> Histogram>,
+
+    // Request gate
+    pub gate_requests_total: Family<GateLabels, Counter>,
+    pub gate_duration_seconds: Family<OperationLabels, Histogram, fn() -> Histogram>,
 
     // Alert counters / gauges
     pub alerts_sent_total: Family<AlertLabels, Counter>,
@@ -394,8 +414,23 @@ impl Metrics {
             under_attack_value.clone(),
         );
 
+        let gate_requests_total = Family::<GateLabels, Counter>::default();
+        registry.register(
+            "hiveguard_gate_requests",
+            "Requests judged by the request gate before the application saw them",
+            gate_requests_total.clone(),
+        );
+        let gate_duration_seconds = Family::<OperationLabels, Histogram, fn() -> Histogram>::new_with_constructor(gate_histogram);
+        registry.register(
+            "hiveguard_gate_duration_seconds",
+            "Time the request gate spent judging one request (operation = url | body)",
+            gate_duration_seconds.clone(),
+        );
+
         Self {
             registry,
+            gate_requests_total,
+            gate_duration_seconds,
             under_attack,
             under_attack_value,
             active_bans,
