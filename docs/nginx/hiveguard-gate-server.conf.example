@@ -85,8 +85,8 @@ location = /_hg_body_large {
     proxy_set_header X-HG-URI $request_uri;
     proxy_set_header X-HG-Host $host;
     proxy_connect_timeout 50ms;
-    proxy_send_timeout 30s;
-    proxy_read_timeout 30s;
+    proxy_send_timeout 20s;
+    proxy_read_timeout 20s;
     proxy_next_upstream error timeout invalid_header non_idempotent;
     proxy_intercept_errors on;
     error_page 400 500 502 504 = @hg_app;     # not 503: "busy, come back" is an answer

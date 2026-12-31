@@ -187,7 +187,7 @@ def run(binary, version, base):
         check("daemon gone: everything passes", r == [200, 200], r)
 
         daemon = start("observe", "observe")
-        time.sleep(10.5)      # fail_timeout: nginx tries the gate again
+        time.sleep(12)        # fail_timeout, counted in whole seconds: nginx tries the gate again
         r = [ask("GET", "/.env")[0], ask("POST", "/x.php", SQLI, FORM, ip="100.64.2.2")[0]]
         check("observing refuses nothing", r == [200, 200], r)
         time.sleep(0.3)

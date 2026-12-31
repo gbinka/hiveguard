@@ -88,7 +88,7 @@ Requests pass without being judged; the log pipeline still sees them.
 | | |
 |---|---|
 | Daemon stopped or restarting | passes at once |
-| Daemon hung | a few requests wait 0.1 s (0.3 s with a body, 30 s with a large one), then nginx leaves the gate alone for 10 s at a time |
+| Daemon hung | a few requests wait 0.1 s (0.3 s with a body, 20 s with a large one or a `DELETE`), then nginx leaves the gate alone for 10 s (large: 30 s) at a time |
 | Too many small bodies at once, a panic in a detector | passes, counted as `skipped` |
 | Too many large bodies at once | `503` with `Retry-After`, counted as `busy` (when only observing: passes) |
 
