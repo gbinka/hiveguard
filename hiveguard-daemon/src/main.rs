@@ -373,7 +373,7 @@ async fn run_daemon(config_path: Option<PathBuf>, socket_path: PathBuf) {
             );
             eprintln!(
                 "Error: no enforcer plugin configured. \
-                 See `scripts/migrate-config.py` or docs/plugins/enforcer.md."
+                 See `hiveguard-migrate-config` or docs/plugins/enforcer.md."
             );
             std::process::exit(1);
         }
@@ -563,7 +563,7 @@ async fn run_daemon(config_path: Option<PathBuf>, socket_path: PathBuf) {
     if plugin_source_handles.is_empty() {
         tracing::warn!(
             "no log sources configured — daemon will run with no event input. \
-             Configure plugins in your YAML; run `scripts/migrate-config.py` \
+             Configure plugins in your YAML; run `hiveguard-migrate-config` \
              to convert legacy `sources:` sections."
         );
     }
@@ -991,7 +991,7 @@ async fn run_geoip_update(config_path: Option<PathBuf>, license_key_arg: Option<
 // Stage 2 of INT: `build_log_sources` removed — all log sources come from
 // the plugin registry now. Legacy `config.sources.*` sections are still
 // parsed for backwards compatibility but are no longer honoured. Use
-// `scripts/migrate-config.py` to convert.
+// `hiveguard-migrate-config` to convert.
 
 async fn run_cli_command(cmd: Command, socket_path: &PathBuf, config_path: Option<PathBuf>) {
     let request = match cmd {
@@ -1239,5 +1239,32 @@ mod log_format_tests {
         assert!(!log_ansi_enabled(true, Some(journal)));
         assert!(!log_ansi_enabled(false, None));
         assert!(!log_ansi_enabled(false, Some(journal)));
+    }
+}
+
+#[cfg(test)]
+mod documented_configs {
+    /// The example config and every complete config shown in the docs (a YAML
+    /// block with `node:` and a scoring plugin) must be accepted as written.
+    /// Here because only this binary has both the validator and the plugins.
+    #[cfg(feature = "distribution-standard")]
+    #[test]
+    fn documented_configs_are_valid() {
+        let root = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("..");
+        let read = |f: &str| std::fs::read_to_string(root.join(f)).unwrap();
+        let mut configs = vec![("config.example.yaml", read("config.example.yaml"))];
+        for f in ["README.md", "docs/MANUAL.md"] {
+            let text = read(f);
+            let blocks = text.split("```yaml\n").skip(1).filter_map(|b| b.split("```").next());
+            let full: Vec<_> = blocks.filter(|b| b.contains("node:") && b.contains("scoring.default")).collect();
+            assert!(!full.is_empty(), "{f}: no complete config found");
+            configs.extend(full.into_iter().map(|b| (f, b.to_string())));
+        }
+        for (f, yaml) in configs {
+            let v = crate::agent_api::validate_config(&yaml);
+            assert_eq!(v["valid"], true, "{f}: {}", v["errors"]);
+            let unknown = v["warnings"].as_array().unwrap().iter().filter_map(|w| w.as_str()).find(|w| w.contains("unknown"));
+            assert_eq!(unknown, None, "{f}");
+        }
     }
 }

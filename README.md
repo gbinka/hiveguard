@@ -81,7 +81,7 @@ All capabilities are plugins loaded from the daemon config. Highlights:
 | Detectors  | **Logins:** ssh-bruteforce, smtp-bruteforce, http-login-bruteforce, http-auth-failure, campaign (one login attack from many addresses)<br>**Probing:** path-probe, scanner-fingerprint, webshell-probe, rest-enumeration, port-scan, honeypot, honeytoken<br>**Payloads:** sqli, traversal-lfi, xss, wp-batch (WordPress REST batch), entropy<br>**Volume and behaviour:** http-flood, http-4xx-flood, error-spike, http-method-anomaly, timing, ua-rotation, distributed-scan, distributed-crawl (flags an attack, never bans), distributed-slow (currently emits no signals)<br>**Rules:** sigma |
 | Enforcers  | nftables, ipset, cloudflare, observe (dry-run) |
 | Threat intel | abuseipdb, spamhaus, tor, otx, geoip |
-| Notifiers  | slack, teams, discord, telegram, pagerduty, email, webhook, abuseipdb-report (shares high-confidence bans, dry run by default) |
+| Notifiers  | webhook, abuseipdb-report (shares high-confidence bans, dry run by default); crates for slack, teams, discord, telegram, pagerduty and email exist but no daemon build links them yet |
 | SIEM sinks | syslog, elastic, splunk, datadog |
 | Scoring    | scoring-default |
 | UI         | ui-rest (REST + WebSocket API), ui-tui (terminal), ui-web (WASM SPA, in progress) |
@@ -119,7 +119,12 @@ cargo build --release -p hiveguard-daemon
 ```
 
 The pinned toolchain is in [`rust-toolchain.toml`](rust-toolchain.toml)
-(Rust 1.91.1). `rustup` will select it automatically.
+(Rust 1.91.1). `rustup` will select it automatically. A C/C++ compiler, `cmake`
+and `pkg-config` are needed as well.
+
+The default build covers a typical server. Message queues, cloud log sources,
+ipset, Cloudflare, Sigma, most threat-intelligence feeds and the SIEM sinks need
+`--features distribution-enterprise`.
 
 ### Install
 
@@ -143,6 +148,8 @@ The example config bans through nftables. To watch first, replace the
 ```bash
 docker build -t hiveguard .
 docker run -d \
+  --network host \
+  --cap-drop ALL \
   --cap-add NET_ADMIN \
   --cap-add DAC_READ_SEARCH \
   -v /etc/hiveguard:/etc/hiveguard \
@@ -150,6 +157,9 @@ docker run -d \
   -v /var/log:/var/log:ro \
   hiveguard
 ```
+
+The image has no `journalctl`: read SSH logins with `source.file.ssh`. Details in
+the [manual](docs/MANUAL.md#docker-install).
 
 ---
 
@@ -163,7 +173,7 @@ inline documentation. A minimal shape:
 node:
   name: "web-prod-01"
   data_dir: "/var/lib/hiveguard"
-  listen_gossip: "127.0.0.1:7946"    # single server; for a cluster see "Clustering"
+  listen_gossip: ""                  # single server; for a cluster see "Clustering"
 
 whitelist:                           # never banned; put your own address here
   - "127.0.0.0/8"

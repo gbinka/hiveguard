@@ -699,7 +699,7 @@ pub fn catalog_view(entries: &[PluginConfigEntry], kind: Option<&str>) -> Result
 // ---------------------------------------------------------------------------
 
 const KNOWN_TOP_LEVEL: &[&str] = &[
-    "node", "whitelist", "sources", "detectors", "scoring", "trust", "enforcement", "persistence",
+    "node", "whitelist", "sources", "detectors", "scoring", "trust", "enforcement", "gate", "persistence",
     "bots", "cti", "alerting", "siem", "sigma", "plugins", "agent",
 ];
 const LEGACY_SECTIONS: &[&str] = &["sources", "detectors", "enforcement", "scoring"];

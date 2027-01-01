@@ -172,10 +172,9 @@ pub struct HiveGuardConfig {
     /// config against the plugin's JSON Schema, and instantiates the
     /// plugin via its factory.
     ///
-    /// Legacy fields above (`sources`, `detectors`, `enforcement`, …)
-    /// remain functional for backwards compatibility; the daemon prefers
-    /// plugins when present and falls back to legacy paths otherwise.
-    /// `scripts/migrate-config.py` translates legacy → plugin entries.
+    /// Legacy fields above (`sources`, `detectors`, `scoring`,
+    /// `enforcement`) are still parsed but no longer used.
+    /// `hiveguard-migrate-config` translates legacy → plugin entries.
     #[serde(default)]
     pub plugins: Vec<PluginConfigEntry>,
 }
