@@ -41,6 +41,8 @@ whitelist:
   - "192.168.0.0/16"
   - "::1/128"
 
+# The `sources:`, `detectors:`, `scoring:` and `enforcement:` sections below are
+# legacy: still parsed, no longer used. What runs is listed under `plugins:`.
 sources:
   ssh:
     use_journald: true                # preferred; fallback: auth_log_path
@@ -425,7 +427,7 @@ plugins:
   # it warns at startup unless `trust_sshd_tag: true` (false = disabled).
   - id: source.journald
     config:
-      unit: sshd.service
+      units: ["ssh.service", "sshd.service"]   # Debian/Ubuntu, RHEL-like
 
   # ── Detector plugins (one entry per detector you want enabled) ──────────
   - id: detector.ssh_bruteforce
@@ -676,7 +678,9 @@ plugins:
   - id: ui.rest
     config:
       bind_addr: "127.0.0.1:8443"
-      auth_token: "${env:HIVEGUARD_UI_TOKEN}"
+      # Create it once: openssl rand -hex 32 > /etc/hiveguard/ui-token
+      # (root:hiveguard, 0640). ${env:NAME} works too if the unit sets it.
+      auth_token: "${file:/etc/hiveguard/ui-token}"
       # Optional — path to the prebuilt Leptos SPA (built with `trunk build`).
       # static_dir: "/var/lib/hiveguard/ui-web/dist"
       tick_interval_secs: 30

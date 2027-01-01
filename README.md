@@ -34,6 +34,9 @@ propagation instead of isolated per-host state.
 - **Operable and observable.** Prometheus `/metrics`, a REST + WebSocket API
   (OpenAPI 3.1), a Unix-socket CLI, and hardened systemd integration
   (sd-notify readiness, watchdog heartbeat).
+- **Can answer before the application does.** An optional request gate lets
+  nginx ask HiveGuard about each request, including the body of a POST, so a
+  refused request never reaches the application.
 - **Crash-safe.** Write-ahead log plus periodic CRDT-aware snapshots; bans
   survive restarts and unclean shutdowns.
 
@@ -75,10 +78,10 @@ All capabilities are plugins loaded from the daemon config. Highlights:
 | Category   | Plugins |
 |------------|---------|
 | Sources    | file, firewall, syslog, journald, kafka, nats, rabbitmq, kinesis, cloudwatch |
-| Detectors  | ssh-bruteforce, path-probe, http-4xx-flood, http-login-bruteforce, scanner-fingerprint, smtp-bruteforce, port-scan, distributed-slow, honeypot, entropy, timing, sigma, sqli, traversal-lfi, xss, http-method-anomaly, error-spike, rest-enumeration |
+| Detectors  | **Logins:** ssh-bruteforce, smtp-bruteforce, http-login-bruteforce, http-auth-failure, campaign (one login attack from many addresses)<br>**Probing:** path-probe, scanner-fingerprint, webshell-probe, rest-enumeration, port-scan, honeypot, honeytoken<br>**Payloads:** sqli, traversal-lfi, xss, wp-batch (WordPress REST batch), entropy<br>**Volume and behaviour:** http-flood, http-4xx-flood, error-spike, http-method-anomaly, timing, ua-rotation, distributed-scan, distributed-crawl (flags an attack, never bans), distributed-slow (currently emits no signals)<br>**Rules:** sigma |
 | Enforcers  | nftables, ipset, cloudflare, observe (dry-run) |
 | Threat intel | abuseipdb, spamhaus, tor, otx, geoip |
-| Notifiers  | slack, teams, discord, telegram, pagerduty, email, webhook |
+| Notifiers  | slack, teams, discord, telegram, pagerduty, email, webhook, abuseipdb-report (shares high-confidence bans, dry run by default) |
 | SIEM sinks | syslog, elastic, splunk, datadog |
 | Scoring    | scoring-default |
 | UI         | ui-rest (REST + WebSocket API), ui-tui (terminal), ui-web (WASM SPA, in progress) |
@@ -94,6 +97,16 @@ match a single known signature.
 This covers some of these attacks, not all. HiveGuard sees what the logs show;
 it complements patching, application hardening and a WAF, and does not replace
 them.
+
+### Request gate
+
+Reading logs means banning *after* the application has answered. With the
+optional `gate:` section, nginx asks HiveGuard first (`auth_request`): URL,
+headers and request bodies are judged by the payload and probing detectors, and
+what is refused gets a 403. It is off by default; start with `mode: observe`, which
+only logs. If the daemon is stopped or hangs, requests pass and the log pipeline
+still sees them.
+Setup, limits and nginx pitfalls: [`docs/REQUEST_GATE.md`](docs/REQUEST_GATE.md).
 
 ---
 
@@ -111,14 +124,19 @@ The pinned toolchain is in [`rust-toolchain.toml`](rust-toolchain.toml)
 ### Install
 
 ```bash
-sudo mkdir -p /etc/hiveguard
-sudo cp config.example.yaml /etc/hiveguard/config.yaml
-sudo nano /etc/hiveguard/config.yaml
-
-# install.sh creates the service user, directories, and systemd unit
+# creates the service user, directories, systemd unit and /etc/hiveguard/config.yaml
+# (from config.example.yaml)
 sudo ./scripts/install.sh ./target/release/hiveguard-daemon
+
+# token for the REST API and web panel
+openssl rand -hex 32 | sudo install -m 0640 -o root -g hiveguard /dev/stdin /etc/hiveguard/ui-token
+
+sudo nano /etc/hiveguard/config.yaml     # whitelist your own address first
 sudo systemctl start hiveguard
 ```
+
+The example config bans through nftables. To watch first, replace the
+`enforcer.nftables` entry with `- id: enforcer.observe` (without its `config:`).
 
 ### Docker
 
@@ -144,58 +162,57 @@ inline documentation. A minimal shape:
 ```yaml
 node:
   name: "web-prod-01"
-  listen_gossip: "0.0.0.0:7946"      # QUIC/UDP cluster port
   data_dir: "/var/lib/hiveguard"
-  cluster_mode: strict               # strict | auto-accept
-  seeds:
-    - address: "10.0.1.1:7946"
-      fingerprint: "REPLACE_WITH_NODE_FINGERPRINT_HEX_64_CHARS"
+  listen_gossip: "127.0.0.1:7946"    # single server; for a cluster see "Clustering"
 
-whitelist:
+whitelist:                           # never banned; put your own address here
   - "127.0.0.0/8"
   - "10.0.0.0/8"
 
-sources:
-  ssh:
-    use_journald: true
-  nginx:
-    access_log: "/var/log/nginx/access.log"
-
-detectors:
-  ssh_bruteforce:
-    enabled: true
-    threshold: 5
-    window: "5m"
-    ban_duration: "24h"
-
-scoring:
-  accumulation_window: "30m"
-  ban_severity_threshold: 100
-  default_ban_duration: "24h"
-
-enforcement:
-  backend: "nftables"                # nftables | ipset | observe_only
-
-# The REST API and web panel are served by the ui.rest plugin.
 plugins:
+  # Required: one scoring engine and at least one enforcer.
+  - id: scoring.default
+    config:
+      ban_severity_threshold: 100
+      default_ban_duration_secs: 86400
+  - id: enforcer.observe             # dry run; switch to enforcer.nftables to block
+
+  # What to read
+  - id: source.journald
+    config:
+      units: ["ssh.service"]         # sshd.service on RHEL-like systems
+  - id: source.file.nginx
+    config:
+      path: "/var/log/nginx/access.log"
+
+  # What to look for (excerpt of the catalog above)
+  - id: detector.ssh_bruteforce
+    config:
+      threshold: 5
+      window_secs: 300
+  - id: detector.path_probe
+  - id: detector.scanner_fingerprint
+
+  # REST API, web panel, /metrics
   - id: ui.rest
     config:
       bind_addr: "127.0.0.1:8443"
-      auth_token: "CHANGE_ME"
+      auth_token: "${file:/etc/hiveguard/ui-token}"
 ```
 
 | Section       | Purpose |
 |---------------|---------|
 | `node`        | Identity, gossip address, data directory, seed peers, cluster mode |
 | `whitelist`   | IP/CIDR ranges that are never banned |
-| `sources`     | Built-in log sources (SSH, Nginx, Postfix, custom regex) |
-| `detectors`   | Per-detector enable/disable, thresholds, windows, ban durations |
-| `scoring`     | Severity accumulation window and ban threshold |
-| `enforcement` | Backend: nftables, ipset, or observe-only |
 | `trust`       | Cluster trust scoring and corroboration thresholds |
 | `persistence` | Snapshot interval and WAL sync mode |
 | `agent`       | Agent API: extra log files and journal units it may read, scan limits |
-| `plugins`     | Loaded plugins and their config (sources, detectors, enforcers, UI, etc.) |
+| `gate`        | Request gate: judge requests before the application sees them (off by default) |
+| `plugins`     | Everything that does the work: sources, detectors, scoring, enforcers, UI, notifiers, sinks |
+
+The top-level sections `sources`, `detectors`, `scoring` and `enforcement` come
+from before the plugin system. They are still parsed but no longer used;
+`cargo run -p hiveguard-migrate-config -- -i old.yaml -o new.yaml` converts them.
 
 ---
 
@@ -224,9 +241,11 @@ With the `ui.rest` plugin loaded, HiveGuard serves an HTTP + WebSocket API under
   (OpenAPI 3.1) is the source of truth for the operator endpoints and payloads;
   the agent endpoints under `/api/agent/*` are specified in
   [`docs/AGENT_API.md`](docs/AGENT_API.md).
-- **Auth:** Bearer token (`Authorization: Bearer <auth_token>`). Public
-  endpoints: `GET /api/health`, `GET /api/stream` (WebSocket), `GET /metrics`.
-- **Live updates:** WebSocket at `/api/stream`.
+- **Auth:** Bearer token (`Authorization: Bearer <auth_token>`). Only
+  `GET /api/health` and `GET /metrics` answer without one. An optional second,
+  read-only token (`agent.read_token_file`) cannot ban, unban or change
+  anything.
+- **Live updates:** WebSocket at `/api/stream`, with the same token.
 
 ```bash
 curl -H "Authorization: Bearer $TOKEN" http://127.0.0.1:8443/api/stats
@@ -241,7 +260,7 @@ its origin via `cors_origins`.
 ### Agent API and MCP server
 
 `ui.rest` also serves a read-mostly analysis surface for AI agents and analysts
-under `/api/agent/*` (same bearer token): a one-call `overview`, filtered bans
+under `/api/agent/*` (give agents the read-only token): a one-call `overview`, filtered bans
 and detection signals, query and statistics over the logs the daemon already
 tails (plus allow-listed extra files and journal units from the top-level
 `agent:` section), per-IP profiles, the plugin catalogue, a config dry-run
@@ -267,6 +286,8 @@ curl -H "Authorization: Bearer $TOKEN" http://127.0.0.1:8443/api/agent/overview
 | `hiveguard_detection_signals_total` | Counter | Detection signals, by detector |
 | `hiveguard_event_processing_duration_seconds` | Histogram | Event processing latency |
 | `hiveguard_enforcement_duration_seconds` | Histogram | Enforcement latency |
+| `hiveguard_under_attack` | Gauge | 1 while a distributed attack is under way, by detector |
+| `hiveguard_gate_requests_total` | Counter | Requests judged by the gate, by stage and verdict |
 
 ---
 
@@ -281,6 +302,20 @@ Gossip runs over QUIC (UDP, default port `7946`) — open it between peers in yo
 firewall, and only between peers. For a small cluster of your own servers, list
 each peer's fingerprint under `founder_nodes` and set `trust.ban_threshold: 1.0`
 so a single trusted peer's ban is enforced without additional corroboration.
+
+```yaml
+node:
+  listen_gossip: "0.0.0.0:7946"      # QUIC/UDP
+  cluster_mode: strict               # strict | auto-accept
+  seeds:
+    - address: "10.0.1.1:7946"
+      fingerprint: "REPLACE_WITH_NODE_FINGERPRINT_HEX_64_CHARS"
+  founder_nodes:
+    - "REPLACE_WITH_NODE_FINGERPRINT_HEX_64_CHARS"
+
+trust:
+  ban_threshold: 1.0
+```
 
 ---
 
