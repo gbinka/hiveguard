@@ -89,6 +89,17 @@ async fn ask(r: &Running, q: Q<'_>) -> String {
     String::from_utf8_lossy(&buf[..n]).into_owned()
 }
 
+/// The gate answers first and counts later: wait for the count.
+async fn counted(r: &Running, line: &str) {
+    for _ in 0..200 {
+        if r.metrics.render().contains(line) {
+            return;
+        }
+        tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+    }
+    panic!("no `{line}` in\n{}", r.metrics.render());
+}
+
 fn refused(answer: &str) -> bool {
     assert!(
         answer.starts_with("HTTP/1.1 403") || answer.starts_with("HTTP/1.1 204") || answer.contains("X-Accel-Redirect: @hg_app"),
@@ -112,8 +123,7 @@ async fn url_verdicts() {
         assert!(!refused(&ask(&r, Q { uri, ..Q0 }).await), "{uri}");
     }
     assert!(!refused(&ask(&r, Q { ip: "nonsense", uri: "/.env", ..Q0 }).await));
-    let m = r.metrics.render();
-    assert!(m.contains(r#"hiveguard_gate_requests_total{stage="url",verdict="blocked"} 4"#), "{m}");
+    counted(&r, r#"hiveguard_gate_requests_total{stage="url",verdict="blocked"} 4"#).await;
 }
 
 #[tokio::test]
@@ -121,9 +131,8 @@ async fn observing_lets_everything_through_and_counts() {
     let r = start("  mode: observe\n  body: {mode: observe}\n").await;
     assert!(!refused(&ask(&r, Q { uri: "/.env", ..Q0 }).await));
     assert!(!refused(&ask(&r, Q { body: Some((FORM, SQLI)), ..Q0 }).await));
-    let m = r.metrics.render();
-    assert!(m.contains(r#"{stage="url",verdict="would_block"} 1"#), "{m}");
-    assert!(m.contains(r#"{stage="body",verdict="would_block"} 1"#), "{m}");
+    counted(&r, r#"{stage="url",verdict="would_block"} 1"#).await;
+    counted(&r, r#"{stage="body",verdict="would_block"} 1"#).await;
     assert!(r.relay.0.lock().unwrap().is_empty(), "observing must not ban");
 }
 

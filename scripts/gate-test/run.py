@@ -166,6 +166,7 @@ def run(binary, version, base):
             light = []
             while not all(h.done() for h in heavy):
                 light.append(ask("POST", "/x.php", b"a=b", FORM))
+                time.sleep(0.005)        # stay under the 1000 r/s of the test site itself
             heavy = [h.result()[0] for h in heavy]
         slow = max(w[2] for w in light)
         check("small POSTs do not wait for 12 x 15 MB", heavy == [200] * 12 and all(w[0] == 200 for w in light) and slow < 0.5, (heavy, slow))
