@@ -1,0 +1,43 @@
+# /etc/nginx/conf.d/hiveguard-gate.conf — request gate, http {} context.
+# Used by hiveguard-gate-server.conf (server {} context). See docs/REQUEST_GATE.md.
+
+# The gate, and a stand-in that lets everything through. After 3 failures or timeouts within
+# 10 s nginx leaves the gate alone for 10 s, so a hung daemon costs a few slow requests, not all.
+# (max_fails only works with a second server in the group.)
+upstream hiveguard_gate {
+    zone hiveguard_gate 64k;
+    server unix:/run/hiveguard/gate.sock max_fails=3 fail_timeout=10s;
+    server 127.0.0.1:18799 backup;
+    keepalive 4;
+}
+# Large bodies wait for their turn, so their timeouts are long and must not count against the group
+# above. The gate answers within 15 s or not at all: one timeout is enough to leave it alone.
+upstream hiveguard_gate_large {
+    zone hiveguard_gate_large 64k;
+    server unix:/run/hiveguard/gate.sock max_fails=1 fail_timeout=30s;
+    server 127.0.0.1:18799 backup;
+}
+server {
+    listen 127.0.0.1:18799;
+    access_log off;
+    location = /url  { return 204; }
+    location = /body { add_header X-Accel-Redirect @hg_app; return 200; }
+    location /       { return 404; }
+}
+
+# 1 = small body, judged at once; 2 = 100 kB and more or of unknown length (chunked, HTTP/2),
+# judged in turns. No size is exempt.
+map "$request_method:$http_content_length" $hg_has_body {
+    default 0;
+    "~^(POST|PUT|PATCH|DELETE):$"         2;
+    "~^[A-Z]+:0*[1-9][0-9]{0,4}$"         1;
+    "~^[A-Z]+:0*[1-9][0-9]{5,}$"          2;
+}
+
+# A key that is always empty is not limited. Keeps server-wide limits from being used up in
+# /_hg_body*, where nginx would then skip the limits of the real location.
+map "" $hg_nothing { default ""; }
+limit_req_zone  $hg_nothing zone=hg_no_req:32k rate=1r/s;
+limit_conn_zone $hg_nothing zone=hg_no_conn:32k;
+# Large bodies of one address at a time (each holds a connection while it waits).
+limit_conn_zone $binary_remote_addr zone=hg_large:1m;

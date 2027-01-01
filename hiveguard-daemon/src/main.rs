@@ -7,6 +7,7 @@ mod cluster;
 // `hiveguard_host::AlertDispatcher`. Legacy source archived under
 // `obsolete/daemon-src/alert_manager.rs`.
 mod fail2ban_import;
+mod gate;
 mod agent_api;
 mod journal_log;
 mod metrics;
@@ -449,6 +450,13 @@ async fn run_daemon(config_path: Option<PathBuf>, socket_path: PathBuf) {
         sigma_hot_reload_needed = false;
     }
 
+    // Request gate (`gate:`): its own detector instances; the relay brings the
+    // signals of refused request bodies into the pipeline.
+    let mut gate = gate::Gate::prepare(&config, &loader).await;
+    if let Some(ref g) = gate {
+        detectors.push(Box::new(g.relay()));
+    }
+
     tracing::info!(count = detectors.len(), "Detectors initialized");
 
     // Stage 3 of INT: scoring engine is now a plugin. The loader instantiates
@@ -772,6 +780,9 @@ async fn run_daemon(config_path: Option<PathBuf>, socket_path: PathBuf) {
     // --- GeoIP enrichment setup ---
     if config.cti.geoip.enabled {
         let shared_geoip = init_geoip(&config.node.data_dir, &config.cti.geoip).await;
+        gate = gate.map(|g| {
+            g.with_trusted_asns(shared_geoip.clone(), config.cti.geoip.trusted_asns.iter().copied())
+        });
         pipeline = pipeline.with_geoip(
             shared_geoip,
             config.cti.geoip.trusted_asns.clone(),
@@ -823,6 +834,15 @@ async fn run_daemon(config_path: Option<PathBuf>, socket_path: PathBuf) {
                     tracing::error!(plugin = %plugin_id, error = %e, "UI server plugin exited");
                 }
             });
+        }
+    }
+
+    // --- Request gate ---
+    // Not worth stopping the daemon for: without it nginx lets requests pass
+    // and the log pipeline works as ever.
+    if let Some(gate) = gate {
+        if let Err(e) = gate.spawn(event_tx.clone(), metrics.clone(), plugin_shutdown_token.clone()) {
+            tracing::error!("Request gate not started: {e}");
         }
     }
 

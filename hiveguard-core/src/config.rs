@@ -159,6 +159,11 @@ pub struct HiveGuardConfig {
     #[serde(default)]
     pub agent: AgentConfig,
 
+    /// Request gate (`gate:`): judge a request **before** the application
+    /// sees it, asked by nginx (`auth_request`). Off by default.
+    #[serde(default)]
+    pub gate: GateConfig,
+
     /// Plugin instances to load (INT phase — new plugin architecture).
     ///
     /// Each entry references a registered `PluginDescriptor` by `id`. The
@@ -192,6 +197,125 @@ pub struct PluginConfigEntry {
 
 fn default_plugin_config() -> serde_json::Value {
     serde_json::Value::Object(serde_json::Map::new())
+}
+
+// ---------------------------------------------------------------------------
+// Request gate (`gate:` section)
+// ---------------------------------------------------------------------------
+
+/// Detectors whose verdict can rest on one request alone, without the answer
+/// of the application and without side effects of their own.
+pub const GATE_DETECTORS: &[&str] = &[
+    "detector.path_probe",
+    "detector.scanner_fingerprint",
+    "detector.sqli",
+    "detector.traversal_lfi",
+    "detector.xss",
+    "detector.honeypot",
+];
+/// Detectors that may also look at request bodies.
+pub const GATE_BODY_DETECTORS: &[&str] =
+    &["detector.sqli", "detector.traversal_lfi", "detector.xss", "detector.path_probe"];
+
+/// What the gate does with a hit.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum GateMode {
+    /// Do not look at all.
+    Off,
+    /// Log and count, let everything through.
+    Observe,
+    /// Refuse the request (HTTP 403).
+    Block,
+}
+
+/// The request gate, see `docs/REQUEST_GATE.md`. Unlike other top-level
+/// sections it rejects unknown keys: a typo must not silently change what is
+/// blocked.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(default, deny_unknown_fields)]
+pub struct GateConfig {
+    /// Method, URL, `User-Agent` and `Referer` of every request.
+    pub mode: GateMode,
+    /// Unix socket nginx asks on.
+    pub socket: PathBuf,
+    /// Users (names or numeric ids) whose processes may ask. root and the
+    /// daemon's own user always may.
+    pub allowed_users: Vec<String>,
+    /// Plugin ids to judge with, a subset of [`GATE_DETECTORS`]. Each uses
+    /// its configuration from `plugins:`; one not configured there is left out.
+    pub detectors: Vec<String>,
+    /// `severity * confidence` of a single signal from which it is a hit. The
+    /// partial marks detectors send stay well below the default.
+    pub block_score: f32,
+    /// Threads answering nginx.
+    pub workers: usize,
+    pub body: GateBodyConfig,
+}
+
+/// Request bodies (`gate.body`).
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(default, deny_unknown_fields)]
+pub struct GateBodyConfig {
+    /// Independent of `gate.mode`; ignored while that is `off`.
+    pub mode: GateMode,
+    /// Subset of [`GATE_BODY_DETECTORS`] and of `gate.detectors`.
+    pub detectors: Vec<String>,
+    /// Prefixes of the normalised path where a body hit is only logged:
+    /// editors legitimately post markup, SQL and code there.
+    pub observe_paths: Vec<String>,
+}
+
+impl Default for GateConfig {
+    fn default() -> Self {
+        Self {
+            mode: GateMode::Off,
+            socket: PathBuf::from("/run/hiveguard/gate.sock"),
+            allowed_users: vec!["www-data".into(), "nginx".into()],
+            detectors: GATE_DETECTORS.iter().map(|s| s.to_string()).collect(),
+            block_score: 80.0,
+            workers: 2,
+            body: GateBodyConfig::default(),
+        }
+    }
+}
+
+impl Default for GateBodyConfig {
+    fn default() -> Self {
+        Self {
+            mode: GateMode::Observe,
+            detectors: vec!["detector.sqli".into(), "detector.traversal_lfi".into()],
+            observe_paths: ["/wp-admin/", "/wp-json/wp/v2/"].map(String::from).to_vec(),
+        }
+    }
+}
+
+impl GateConfig {
+    fn validate(&self) -> Result<(), String> {
+        if !self.socket.is_absolute() || self.socket.file_name().is_none() {
+            return Err("gate.socket must be an absolute file path".into());
+        }
+        if !(self.block_score > 0.0 && self.block_score <= 255.0) {
+            return Err(format!("gate.block_score must be in (0, 255], got {}", self.block_score));
+        }
+        if !(1..=16).contains(&self.workers) {
+            return Err(format!("gate.workers must be in 1..=16, got {}", self.workers));
+        }
+        for d in &self.detectors {
+            if !GATE_DETECTORS.contains(&d.as_str()) {
+                return Err(format!("gate.detectors: '{d}' cannot judge a single request (possible: {})", GATE_DETECTORS.join(", ")));
+            }
+        }
+        for d in &self.body.detectors {
+            if !GATE_BODY_DETECTORS.contains(&d.as_str()) {
+                return Err(format!("gate.body.detectors: '{d}' cannot judge a body (possible: {})", GATE_BODY_DETECTORS.join(", ")));
+            }
+        }
+        if let Some(p) = self.body.observe_paths.iter().find(|p| !p.starts_with('/')) {
+            return Err(format!("gate.body.observe_paths: '{p}' must start with '/'"));
+        }
+        Ok(())
+    }
 }
 
 // ---------------------------------------------------------------------------
@@ -2402,6 +2526,7 @@ impl HiveGuardConfig {
 
     /// Validate configuration values.
     pub fn validate(&self) -> Result<(), HiveGuardError> {
+        self.gate.validate().map_err(HiveGuardError::Config)?;
         for bot in &self.bots {
             if bot.ua_contains.trim().is_empty() {
                 return Err(HiveGuardError::Config("bot ua_contains must not be empty".into()));

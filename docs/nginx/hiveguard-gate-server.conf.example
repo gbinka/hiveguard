@@ -1,0 +1,94 @@
+# /etc/nginx/snippets/hiveguard-gate-server.conf — request gate, include in server {}.
+# Needs conf.d/hiveguard-gate.conf. See docs/REQUEST_GATE.md, "Before you switch it on".
+#
+# Include it LAST in server {}: for a request with a body nginx does not run the server-level `if`,
+# `return` and `rewrite` that come after this file.
+#
+# DANGER: `satisfy any` + auth_request = everybody is let in. A location (or server) with
+# `satisfy any` needs its own `auth_request off;`.
+
+uninitialized_variable_warn off;     # $hg_passed is empty until the gate has answered
+
+# --- URL, User-Agent, Referer: every request ---
+auth_request /_hg_url;
+auth_request_set $hg_asked $upstream_status;     # one question per request, not one per try_files
+
+location = /_hg_url {
+    internal;
+    auth_request off;
+    access_log off;
+    if ($hg_asked) { return 204; }
+    proxy_pass http://hiveguard_gate/url;
+    proxy_http_version 1.1;
+    proxy_pass_request_body off;
+    proxy_pass_request_headers off;
+    proxy_set_header Connection "";
+    proxy_set_header Content-Length "";
+    proxy_set_header X-HG-IP $remote_addr;
+    proxy_set_header X-HG-Method $request_method;
+    proxy_set_header X-HG-URI $request_uri;
+    proxy_set_header X-HG-Host $host;
+    proxy_set_header User-Agent $http_user_agent;
+    proxy_set_header Referer $http_referer;
+    proxy_connect_timeout 50ms;
+    proxy_send_timeout 100ms;
+    proxy_read_timeout 100ms;
+    proxy_next_upstream error timeout invalid_header non_idempotent;
+    proxy_intercept_errors on;
+    error_page 400 500 502 503 504 =204 @hg_open;
+}
+location @hg_open { auth_request off; access_log off; return 204; }
+
+# --- Request bodies ---
+# auth_request never sees a body, so such a request goes to the gate itself. The gate answers with
+# X-Accel-Redirect: @hg_app and nginx starts over with the original URL, method and body.
+# `set`, not a map: nginx remembers the value of a map for the whole request, and this one changes.
+set $hg_ask_body "$hg_has_body$hg_passed";
+if ($hg_ask_body = "1") { set $hg_uri $uri; rewrite ^ /_hg_body last; }
+if ($hg_ask_body = "2") { set $hg_uri $uri; rewrite ^ /_hg_body_large last; }
+
+location = /_hg_body {
+    internal;
+    auth_request off;
+    limit_req  zone=hg_no_req;
+    limit_conn hg_no_conn 1;
+    proxy_pass http://hiveguard_gate/body;
+    proxy_http_version 1.1;
+    proxy_request_buffering on;
+    proxy_pass_request_headers off;
+    proxy_set_header Connection "";
+    proxy_set_header Content-Type $http_content_type;
+    proxy_set_header X-HG-IP $remote_addr;
+    proxy_set_header X-HG-Method $request_method;
+    proxy_set_header X-HG-URI $request_uri;
+    proxy_set_header X-HG-Host $host;
+    proxy_connect_timeout 50ms;
+    proxy_send_timeout 1s;
+    proxy_read_timeout 300ms;
+    proxy_next_upstream error timeout invalid_header non_idempotent;
+    proxy_intercept_errors on;
+    error_page 400 500 502 503 504 = @hg_app;
+}
+location = /_hg_body_large {
+    internal;
+    auth_request off;
+    limit_req  zone=hg_no_req;
+    limit_conn hg_large 10;
+    proxy_pass http://hiveguard_gate_large/body;
+    proxy_http_version 1.1;
+    proxy_request_buffering on;
+    proxy_pass_request_headers off;
+    proxy_set_header Connection "";
+    proxy_set_header Content-Type $http_content_type;
+    proxy_set_header X-HG-IP $remote_addr;
+    proxy_set_header X-HG-Method $request_method;
+    proxy_set_header X-HG-URI $request_uri;
+    proxy_set_header X-HG-Host $host;
+    proxy_connect_timeout 50ms;
+    proxy_send_timeout 20s;
+    proxy_read_timeout 20s;
+    proxy_next_upstream error timeout invalid_header non_idempotent;
+    proxy_intercept_errors on;
+    error_page 400 500 502 504 = @hg_app;     # not 503: "busy, come back" is an answer
+}
+location @hg_app { auth_request off; set $hg_passed 1; rewrite ^ $hg_uri last; }
