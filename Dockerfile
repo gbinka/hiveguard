@@ -1,47 +1,25 @@
 # HiveGuard — Multi-stage Docker build
 # Build: docker build -t hiveguard .
-# Run:   docker run --cap-add NET_ADMIN --cap-add DAC_READ_SEARCH -v /etc/hiveguard:/etc/hiveguard hiveguard
+# Run:   docker run --network host --cap-drop ALL --cap-add NET_ADMIN --cap-add DAC_READ_SEARCH -v /etc/hiveguard:/etc/hiveguard hiveguard
 
 # ============================================================
 # Stage 1: Builder
 # ============================================================
-FROM rust:1.87-bookworm AS builder
+# Keep in step with rust-toolchain.toml.
+FROM rust:1.91.1-bookworm AS builder
+
+RUN apt-get update && \
+    apt-get install -y --no-install-recommends cmake && \
+    rm -rf /var/lib/apt/lists/*
 
 WORKDIR /build
+COPY . .
 
-# Copy workspace manifests first for layer caching
-COPY Cargo.toml Cargo.lock ./
-COPY hiveguard-core/Cargo.toml hiveguard-core/Cargo.toml
-COPY hiveguard-ingest/Cargo.toml hiveguard-ingest/Cargo.toml
-COPY hiveguard-net/Cargo.toml hiveguard-net/Cargo.toml
-COPY hiveguard-enforce/Cargo.toml hiveguard-enforce/Cargo.toml
-COPY hiveguard-daemon/Cargo.toml hiveguard-daemon/Cargo.toml
-COPY hiveguard-bench/Cargo.toml hiveguard-bench/Cargo.toml
-
-# Create dummy src files so cargo can resolve the workspace
-RUN mkdir -p hiveguard-core/src && echo "pub fn _dummy() {}" > hiveguard-core/src/lib.rs && \
-    mkdir -p hiveguard-ingest/src && echo "pub fn _dummy() {}" > hiveguard-ingest/src/lib.rs && \
-    mkdir -p hiveguard-net/src && echo "pub fn _dummy() {}" > hiveguard-net/src/lib.rs && \
-    mkdir -p hiveguard-enforce/src && echo "pub fn _dummy() {}" > hiveguard-enforce/src/lib.rs && \
-    mkdir -p hiveguard-daemon/src && echo "fn main() {}" > hiveguard-daemon/src/main.rs && \
-    mkdir -p hiveguard-bench/src && echo "fn main() {}" > hiveguard-bench/src/main.rs
-
-# Pre-build dependencies (cached layer)
-RUN cargo build --release -p hiveguard-daemon 2>/dev/null || true
-
-# Copy actual source code
-COPY hiveguard-core/ hiveguard-core/
-COPY hiveguard-ingest/ hiveguard-ingest/
-COPY hiveguard-net/ hiveguard-net/
-COPY hiveguard-enforce/ hiveguard-enforce/
-COPY hiveguard-daemon/ hiveguard-daemon/
-COPY hiveguard-bench/ hiveguard-bench/
-
-# Touch source files to invalidate cached compilation
-RUN find . -name "*.rs" -exec touch {} +
-
-# Build the release binary
-RUN cargo build --release -p hiveguard-daemon
+# Cache mounts (BuildKit, the default builder) keep rebuilds short.
+RUN --mount=type=cache,target=/usr/local/cargo/registry \
+    --mount=type=cache,target=/build/target \
+    cargo build --release --locked -p hiveguard-daemon --bin hiveguard-daemon && \
+    cp target/release/hiveguard-daemon /hiveguard
 
 # ============================================================
 # Stage 2: Runtime
@@ -54,15 +32,11 @@ RUN apt-get update && \
         ca-certificates \
     && rm -rf /var/lib/apt/lists/*
 
-# Create system user
-RUN useradd --system --no-create-home --shell /usr/sbin/nologin hiveguard
-
 # Create directories
-RUN mkdir -p /etc/hiveguard /var/lib/hiveguard && \
-    chown hiveguard:hiveguard /var/lib/hiveguard
+RUN mkdir -p /etc/hiveguard /var/lib/hiveguard
 
 # Copy binary from builder
-COPY --from=builder /build/target/release/hiveguard-daemon /usr/local/bin/hiveguard
+COPY --from=builder /hiveguard /usr/local/bin/hiveguard
 
 # Copy default config
 COPY config.example.yaml /etc/hiveguard/config.yaml
@@ -73,7 +47,9 @@ VOLUME ["/etc/hiveguard", "/var/lib/hiveguard"]
 # Expose ports: gossip (QUIC) + REST API
 EXPOSE 7946/udp 8443/tcp
 
-USER hiveguard
+# Runs as root: Docker gives --cap-add capabilities to root only, and without
+# NET_ADMIN `nft` is refused. Start it with --cap-drop ALL and add back the two
+# it needs (docs/MANUAL.md, "Docker Install").
 
 ENTRYPOINT ["/usr/local/bin/hiveguard"]
 CMD ["-c", "/etc/hiveguard/config.yaml"]
