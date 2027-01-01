@@ -2690,6 +2690,7 @@ dependencies = [
  "hiveguard-ui-web",
  "hyper 1.9.0",
  "ipnet",
+ "libc",
  "postcard",
  "prometheus-client",
  "quinn",

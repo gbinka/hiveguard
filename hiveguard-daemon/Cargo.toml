@@ -166,6 +166,8 @@ ui-web  = ["dep:hiveguard-ui-web"]
 # ---------------------------------------------------------------------------
 [dependencies]
 futures = "0.3"
+# malloc_trim (src/mem.rs)
+libc = "0.2"
 tempfile = "3"
 # Core (cluster feature gated)
 hiveguard-core   = { path = "../hiveguard-core", default-features = false }

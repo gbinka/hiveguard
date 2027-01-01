@@ -48,9 +48,9 @@
 //! and the previous one), so what is counted spans between one and two
 //! windows. Per key at most `max_tracked_user_agents` UA hashes (and as many
 //! member hashes) are remembered per generation; the maps hold at most
-//! `max_keys` entries each and evict the least recently seen entry of a
-//! sample when full (a flood of new keys cannot blind the detector for the
-//! keys that matter, and memory stays bounded).
+//! `max_keys` entries each and drop the least recently seen sixteenth when
+//! full (a flood of new keys cannot blind the detector for the keys that
+//! matter, and both memory and the cost per event stay bounded).
 //!
 //! After a key fires it is quiet for `window_secs` (one signal per window;
 //! the ban stops the traffic anyway). The whitelist is applied by the
@@ -58,7 +58,7 @@
 //! banned.
 
 use std::collections::hash_map::DefaultHasher;
-use std::collections::{HashMap, HashSet};
+use std::collections::HashMap;
 use std::hash::{Hash, Hasher};
 use std::net::IpAddr;
 use std::sync::atomic::{AtomicU64, Ordering};
@@ -81,8 +81,8 @@ pub const DETECTOR_NAME: &str = "ua_rotation";
 
 /// Sweep stale keys every this many processed events.
 const SWEEP_EVERY: u64 = 4096;
-/// Entries inspected when a full map has to evict one.
-const EVICT_SAMPLE: usize = 64;
+/// Share of a full map freed at once (1/n).
+const EVICT_SHARE: usize = 16;
 /// Distinct path hashes remembered per address and generation.
 const MIX_MAX_PATHS: usize = 32;
 /// Extensions of what a page pulls in and a tool does not ask for. Scripts
@@ -319,19 +319,53 @@ impl UaRotationConfig {
     }
 }
 
+/// Small sorted set of hashes, bounded by its callers (at most
+/// `max_tracked_user_agents` entries). Most keys are addresses seen once or
+/// twice: an empty set costs 24 bytes and no allocation, where a `HashSet`
+/// takes 48 bytes plus at least one table per set.
+#[derive(Default)]
+struct HashBag(Vec<u64>);
+
+impl HashBag {
+    fn len(&self) -> usize {
+        self.0.len()
+    }
+
+    fn contains(&self, v: u64) -> bool {
+        self.0.binary_search(&v).is_ok()
+    }
+
+    /// Insert `v` unless `cap` values are already held.
+    fn insert(&mut self, v: u64, cap: usize) {
+        if self.0.len() >= cap {
+            return;
+        }
+        if let Err(i) = self.0.binary_search(&v) {
+            if self.0.capacity() == 0 {
+                self.0.reserve_exact(2);
+            }
+            self.0.insert(i, v);
+        }
+    }
+
+    fn union_len(&self, other: Option<&Self>) -> usize {
+        self.len() + other.map_or(0, |o| o.0.iter().filter(|x| !self.contains(**x)).count())
+    }
+}
+
 /// One window generation of a key.
 struct Gen {
     start: DateTime<Utc>,
     requests: u64,
-    uas: HashSet<u64>,
-    members: HashSet<u64>,
+    uas: HashBag,
+    members: HashBag,
     /// Identity mixing (address level only).
-    browser_uas: HashSet<u64>,
-    paths: HashSet<u64>,
+    browser_uas: HashBag,
+    paths: HashBag,
     with_referer: u64,
     assets: u64,
     errors: u64,
-    error_paths: HashSet<u64>,
+    error_paths: HashBag,
 }
 
 impl Gen {
@@ -339,21 +373,22 @@ impl Gen {
         Self {
             start,
             requests: 0,
-            uas: HashSet::new(),
-            members: HashSet::new(),
-            browser_uas: HashSet::new(),
-            paths: HashSet::new(),
+            uas: HashBag::default(),
+            members: HashBag::default(),
+            browser_uas: HashBag::default(),
+            paths: HashBag::default(),
             with_referer: 0,
             assets: 0,
             errors: 0,
-            error_paths: HashSet::new(),
+            error_paths: HashBag::default(),
         }
     }
 }
 
 struct KeyState {
     cur: Gen,
-    prev: Option<Gen>,
+    /// Boxed: most keys never live through a second window.
+    prev: Option<Box<Gen>>,
     last_seen: DateTime<Utc>,
     quiet_until: Option<DateTime<Utc>>,
     /// The scored identity-mixing signal was sent; none until then.
@@ -388,54 +423,42 @@ impl KeyState {
         let old = std::mem::replace(&mut self.cur, fresh);
         // The old generation still overlaps [ts - window, ts) only if it
         // started less than two windows ago.
-        self.prev = (ts - old.start < window * 2).then_some(old);
+        self.prev = (ts - old.start < window * 2).then(|| Box::new(old));
     }
 
     fn add(&mut self, ua: u64, member: Option<u64>, shape: Option<Shape>, cap: usize) {
-        self.cur.requests += 1;
-        if self.cur.uas.len() < cap {
-            self.cur.uas.insert(ua);
-        }
+        let cur = &mut self.cur;
+        cur.requests += 1;
+        cur.uas.insert(ua, cap);
         if let Some(sh) = shape {
             if let Some(b) = sh.browser_ua {
-                if self.cur.browser_uas.len() < cap {
-                    self.cur.browser_uas.insert(b);
-                }
+                cur.browser_uas.insert(b, cap);
             }
-            if self.cur.paths.len() < MIX_MAX_PATHS {
-                self.cur.paths.insert(sh.path);
-            }
-            self.cur.with_referer += u64::from(sh.has_referer);
-            self.cur.assets += u64::from(sh.is_asset);
+            cur.paths.insert(sh.path, MIX_MAX_PATHS);
+            cur.with_referer += u64::from(sh.has_referer);
+            cur.assets += u64::from(sh.is_asset);
             if sh.is_error {
-                self.cur.errors += 1;
-                if self.cur.error_paths.len() < MIX_MAX_ERROR_PATHS {
-                    self.cur.error_paths.insert(sh.path);
-                }
+                cur.errors += 1;
+                cur.error_paths.insert(sh.path, MIX_MAX_ERROR_PATHS);
             }
         }
         if let Some(m) = member {
-            if self.cur.members.len() < cap {
-                self.cur.members.insert(m);
-            }
+            cur.members.insert(m, cap);
         }
     }
 
     fn tally(&self) -> Tally {
-        let union = |a: &HashSet<u64>, b: Option<&HashSet<u64>>| {
-            a.len() + b.map_or(0, |b| b.iter().filter(|x| !a.contains(x)).count())
-        };
-        let prev = self.prev.as_ref();
+        let prev = self.prev.as_deref();
         Tally {
             requests: self.cur.requests + prev.map_or(0, |p| p.requests),
-            user_agents: union(&self.cur.uas, prev.map(|p| &p.uas)),
-            members: union(&self.cur.members, prev.map(|p| &p.members)),
-            browser_user_agents: union(&self.cur.browser_uas, prev.map(|p| &p.browser_uas)),
-            paths: union(&self.cur.paths, prev.map(|p| &p.paths)),
+            user_agents: self.cur.uas.union_len(prev.map(|p| &p.uas)),
+            members: self.cur.members.union_len(prev.map(|p| &p.members)),
+            browser_user_agents: self.cur.browser_uas.union_len(prev.map(|p| &p.browser_uas)),
+            paths: self.cur.paths.union_len(prev.map(|p| &p.paths)),
             with_referer: self.cur.with_referer + prev.map_or(0, |p| p.with_referer),
             assets: self.cur.assets + prev.map_or(0, |p| p.assets),
             errors: self.cur.errors + prev.map_or(0, |p| p.errors),
-            error_paths: union(&self.cur.error_paths, prev.map(|p| &p.error_paths)),
+            error_paths: self.cur.error_paths.union_len(prev.map(|p| &p.error_paths)),
         }
     }
 }
@@ -522,25 +545,34 @@ impl UaRotationDetector {
         map.retain(|_, s| now - s.last_seen < stale);
     }
 
-    /// Make room for one new key in a full map: sweep stale keys, else evict
-    /// the least recently seen of a sample.
+    /// Make room in a full map: drop stale keys and, when that frees less than
+    /// 1/`EVICT_SHARE` of it, the least recently seen ones up to that share.
+    /// Every full pass frees a fixed share, so the cost per new key stays
+    /// constant however many addresses an attack brings.
     fn make_room(&self, map: &mut HashMap<IpNet, KeyState>, now: DateTime<Utc>) {
         if map.len() < self.cfg.max_keys {
             return;
         }
         Self::sweep(map, now, self.window * 2);
-        if map.len() < self.cfg.max_keys {
+        let keep = self.cfg.max_keys - (self.cfg.max_keys / EVICT_SHARE).max(1);
+        if map.len() <= keep {
             return;
         }
-        let victim = map
-            .iter()
-            .take(EVICT_SAMPLE)
-            .min_by_key(|(_, s)| s.last_seen)
-            .map(|(k, _)| *k);
-        if let Some(k) = victim {
-            map.remove(&k);
-            self.stats.evictions.fetch_add(1, Ordering::Relaxed);
-        }
+        let mut excess = map.len() - keep;
+        self.stats.evictions.fetch_add(excess as u64, Ordering::Relaxed);
+        let mut seen: Vec<DateTime<Utc>> = map.values().map(|s| s.last_seen).collect();
+        let cutoff = *seen.select_nth_unstable(excess - 1).1;
+        // Strictly older keys first, then as many of the ties as needed.
+        map.retain(|_, s| {
+            let drop = s.last_seen < cutoff;
+            excess -= usize::from(drop);
+            !drop
+        });
+        map.retain(|_, s| {
+            let drop = excess > 0 && s.last_seen == cutoff;
+            excess -= usize::from(drop);
+            !drop
+        });
     }
 
     /// Update one key; returns its tally when it is not in its quiet period.
@@ -1008,6 +1040,49 @@ mod tests {
             fired |= d.process(&ev(&ip, &chrome(500 + i), t0() + secs(60 + i as i64))).is_some();
         }
         assert!(fired);
+    }
+
+    #[test]
+    fn a_full_map_drops_the_oldest_keys_in_batches() {
+        let cfg = UaRotationConfig { max_keys: 160, ..Default::default() };
+        let d = UaRotationDetector::with_config(cfg).unwrap();
+        let ip = |i: u32| format!("10.0.{}.{}", i / 250, i % 250 + 1);
+        for i in 0..160u32 {
+            d.process(&ev(&ip(i), "ua", t0() + secs(i as i64)));
+        }
+        assert_eq!(d.key_counts().0, 160);
+        // The oldest address comes back just before the map overflows.
+        d.process(&ev(&ip(0), "ua", t0() + secs(200)));
+        d.process(&ev(&ip(160), "ua", t0() + secs(201)));
+        assert_eq!(d.key_counts().0, 151, "a sixteenth goes at once");
+        assert_eq!(d.stats.evictions.load(Ordering::Relaxed), 10);
+        let held = |i: u32| d.tally(&format!("{}/32", ip(i)).parse().unwrap()).is_some();
+        assert!(held(0) && held(160) && held(11));
+        assert!((1..=10).all(|i| !held(i)));
+    }
+
+    #[test]
+    fn keys_of_one_instant_are_evicted_down_to_the_share_only() {
+        let cfg = UaRotationConfig { max_keys: 160, ..Default::default() };
+        let d = UaRotationDetector::with_config(cfg).unwrap();
+        for i in 0..161u32 {
+            d.process(&ev(&format!("10.0.{}.{}", i / 250, i % 250 + 1), "ua", t0()));
+        }
+        assert_eq!(d.key_counts().0, 151);
+    }
+
+    #[test]
+    fn hash_bag_behaves_like_a_capped_set() {
+        let mut b = HashBag::default();
+        for v in [5u64, 1, 9, 5, 1, 7, 3] {
+            b.insert(v, 4);
+        }
+        assert_eq!(b.0, vec![1, 5, 7, 9]);
+        let mut o = HashBag::default();
+        o.insert(9, 4);
+        o.insert(10, 4);
+        assert_eq!(b.union_len(Some(&o)), 5);
+        assert_eq!(b.union_len(None), 4);
     }
 
     #[test]
