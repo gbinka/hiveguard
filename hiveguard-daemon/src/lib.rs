@@ -6,6 +6,7 @@ pub mod cli;
 pub mod cluster;
 pub mod fail2ban_import;
 pub mod journal_log;
+pub mod mem;
 pub mod metrics;
 pub mod pipeline;
 pub mod plugin_bridge;

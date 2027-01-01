@@ -37,6 +37,7 @@
 //!   compiled per request with a 1 MiB compiled-size cap.
 
 use std::collections::{BTreeMap, HashMap, VecDeque};
+use std::hash::{BuildHasher, RandomState};
 use std::fs::File;
 use std::io::{BufRead, BufReader, Read, Seek, SeekFrom};
 use std::net::IpAddr;
@@ -581,7 +582,12 @@ async fn run_blocking<F>(f: F) -> Result<Value, AgentError>
 where
     F: FnOnce() -> Result<Value, AgentError> + Send + 'static,
 {
-    tokio::task::spawn_blocking(f)
+    tokio::task::spawn_blocking(move || {
+        let res = f();
+        // Everything the scan allocated is free again; hand it to the kernel.
+        crate::mem::release_unused();
+        res
+    })
         .await
         .map_err(|e| AgentError::Internal(format!("log scan task failed: {e}")))?
 }
@@ -2230,6 +2236,49 @@ impl Capped {
     }
 }
 
+/// Distinct counter that keeps hashes instead of the values themselves and only
+/// the text of the most frequent one (ties: the smallest). Crawlers send
+/// another URL with every request, so keeping the text of every
+/// (address, path) pair took hundreds of MB per scan.
+#[derive(Default)]
+struct Distinct {
+    counts: HashMap<u64, u32>,
+    best: u32,
+    sample: String,
+    capped: bool,
+}
+
+impl Distinct {
+    fn add(&mut self, v: &str, hasher: &RandomState, budget: &mut usize) {
+        let h = hasher.hash_one(v);
+        let n = if let Some(c) = self.counts.get_mut(&h) {
+            *c = c.saturating_add(1);
+            *c
+        } else if self.counts.len() < DISTINCT_CAP && *budget > 0 {
+            *budget -= 1;
+            self.counts.insert(h, 1);
+            1
+        } else {
+            self.capped = true;
+            return;
+        };
+        if n > self.best || (n == self.best && v < self.sample.as_str()) {
+            self.best = n;
+            if self.sample != v {
+                self.sample = v.to_string();
+            }
+        }
+    }
+
+    fn len(&self) -> usize {
+        self.counts.len()
+    }
+
+    fn sample(&self) -> Option<&str> {
+        (self.best > 0).then_some(self.sample.as_str())
+    }
+}
+
 #[derive(Default)]
 struct GroupAcc {
     count: u64,
@@ -2237,8 +2286,8 @@ struct GroupAcc {
     last: Option<Dt>,
     s4xx: u64,
     s5xx: u64,
-    profile: Vec<Capped>,
-    ips: Capped,
+    profile: Vec<Distinct>,
+    ips: Distinct,
 }
 
 fn touch_times(first: &mut Option<Dt>, last: &mut Option<Dt>, ts: Option<Dt>) {
@@ -2283,6 +2332,7 @@ fn run_stats(inner: &Inner, req: StatsRequest, now: Dt) -> Result<Value, AgentEr
     let mut groups: HashMap<String, GroupAcc> = HashMap::new();
     let mut series: BTreeMap<i64, u64> = BTreeMap::new();
     let mut budget = GLOBAL_DISTINCT_BUDGET;
+    let hasher = RandomState::new();
 
     let outcome = scan_origin(&req.src.origin, &w, |v| {
         let Visit::Line(line, ts) = v else { return };
@@ -2317,7 +2367,7 @@ fn run_stats(inner: &Inner, req: StatsRequest, now: Dt) -> Result<Value, AgentEr
             return;
         }
         let acc = groups.entry(key).or_insert_with(|| GroupAcc {
-            profile: if g.is_ip() { profile_fields.iter().map(|_| Capped::default()).collect() } else { Vec::new() },
+            profile: if g.is_ip() { profile_fields.iter().map(|_| Distinct::default()).collect() } else { Vec::new() },
             ..GroupAcc::default()
         });
         acc.count += 1;
@@ -2333,12 +2383,12 @@ fn run_stats(inner: &Inner, req: StatsRequest, now: Dt) -> Result<Value, AgentEr
                 }
                 for (i, f) in profile_fields.iter().enumerate() {
                     if let Some(v) = p.get(f) {
-                        acc.profile[i].add(v, &mut budget);
+                        acc.profile[i].add(v, &hasher, &mut budget);
                     }
                 }
             } else if g == GroupBy::Field("path") {
                 if let Some(ip) = p.ip {
-                    acc.ips.add(&ip.to_string(), &mut budget);
+                    acc.ips.add(&ip.to_string(), &hasher, &mut budget);
                 }
             }
         }
@@ -2369,14 +2419,14 @@ fn run_stats(inner: &Inner, req: StatsRequest, now: Dt) -> Result<Value, AgentEr
                 for (i, f) in profile_fields.iter().enumerate() {
                     let c = &acc.profile[i];
                     capped |= c.capped;
-                    extras.insert(format!("distinct_{f}s"), json!(c.map.len()));
-                    extras.insert(format!("sample_{f}"), json!(c.top(1).first().map(|(k, _)| k.clone())));
+                    extras.insert(format!("distinct_{f}s"), json!(c.len()));
+                    extras.insert(format!("sample_{f}"), json!(c.sample()));
                 }
                 if capped {
                     extras.insert("distinct_capped".into(), json!(true));
                 }
             } else if g == GroupBy::Field("path") {
-                extras.insert("distinct_ips".into(), json!(acc.ips.map.len()));
+                extras.insert("distinct_ips".into(), json!(acc.ips.len()));
                 if acc.ips.capped {
                     extras.insert("distinct_capped".into(), json!(true));
                 }
@@ -2793,6 +2843,25 @@ mod tests {
             let status = if i % 10 == 0 { 404 } else { 200 };
             let padding = "x".repeat(60);
             writeln!(f, "{}", nginx_line(ts, &ip, &format!("/p/{}/{padding}", i % 50), status, "curl/8")).unwrap();
+        }
+    }
+
+    /// `Distinct` must report what the text-keeping counter reported.
+    #[test]
+    fn distinct_matches_the_exact_counter() {
+        let hasher = RandomState::new();
+        for (n, modulo) in [(0u64, 1u64), (1, 1), (500, 7), (3000, 401), (400, 400), (25_000, 20_000)] {
+            let (mut d, mut c) = (Distinct::default(), Capped::default());
+            let (mut b1, mut b2) = (15_000usize, 15_000usize);
+            for i in 0..n {
+                let v = format!("/p/{}", i.wrapping_mul(7919).wrapping_add(i * i) % modulo);
+                d.add(&v, &hasher, &mut b1);
+                c.add(&v, &mut b2);
+            }
+            assert_eq!(d.len(), c.map.len());
+            assert_eq!(d.capped, c.capped);
+            assert_eq!(b1, b2);
+            assert_eq!(d.sample().map(str::to_string), c.top(1).first().map(|(k, _)| k.clone()), "{n}/{modulo}");
         }
     }
 

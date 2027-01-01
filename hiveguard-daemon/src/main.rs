@@ -9,6 +9,7 @@ mod cluster;
 mod fail2ban_import;
 mod agent_api;
 mod journal_log;
+mod mem;
 mod metrics;
 mod agent_logs;
 mod pipeline;
@@ -587,6 +588,9 @@ async fn run_daemon(config_path: Option<PathBuf>, socket_path: PathBuf) {
         )
         .await;
     });
+
+    // Hand unused heap memory back to the kernel (every 10 minutes)
+    mem::spawn_periodic();
 
     // sd-notify watchdog timer (every 15 seconds)
     let watchdog_shutdown = shutdown_rx.clone();
